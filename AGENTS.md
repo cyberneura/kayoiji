@@ -44,7 +44,12 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
     キーボード配列を選ぶ (`input_source::select_ascii_layout`)。待ち時間は入れない。「かな」で OS が
     Kayoiji を選び直すと、`mode_selected` がエンジンを「かな」で入るモードにする
   - 入力モードは日本語入力 (`あ`) と自動切り替え (`通`) の 2 つで、設定 (`auto_switch`) に合う側だけを
-    有効にする (`imk.rs` の `sync_input_mode`、`input_source::keep_one_mode_enabled`)
+    有効にする (`imk.rs` の `sync_input_mode`、`input_source::keep_one_mode_enabled`)。
+    自動切り替えは入力ソースを追加する画面に出さない (`tsInputModeIsVisibleKey` が false)。
+    隠した入力モードは、有効にしようとしても有効にならない (macOS 27 で確認) ので、自動切り替えでも
+    アイコンは `あ` のまま。`keep_one_mode_enabled` は、有効にした側を一覧を取り直して確かめてから、もう片方を
+    無効にする。入力モードを消さないのは、前の版で自動切り替えだけを有効にした利用者の入力ソースを残すため。`tsVisibleInputModeOrderedArrayKey` にも残す。インストールの
+    `input-source enable` が、OS が入力モードを全部認識したかをこの配列で確かめる
   - 英文チェックに OS の入力モードは無い
 - 「英数」を押すと OS の英字のキーボード配列に切り替わり、以後の打鍵は Kayoiji に届かない。「英数」を
   続けて押す操作は作れない。続けて押す操作は「かな」で作る (`DOUBLE_PRESS_MS`)

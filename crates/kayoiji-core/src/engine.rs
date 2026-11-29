@@ -1663,8 +1663,13 @@ impl Engine {
             Key::Enter => {
                 converting.finish_narrowing();
             }
-            // ショートカットなどは、絞り込みをやめてから、絞り込む前と同じに扱う。
-            Key::Tab | Key::Other | Key::ForceEnglish | Key::Katakana => {
+            // Tab やショートカットは表示中の候補で確定してから通すので、絞り込みで選んでいる候補を
+            // 文節の候補にしてから渡す。
+            Key::Tab | Key::Other => {
+                converting.finish_narrowing();
+                return self.handle_converting(converting, key, time_ms);
+            }
+            Key::ForceEnglish | Key::Katakana => {
                 converting.narrowing = None;
                 return self.handle_converting(converting, key, time_ms);
             }
@@ -2527,6 +2532,17 @@ mod tests {
         let text = simulator.engine.commit_composition();
 
         assert_eq!(text, "歩指");
+    }
+
+    #[test]
+    fn tab_while_narrowing_commits_the_candidate_shown() {
+        let mut simulator = simulator_with(false);
+        simulator.run("pome {sleft}{right}/yubi");
+
+        let output = simulator.engine.handle(Key::Tab, 10_000);
+
+        assert_eq!(output.commit, "歩指");
+        assert!(!output.consumed);
     }
 
     #[test]

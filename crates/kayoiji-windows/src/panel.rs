@@ -48,17 +48,40 @@ pub fn panel(view: &View) -> Panel {
             },
             grid: false,
         },
-        Mode::Converting => Panel {
-            rows: view
-                .candidates
+        Mode::Converting => converting_panel(view),
+        Mode::Emoji => emoji_panel(view),
+    }
+}
+
+fn converting_panel(view: &View) -> Panel {
+    let mut rows = Vec::new();
+    // 文節が 2 つ以上ある時は、どの文節の候補を選んでいるかを示す。
+    if view.segments.len() > 1 {
+        rows.push(
+            view.segments
                 .iter()
                 .enumerate()
-                .map(|(index, candidate)| vec![cell(format!("{} {candidate}", index + 1), view.selected == Some(index))])
+                .map(|(index, segment)| cell(segment.clone(), view.focus == Some(index)))
                 .collect(),
-            footer: format!("{}  {}/{}", view.reading, view.page + 1, view.page_count.max(1)),
-            grid: false,
-        },
-        Mode::Emoji => emoji_panel(view),
+        );
+    }
+    if let Some(query) = &view.narrowing {
+        rows.push(vec![cell(format!("絞り込み {query}"), false)]);
+    }
+    rows.extend(
+        view.candidates
+            .iter()
+            .enumerate()
+            .map(|(index, candidate)| vec![cell(format!("{} {candidate}", index + 1), view.selected == Some(index))]),
+    );
+    if view.candidates.is_empty() {
+        rows.push(vec![cell("見つかりません", false)]);
+    }
+    let guide = if view.narrowing.is_some() { "Enter 選択  Esc 戻る" } else { "/ 絞り込み" };
+    Panel {
+        rows,
+        footer: format!("{}  {}/{}  {guide}", view.reading, view.page + 1, view.page_count.max(1)),
+        grid: false,
     }
 }
 
@@ -118,6 +141,9 @@ mod tests {
             page: 0,
             page_count: 0,
             emoji: None,
+            segments: Vec::new(),
+            focus: None,
+            narrowing: None,
         }
     }
 
@@ -153,7 +179,31 @@ mod tests {
         assert_eq!(texts(&panel), [["1 今日"], ["2 京"]]);
         assert!(!panel.rows[0][0].selected);
         assert!(panel.rows[1][0].selected);
-        assert_eq!(panel.footer, "きょう  1/2");
+        assert_eq!(panel.footer, "きょう  1/2  / 絞り込み");
+    }
+
+    #[test]
+    fn the_focused_segment_and_the_narrowing_reading_are_shown_above_the_candidates() {
+        // Arrange
+        let view = View {
+            reading: "し".to_string(),
+            candidates: vec!["指".to_string()],
+            selected: Some(0),
+            page_count: 1,
+            segments: vec!["多".to_string(), "指".to_string()],
+            focus: Some(1),
+            narrowing: Some("ゆび".to_string()),
+            ..view(Mode::Converting)
+        };
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert_eq!(texts(&panel), vec![vec!["多", "指"], vec!["絞り込み ゆび"], vec!["1 指"]]);
+        assert!(!panel.rows[0][0].selected);
+        assert!(panel.rows[0][1].selected);
+        assert_eq!(panel.footer, "し  1/1  Enter 選択  Esc 戻る");
     }
 
     #[test]

@@ -46,6 +46,9 @@ const PHRASE_COST: i32 = 3000;
 const PHRASE_MARGIN: i32 = 500;
 /// 表記から辞書の語の並びを求める時に調べる経路の数。
 const WORD_PATHS: usize = 32;
+/// 絞り込みの読みで漢字を集める時に使う、読みに一致する単語の数と、読み全体を変換した結果の数。
+const NARROW_WORDS: usize = 30;
+const NARROW_CONVERSIONS: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
@@ -410,8 +413,8 @@ impl Converter {
             return false;
         };
         let (Some(first), Some(last)) = (
-            self.entry(first_reading, first_surface),
-            self.entry(last_reading, last_surface),
+            self.word_entry(first_reading, first_surface),
+            self.word_entry(last_reading, last_surface),
         ) else {
             return false;
         };
@@ -462,6 +465,7 @@ impl Converter {
 
     /// `reading` を `surface` に変換する経路を、辞書の語の並びで返す。
     /// 辞書の語だけで作れない表記 (ひらがなのまま、カタカナ、記号、日付) には `None` を返す。
+    /// 辞書に無い読みの漢字だけの表記は、同じ読みの漢字の語の文脈 ID を借りた 1 語にする (`borrowed_entry`)。
     pub fn words(&self, reading: &str, surface: &str) -> Option<Vec<Word>> {
         if let Some(entry) = self.entry(reading, surface) {
             return Some(vec![Word {
@@ -471,10 +475,18 @@ impl Converter {
             }]);
         }
         let lattice = Lattice::build(&self.dictionary, None, reading, false);
-        let (_, path) = lattice
+        let Some((_, path)) = lattice
             .nbest(WORD_PATHS)
             .into_iter()
-            .find(|(_, path)| lattice.path_surface(path) == surface)?;
+            .find(|(_, path)| lattice.path_surface(path) == surface)
+        else {
+            let entry = self.borrowed_entry(reading, surface)?;
+            return Some(vec![Word {
+                reading: reading.to_string(),
+                surface: surface.to_string(),
+                function: self.dictionary.is_function(entry.lid),
+            }]);
+        };
         path.iter()
             .map(|&index| {
                 let node = &lattice.nodes[index];
@@ -494,6 +506,73 @@ impl Converter {
             .entries(range)
             .filter(|entry| entry.surface == surface)
             .min_by_key(|entry| entry.cost)
+    }
+
+    fn word_entry(&self, reading: &str, surface: &str) -> Option<crate::dict::Entry<'_>> {
+        self.entry(reading, surface).or_else(|| self.borrowed_entry(reading, surface))
+    }
+
+    /// 辞書に無い読みで選ばれた漢字の表記 (絞り込みで「し」に選んだ「指」) に、同じ読みの漢字の語のうち
+    /// コストが最小のものを、文脈 ID の代わりとして返す。この表記を含む範囲も、語として覚えられるようにする。
+    fn borrowed_entry(&self, reading: &str, surface: &str) -> Option<crate::dict::Entry<'_>> {
+        if !surface.chars().all(is_kanji) {
+            return None;
+        }
+        let range = self.dictionary.lookup(reading)?;
+        self.dictionary
+            .entries(range)
+            .filter(|entry| entry.surface.chars().all(is_kanji) && !self.dictionary.is_function(entry.lid))
+            .min_by_key(|entry| entry.cost)
+    }
+
+    /// 候補を、絞り込みの読み `query` に使われる漢字を含むものに絞る。並びは元のまま。
+    /// 漢字は、`query` に一致する単語と、`query` 全体を変換した結果から集める。集めた漢字のうち、
+    /// 候補の表記に無いものは、1 文字の候補として後ろに足す。辞書に無い読みの漢字も選べるようにするため。
+    pub fn narrow(&self, candidates: &[Candidate], query: &str) -> Vec<Candidate> {
+        if query.is_empty() {
+            return candidates.to_vec();
+        }
+        let mut words: Vec<(i16, String)> = self
+            .dictionary
+            .lookup(query)
+            .map(|range| {
+                self.dictionary
+                    .entries(range)
+                    .map(|entry| (entry.cost, entry.surface.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        words.sort_by_key(|(cost, _)| *cost);
+        let surfaces = words
+            .into_iter()
+            .take(NARROW_WORDS)
+            .map(|(_, surface)| surface)
+            .chain(
+                self.convert(query, NARROW_CONVERSIONS)
+                    .into_iter()
+                    .map(|conversion| conversion.surface),
+            );
+        let mut kanji: Vec<char> = Vec::new();
+        for c in surfaces.flat_map(|surface| surface.chars().collect::<Vec<_>>()) {
+            if is_kanji(c) && !kanji.contains(&c) {
+                kanji.push(c);
+            }
+        }
+        let mut narrowed: Vec<Candidate> = candidates
+            .iter()
+            .filter(|candidate| candidate.surface.chars().any(|c| kanji.contains(&c)))
+            .cloned()
+            .collect();
+        for c in kanji {
+            let surface = c.to_string();
+            if !candidates.iter().any(|candidate| candidate.surface == surface) {
+                narrowed.push(Candidate {
+                    surface,
+                    learnable: true,
+                });
+            }
+        }
+        narrowed
     }
 
     pub fn with_symbols(mut self, symbols: Arc<Dictionary>) -> Self {
@@ -642,6 +721,10 @@ impl Converter {
     }
 }
 
+fn is_kanji(c: char) -> bool {
+    matches!(c, '々' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -700,6 +783,9 @@ pub(crate) mod tests {
             ("ねこ", 1, 1, 4100, "猫"),
             ("えがお", 1, 1, 4400, "笑顔"),
             ("えもじ", 1, 1, 4600, "絵文字"),
+            ("ぽ", 1, 1, 4700, "歩"),
+            ("ぽめ", 1, 1, 4000, "穂芽"),
+            ("ゆび", 1, 1, 4200, "指"),
         ] {
             builder.add(reading, lid, rid, cost, surface);
         }
@@ -816,11 +902,51 @@ pub(crate) mod tests {
         let mut converter = sample_converter();
 
         // Act
-        let learned = converter.learn_phrase(&words(&[("は", "葉"), ("め", "目")]));
+        let learned = converter.learn_phrase(&words(&[("は", "ハ"), ("め", "目")]));
 
         // Assert
         assert!(!learned);
         assert_eq!(converter.convert("はめ", 1)[0].surface, "羽目");
+    }
+
+    #[test]
+    fn a_phrase_with_kanji_missing_from_the_dictionary_is_learned() {
+        // Arrange: 「指」は辞書に「め」の読みで無い
+        let mut converter = sample_converter();
+        assert!(converter.words("め", "指").is_some());
+
+        // Act
+        let learned = converter.learn_phrase(&words(&[("ぽ", "歩"), ("め", "指")]));
+
+        // Assert
+        assert!(learned);
+        assert_eq!(converter.convert("ぽめ", 1)[0].surface, "歩指");
+    }
+
+    #[test]
+    fn narrowing_keeps_candidates_with_the_kanji_of_the_query() {
+        // Arrange
+        let converter = sample_converter();
+        let candidates = converter.segment("きょう", None).candidates;
+
+        // Act
+        let narrowed = converter.narrow(&candidates, "にほんご");
+
+        // Assert: 「日本語」の漢字を含む候補を残し、候補に無い漢字を後ろに足す。
+        let surfaces: Vec<&str> = narrowed.iter().map(|c| c.surface.as_str()).collect();
+        assert_eq!(surfaces, ["今日", "2026年11月25日", "11月25日", "日", "本", "語"]);
+    }
+
+    #[test]
+    fn narrowing_offers_kanji_missing_from_the_candidates() {
+        let converter = sample_converter();
+        let candidates = converter.segment("め", None).candidates;
+        assert!(!candidates.iter().any(|c| c.surface == "指"));
+
+        let narrowed = converter.narrow(&candidates, "ゆび");
+
+        assert_eq!(narrowed[0].surface, "指");
+        assert_eq!(converter.narrow(&candidates, ""), candidates);
     }
 
     #[test]

@@ -32,7 +32,10 @@
     selected: null,
     page: 0,
     page_count: 0,
-    emoji: null
+    emoji: null,
+    segments: [],
+    focus: null,
+    narrowing: null
   };
 
   let textarea = $state<HTMLTextAreaElement>();
@@ -313,6 +316,11 @@
     <div class="flex min-w-0 flex-1 items-center">
       {#if view.mode === 'converting'}
         <ol class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {#if view.narrowing !== null}
+            <li class="text-xs text-gray-500 dark:text-gray-400">
+              絞り込み <span class="font-medium text-gray-900 dark:text-gray-100">{view.narrowing}</span>
+            </li>
+          {/if}
           {#each view.candidates as candidate, index}
             <li
               class="flex items-center gap-1 rounded px-1.5 py-0.5 {index === view.selected
@@ -323,7 +331,10 @@
               <span>{candidate}</span>
             </li>
           {/each}
-          <li class="text-xs text-gray-500 dark:text-gray-400">{view.page + 1}/{view.page_count}</li>
+          <li class="text-xs text-gray-500 dark:text-gray-400">{view.page + 1}/{Math.max(view.page_count, 1)}</li>
+          <li class="text-xs text-gray-500 dark:text-gray-400">
+            {view.narrowing !== null ? 'Enter 選択 / Esc 戻る' : '/ 絞り込み'}
+          </li>
         </ol>
       {:else if view.mode === 'emoji'}
         <EmojiGrid {view} />

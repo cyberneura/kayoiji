@@ -44,6 +44,8 @@ const EMOJI_SEARCH_READING: &str = "えもじ";
 const EMOJI_SEARCH_CANDIDATE: &str = "絵文字を探す";
 /// 覚える語を作る、辞書の語の数の下限。辞書の 1 語を分けて選んだだけなら、辞書がすでに変換できる。
 const PHRASE_MIN_WORDS: usize = 2;
+/// 変換中に、候補の絞り込みを始めるキー。
+const NARROW_KEY: char = '/';
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -141,6 +143,8 @@ pub struct Output {
     pub preedit: String,
     /// 未確定文字列の中で、候補を選んでいる文節の範囲 (先頭からの文字数と長さ)。
     pub focus: Option<(usize, usize)>,
+    /// 変換中の、未確定文字列の文節ごとの長さ (文字数)。変換中でなければ空。
+    pub clauses: Vec<usize>,
 }
 
 /// 状態遷移 1 回分の結果。未確定文字列は、遷移後の状態から求める。
@@ -223,6 +227,12 @@ pub struct View {
     pub page: usize,
     pub page_count: usize,
     pub emoji: Option<EmojiView>,
+    /// 変換中の文節ごとの表記。
+    pub segments: Vec<String>,
+    /// `segments` の中で、候補を選んでいる文節。
+    pub focus: Option<usize>,
+    /// 絞り込み中の読み (かな)。絞り込んでいなければ `None`。
+    pub narrowing: Option<String>,
 }
 
 #[derive(Debug)]
@@ -340,6 +350,33 @@ impl ConvertingSegment {
     }
 }
 
+/// 候補の絞り込み。候補を選んでいる文節の候補を、打った読みで絞る。
+#[derive(Debug)]
+struct Narrowing {
+    /// 読みの元になった打鍵。
+    raw: String,
+    candidates: Vec<Candidate>,
+    selected: usize,
+}
+
+impl Narrowing {
+    fn query(&self) -> String {
+        RomajiTable::global().parse(&self.raw).display()
+    }
+
+    /// 絞り込みに使う読み。かなになっていない末尾の英字 (打ち始めの「y」) は除く。除かないと、
+    /// 子音を 1 つ打つたびに候補が無くなる。
+    fn reading(&self) -> String {
+        let reading: String = RomajiTable::global()
+            .parse(&self.raw)
+            .finalize()
+            .iter()
+            .map(|segment| segment.out.as_str())
+            .collect();
+        reading.trim_end_matches(|c: char| c.is_ascii_alphabetic()).to_string()
+    }
+}
+
 #[derive(Debug)]
 struct Converting {
     /// かなの元になった打鍵。
@@ -354,16 +391,42 @@ struct Converting {
     /// 利用者が区切り直した範囲を知るために覚えておく。カタカナにする変換は、文節に区切らずに
     /// 始めるので空にする。そこから区切り直しても、変換器の区切りを直したことにはならない。
     converted_ends: Vec<usize>,
+    narrowing: Option<Narrowing>,
 }
 
 impl Converting {
-    fn display(&self) -> String {
-        self.segments.iter().map(ConvertingSegment::surface).collect()
+    /// 未確定文字列に出す、文節の表記。絞り込み中は、絞った候補で選んでいるものを出す。
+    fn shown_surface(&self, index: usize) -> &str {
+        if index == self.focus {
+            if let Some(narrowing) = &self.narrowing {
+                if let Some(candidate) = narrowing.candidates.get(narrowing.selected) {
+                    return &candidate.surface;
+                }
+            }
+        }
+        self.segments[index].surface()
     }
 
-    /// 絵文字モードに入らずに確定する時の文字列。
+    fn shown_surfaces(&self) -> Vec<String> {
+        (0..self.segments.len())
+            .map(|index| self.shown_surface(index).to_string())
+            .collect()
+    }
+
+    fn display(&self) -> String {
+        self.shown_surfaces().concat()
+    }
+
+    /// 絵文字モードに入らずに確定する時の文字列。絞り込み中は、表示している候補で確定する。
     fn committed_text(&self) -> String {
-        self.segments.iter().map(ConvertingSegment::committed_surface).collect()
+        (0..self.segments.len())
+            .map(|index| match &self.narrowing {
+                Some(narrowing) if index == self.focus && !narrowing.candidates.is_empty() => {
+                    self.shown_surface(index)
+                }
+                _ => self.segments[index].committed_surface(),
+            })
+            .collect()
     }
 
     /// 「絵文字を探す」を選んでいたら、単語の「絵文字」を選び直す。絵文字モードに入らずに確定する前に呼ぶ。
@@ -416,11 +479,63 @@ impl Converting {
 
     /// 候補を選んでいる文節の、表示の中での範囲 (先頭からの文字数と長さ)。
     fn focus_range(&self) -> (usize, usize) {
-        let start = self.segments[..self.focus]
-            .iter()
-            .map(|segment| segment.surface().chars().count())
+        let start = (0..self.focus)
+            .map(|index| self.shown_surface(index).chars().count())
             .sum();
-        (start, self.segments[self.focus].surface().chars().count())
+        (start, self.shown_surface(self.focus).chars().count())
+    }
+
+    /// 絞り込む前の候補と、その中で選んでいる位置。候補は、候補を選んでいる文節の候補から
+    /// 「絵文字を探す」を除いたもの。「絵文字を探す」を選んでいたら、先頭を選ぶ。
+    fn unnarrowed(&self) -> (Vec<Candidate>, usize) {
+        let segment = &self.segments[self.focus];
+        let candidates = segment
+            .candidates
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| segment.emoji_search_at != Some(*index))
+            .map(|(_, candidate)| candidate.clone())
+            .collect();
+        let selected = match segment.emoji_search_at {
+            Some(at) if at == segment.selected => 0,
+            Some(at) if at < segment.selected => segment.selected - 1,
+            _ => segment.selected,
+        };
+        (candidates, selected)
+    }
+
+    /// 絞り込みを始める。読みを打つまでは、選んでいる候補を変えない。
+    fn start_narrowing(&mut self) {
+        let (candidates, selected) = self.unnarrowed();
+        self.narrowing = Some(Narrowing {
+            raw: String::new(),
+            candidates,
+            selected,
+        });
+    }
+
+    /// 絞り込みで選んだ候補を、文節の候補として選び、絞り込みを終える。
+    /// 文節の候補に無い (絞り込みで足した漢字の) 候補は、文節の候補の末尾に足す。
+    fn finish_narrowing(&mut self) -> bool {
+        let Some(narrowing) = self.narrowing.take() else {
+            return false;
+        };
+        let Some(chosen) = narrowing.candidates.into_iter().nth(narrowing.selected) else {
+            return false;
+        };
+        let segment = &mut self.segments[self.focus];
+        segment.selected = match segment
+            .candidates
+            .iter()
+            .position(|candidate| candidate.surface == chosen.surface)
+        {
+            Some(index) => index,
+            None => {
+                segment.candidates.push(chosen);
+                segment.candidates.len() - 1
+            }
+        };
+        true
     }
 }
 
@@ -595,6 +710,9 @@ impl Engine {
             page: 0,
             page_count: 0,
             emoji: None,
+            segments: Vec::new(),
+            focus: None,
+            narrowing: None,
         };
         if let Some(search) = &self.emoji_search {
             return View {
@@ -621,21 +739,27 @@ impl Engine {
             },
             State::Converting(converting) => {
                 let segment = &converting.segments[converting.focus];
+                let (candidates, selected) = match &converting.narrowing {
+                    Some(narrowing) => (&narrowing.candidates, narrowing.selected),
+                    None => (&segment.candidates, segment.selected),
+                };
                 let per_page = self.config.candidates_per_page.max(1);
-                let page = segment.selected / per_page;
+                let page = selected / per_page;
                 View {
                     mode: Mode::Converting,
                     reading: segment.reading.clone(),
-                    candidates: segment
-                        .candidates
+                    candidates: candidates
                         .iter()
                         .skip(page * per_page)
                         .take(per_page)
                         .map(|candidate| candidate.surface.clone())
                         .collect(),
-                    selected: Some(segment.selected % per_page),
+                    selected: (!candidates.is_empty()).then_some(selected % per_page),
                     page,
-                    page_count: segment.candidates.len().div_ceil(per_page),
+                    page_count: candidates.len().div_ceil(per_page),
+                    segments: converting.shown_surfaces(),
+                    focus: Some(converting.focus),
+                    narrowing: converting.narrowing.as_ref().map(Narrowing::query),
                     ..idle
                 }
             }
@@ -862,6 +986,14 @@ impl Engine {
             focus: match &self.state {
                 State::Converting(converting) => Some(converting.focus_range()),
                 _ => None,
+            },
+            clauses: match &self.state {
+                State::Converting(converting) => converting
+                    .shown_surfaces()
+                    .iter()
+                    .map(|surface| surface.chars().count())
+                    .collect(),
+                _ => Vec::new(),
             },
         }
     }
@@ -1299,6 +1431,7 @@ impl Engine {
             segments,
             focus: 0,
             converted_ends,
+            narrowing: None,
         };
         self.offer_emoji_search(&mut converting);
         self.state = State::Converting(converting);
@@ -1390,6 +1523,9 @@ impl Engine {
     }
 
     fn handle_converting(&mut self, mut converting: Converting, key: Key, time_ms: u64) -> Step {
+        if converting.narrowing.is_some() {
+            return self.handle_narrowing(converting, key, time_ms);
+        }
         match key {
             Key::Space | Key::Down | Key::Henkan => {
                 let segment = converting.focused();
@@ -1458,6 +1594,11 @@ impl Engine {
                 Step::consume()
             }
             Key::Muhenkan => unreachable!("handled before the state"),
+            Key::Char(NARROW_KEY) => {
+                converting.start_narrowing();
+                self.state = State::Converting(converting);
+                Step::consume()
+            }
             Key::Char(_) => {
                 // 候補を選んだまま次の文字を打ったら、その候補で確定して入力を続ける。
                 let committed = self.commit(converting);
@@ -1479,6 +1620,76 @@ impl Engine {
                 Step::commit_and_pass(committed.commit)
             }
         }
+    }
+
+    /// 絞り込み中の打鍵。文字で読みを打ち、Space や矢印で選び、Enter で文節の候補に選ぶ。
+    /// 数字は、絞り込む前と同じく、選んで次の文節へ進むか確定する。
+    fn handle_narrowing(&mut self, mut converting: Converting, key: Key, time_ms: u64) -> Step {
+        let narrowing = converting.narrowing.as_mut().expect("narrowing");
+        let per_page = self.config.candidates_per_page.max(1);
+        match key {
+            Key::Char(digit @ '1'..='9') => {
+                let offset = digit as usize - '1' as usize;
+                let index = narrowing.selected / per_page * per_page + offset;
+                if offset >= per_page || index >= narrowing.candidates.len() {
+                    self.state = State::Converting(converting);
+                    return Step::consume();
+                }
+                narrowing.selected = index;
+                converting.finish_narrowing();
+                if converting.focus + 1 == converting.segments.len() {
+                    return self.commit(converting);
+                }
+                converting.focus += 1;
+            }
+            Key::Char(c) => {
+                narrowing.raw.push(c);
+                self.refresh_narrowing(&mut converting);
+            }
+            Key::Backspace if narrowing.raw.is_empty() => converting.narrowing = None,
+            Key::Backspace => {
+                let len = backspace_len(&narrowing.raw);
+                narrowing.raw.truncate(narrowing.raw.len() - len);
+                self.refresh_narrowing(&mut converting);
+            }
+            Key::Escape => converting.narrowing = None,
+            Key::Space | Key::Down | Key::Henkan if !narrowing.candidates.is_empty() => {
+                narrowing.selected = (narrowing.selected + 1) % narrowing.candidates.len();
+            }
+            Key::Up if !narrowing.candidates.is_empty() => {
+                let count = narrowing.candidates.len();
+                narrowing.selected = (narrowing.selected + count - 1) % count;
+            }
+            Key::Enter => {
+                converting.finish_narrowing();
+            }
+            // Tab やショートカットは表示中の候補で確定してから通すので、絞り込みで選んでいる候補を
+            // 文節の候補にしてから渡す。
+            Key::Tab | Key::Other => {
+                converting.finish_narrowing();
+                return self.handle_converting(converting, key, time_ms);
+            }
+            Key::ForceEnglish | Key::Katakana => {
+                converting.narrowing = None;
+                return self.handle_converting(converting, key, time_ms);
+            }
+            _ => {}
+        }
+        self.state = State::Converting(converting);
+        Step::consume()
+    }
+
+    fn refresh_narrowing(&self, converting: &mut Converting) {
+        let (base, unnarrowed_selected) = converting.unnarrowed();
+        let narrowing = converting.narrowing.as_mut().expect("narrowing");
+        let reading = narrowing.reading();
+        if reading.is_empty() {
+            narrowing.candidates = base;
+            narrowing.selected = unnarrowed_selected;
+            return;
+        }
+        narrowing.candidates = self.detector.converter().narrow(&base, &reading);
+        narrowing.selected = 0;
     }
 
     /// すべての文節を、選択中の候補で確定する。「絵文字を探す」を選んだ文節があれば、ほかの文節を
@@ -2234,6 +2445,140 @@ mod tests {
     }
 
     #[test]
+    fn narrowing_finds_a_kanji_by_another_reading_and_learns_the_span() {
+        // Arrange: 「ぽめ」を「ぽ」「め」に区切り直す。「め」の候補に「指」は無い
+        let mut simulator = simulator_with(false);
+        simulator.run("pome {sleft}{right}");
+        assert_eq!(simulator.text, "歩目");
+
+        // Act: 「ゆび」で絞り込んで「指」を選ぶ
+        simulator.run("/yubi");
+
+        // Assert: 絞り込んだ候補で選んでいるものを、未確定文字列に出す。
+        let view = simulator.engine.view();
+        assert_eq!(view.narrowing.as_deref(), Some("ゆび"));
+        assert_eq!(view.candidates[0], "指");
+        assert_eq!(view.segments, ["歩", "指"]);
+        assert_eq!(view.focus, Some(1));
+        assert_eq!(simulator.text, "歩指");
+
+        // Act: 選んだ候補を文節の候補にして、確定する
+        simulator.run("{enter}");
+        assert_eq!(simulator.engine.view().narrowing, None);
+        simulator.run("{enter}");
+
+        // Assert: 区切り直した範囲を 1 語として覚える。
+        assert_eq!(simulator.text, "歩指");
+        simulator.run("pome ");
+        assert_eq!(simulator.text, "歩指歩指");
+        assert_eq!(simulator.engine.view().reading, "ぽめ");
+    }
+
+    #[test]
+    fn narrowing_keeps_the_candidates_with_the_kanji_of_the_reading() {
+        let mut simulator = simulator_with(false);
+        simulator.run("kyou /nihongo");
+
+        let view = simulator.engine.view();
+
+        assert_eq!(view.candidates, ["今日", "2026年11月25日", "11月25日", "日", "本", "語"]);
+        assert_eq!(view.selected, Some(0));
+    }
+
+    #[test]
+    fn escape_and_backspace_leave_narrowing_with_the_candidates_as_they_were() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyou  /nihongo");
+
+        // Act
+        simulator.run("{esc}");
+
+        // Assert: 絞り込む前に選んでいた候補に戻る。
+        let view = simulator.engine.view();
+        assert_eq!(view.narrowing, None);
+        assert_eq!(view.selected, Some(1));
+        assert_eq!(simulator.text, "京");
+
+        // 読みを消しきってからの Backspace でも、絞り込みをやめる。
+        simulator.run("/n{bs}");
+        assert_eq!(simulator.engine.view().narrowing.as_deref(), Some(""));
+        simulator.run("{bs}");
+        assert_eq!(simulator.engine.view().narrowing, None);
+        assert_eq!(simulator.text, "京");
+    }
+
+    #[test]
+    fn starting_narrowing_keeps_the_selected_candidate_until_a_reading_is_typed() {
+        let mut simulator = simulator_with(false);
+
+        simulator.run("kyou  /");
+        assert_eq!(simulator.text, "京");
+        assert_eq!(simulator.engine.view().selected, Some(1));
+        // 子音だけでは絞らない。
+        simulator.run("n");
+        assert_eq!(simulator.text, "京");
+        simulator.run("{bs}{enter}");
+
+        assert_eq!(simulator.engine.view().narrowing, None);
+        assert_eq!(simulator.text, "京");
+    }
+
+    #[test]
+    fn committing_while_narrowing_commits_the_candidate_shown() {
+        let mut simulator = simulator_with(false);
+        simulator.run("pome {sleft}{right}/yubi");
+
+        let text = simulator.engine.commit_composition();
+
+        assert_eq!(text, "歩指");
+    }
+
+    #[test]
+    fn tab_while_narrowing_commits_the_candidate_shown() {
+        let mut simulator = simulator_with(false);
+        simulator.run("pome {sleft}{right}/yubi");
+
+        let output = simulator.engine.handle(Key::Tab, 10_000);
+
+        assert_eq!(output.commit, "歩指");
+        assert!(!output.consumed);
+    }
+
+    #[test]
+    fn katakana_and_force_english_work_while_narrowing() {
+        let mut simulator = simulator_with(false);
+        simulator.run("kyou /nihongo{kata}");
+        assert_eq!(simulator.text, "キョウ");
+        assert_eq!(simulator.engine.view().narrowing, None);
+
+        simulator.run("{esc}{esc}");
+        simulator.clear();
+        simulator.run("kyou /nihongo{en}");
+        assert_eq!(simulator.text, "kyou");
+    }
+
+    #[test]
+    fn a_digit_while_narrowing_selects_and_commits_the_last_segment() {
+        let mut simulator = simulator_with(false);
+
+        simulator.run("kyou /nihongo4");
+
+        assert_eq!(simulator.text, "日");
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn output_reports_the_length_of_each_segment() {
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+
+        let output = simulator.engine.handle(Key::Right, 10_000);
+
+        assert_eq!(output.clauses, [3, 2]);
+    }
+
+    #[test]
     fn a_learned_span_is_used_before_a_particle() {
         // Arrange
         let mut simulator = simulator_with(false);
@@ -2947,6 +3292,7 @@ mod tests {
                 commit: "ko".to_string(),
                 preedit: "r".to_string(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
     }
@@ -2991,6 +3337,7 @@ mod tests {
                 commit: "kor".to_string(),
                 preedit: String::new(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
     }
@@ -3013,6 +3360,7 @@ mod tests {
                 commit: String::new(),
                 preedit: "たとえ".to_string(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
     }
@@ -3036,6 +3384,7 @@ mod tests {
                 commit: "今日".to_string(),
                 preedit: String::new(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
     }
@@ -3061,6 +3410,7 @@ mod tests {
                 commit: String::new(),
                 preedit: "まで".to_string(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
         // 入力先は、打鍵を渡す前にこの文字列で照合する。
@@ -3105,6 +3455,7 @@ mod tests {
                 commit: String::new(),
                 preedit: "まで".to_string(),
                 focus: None,
+                clauses: Vec::new(),
             }
         );
     }

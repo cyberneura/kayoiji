@@ -6,7 +6,7 @@
   import { markdown } from '@codemirror/lang-markdown';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
-  import { EditorState } from '@codemirror/state';
+  import { EditorState, type Extension } from '@codemirror/state';
   import { EditorView, drawSelection, highlightActiveLine, keymap, placeholder } from '@codemirror/view';
   import { tags } from '@lezer/highlight';
   import { formatJst } from '$lib/time';
@@ -39,6 +39,8 @@
 
   let host = $state<HTMLElement>();
   let view: EditorView | undefined;
+  // 開くたびに、この拡張で状態を作り直す。取り消しの履歴を引き継ぐと、Cmd+Z で前の文章が戻る。
+  let extensions: Extension[] = [];
   let sessionId = '';
   let request = 0;
   let backupTimer: ReturnType<typeof setTimeout> | undefined;
@@ -83,7 +85,10 @@
     sessionId = session.id;
     request = session.request;
     showHistory = false;
-    setText(session.seed);
+    view?.setState(
+      EditorState.create({ doc: session.seed, selection: { anchor: session.seed.length }, extensions })
+    );
+    if (session.seed) scheduleBackup();
     view?.focus();
   }
 
@@ -160,34 +165,30 @@
         backgroundColor: 'var(--textpad-selection) !important'
       }
     });
-    view = new EditorView({
-      parent: host,
-      state: EditorState.create({
-        extensions: [
-          history(),
-          drawSelection(),
-          highlightActiveLine(),
-          highlightSelectionMatches(),
-          EditorView.lineWrapping,
-          markdown(),
-          syntaxHighlighting(markdownStyle),
-          placeholder('ここに文章を書いて、Cmd+Enter で入力先に送ります'),
-          theme,
-          keymap.of([
-            { key: 'Mod-Enter', run: () => (finish(true), true) },
-            ...searchKeymap,
-            // 検索パネルが開いていれば、先に検索パネルの Esc が閉じる。
-            { key: 'Escape', run: () => (finish(false), true) },
-            ...historyKeymap,
-            indentWithTab,
-            ...defaultKeymap
-          ]),
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) scheduleBackup();
-          })
-        ]
+    extensions = [
+      history(),
+      drawSelection(),
+      highlightActiveLine(),
+      highlightSelectionMatches(),
+      EditorView.lineWrapping,
+      markdown(),
+      syntaxHighlighting(markdownStyle),
+      placeholder('ここに文章を書いて、Cmd+Enter で入力先に送ります'),
+      theme,
+      keymap.of([
+        { key: 'Mod-Enter', run: () => (finish(true), true) },
+        ...searchKeymap,
+        // 検索パネルが開いていれば、先に検索パネルの Esc が閉じる。
+        { key: 'Escape', run: () => (finish(false), true) },
+        ...historyKeymap,
+        indentWithTab,
+        ...defaultKeymap
+      ]),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) scheduleBackup();
       })
-    });
+    ];
+    view = new EditorView({ parent: host, state: EditorState.create({ extensions }) });
     open();
     const unlisten = listen('textpad-open', open);
     return () => {

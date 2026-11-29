@@ -644,35 +644,47 @@ fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
     }
     let request = textpad::Request::Open {
         session,
-        seed: seed.clone(),
+        seed,
         anchor,
         target_pid,
     };
-    match crate::textpad::open(&app, &request) {
-        Ok(generation) => RUNTIME.with(|runtime| {
-            if let Some(target) = runtime.borrow_mut().as_mut().and_then(|runtime| runtime.textpad.as_mut()) {
+    crate::textpad::open(&app, request, move |result| textpad_opened(session, result));
+    true
+}
+
+/// 補助プロセスに開く指示を送り終えた。
+fn textpad_opened(session: u64, result: std::io::Result<u64>) {
+    match result {
+        Ok(generation) => {
+            let current = RUNTIME.with(|runtime| {
+                let mut runtime = runtime.borrow_mut();
+                let target = runtime.as_mut()?.textpad.as_mut().filter(|target| target.session == session)?;
                 target.helper = Some(generation);
+                Some(())
+            });
+            // 世代を覚える前に補助プロセスが終わっていたら、終わった知らせは対象を見つけられずに捨てられている。
+            if current.is_some() && !crate::textpad::is_running(generation) {
+                textpad_stopped(generation);
             }
-        }),
+        }
         Err(error) => {
             eprintln!("kayoiji: textpad: {error}");
-            // 開けなかった。移すはずだった文字列を失わないように、入力先に確定する。
-            RUNTIME.with(|runtime| {
-                if let Some(runtime) = runtime.borrow_mut().as_mut() {
-                    runtime.textpad = None;
+            // 開けなかった。移すはずだった文字列を失わないように、開いた時の入力先にすぐ戻す。
+            let restore = RUNTIME.with(|runtime| {
+                let mut runtime = runtime.borrow_mut();
+                let runtime = runtime.as_mut()?;
+                let target = runtime.textpad.as_ref()?;
+                if target.session != session || target.pending.is_some() {
+                    return None;
                 }
+                let target = runtime.textpad.take()?;
+                Some((target.seed, target.client))
             });
-            apply(
-                client,
-                Output {
-                    consumed: true,
-                    commit: seed,
-                    ..Output::default()
-                },
-            );
+            if let Some((seed, client)) = restore.filter(|(seed, _)| !seed.is_empty()) {
+                insert_text(&client, &seed);
+            }
         }
     }
-    true
 }
 
 /// 流し込みを待っている文章があれば、すぐに入れる。つながり直した入力先が無ければ、開いた時の入力先に入れる。

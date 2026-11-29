@@ -3,7 +3,8 @@
   import { listen } from '@tauri-apps/api/event';
   import { onMount, tick } from 'svelte';
   import EmojiGrid from '$lib/EmojiGrid.svelte';
-  import { suggestion, type Review, type Spelling, type View } from '$lib/types';
+  import { shortcutLabel } from '$lib/shortcut';
+  import { suggestion, type AppStatus, type Review, type Spelling, type View } from '$lib/types';
 
   /** 入力メソッドから届く、綴りの検査の結果。 */
   interface SpellingReport {
@@ -45,7 +46,22 @@
     });
   }
 
+  let textpadKey = $state('');
+
+  // 設定は変わることがあるので、入力を始めるたびに読み直す。
+  async function loadTextpadKey() {
+    try {
+      const status = await invoke<AppStatus>('app_status');
+      textpadKey = shortcutLabel(status.settings.textpad_shortcut);
+    } catch {
+      textpadKey = '';
+    }
+    // 案内が増えて幅が変わる。表示中なら大きさを測り直す。
+    if (view.mode === 'composing') await fit();
+  }
+
   function show(next: View) {
+    if (next.mode === 'composing' && view.mode !== 'composing') loadTextpadKey();
     // 英文が変わったら、前の英文に対する結果を消す。新しい結果は、この後に届く。
     if (next.mode !== 'checking' || next.reading !== view.reading) {
       report = null;
@@ -176,6 +192,7 @@
       <span>Space 変換</span>
       <span>Enter 確定</span>
       <span>{view.input_mode === 'japanese' ? 'Esc 取消' : 'Esc 英字'}</span>
+      {#if textpadKey}<span>{textpadKey} テキストパッド</span>{/if}
     </div>
   {/if}
 </div>

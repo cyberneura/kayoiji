@@ -5,7 +5,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use kayoiji_core::textpad::{decode, encode, Reply, Request};
@@ -35,9 +36,32 @@ fn helper_path() -> PathBuf {
     PathBuf::from(bundle).join("Contents").join(HELPER_PATH)
 }
 
-/// テキストパッドを開く。補助プロセスが動いていなければ起動する。終わっていたら、起動し直して送り直す。
-/// 指示を受け取った補助プロセスの世代を返す。その世代が終わった時に `imk::textpad_stopped` が呼ばれる。
-pub fn open(app: &AppHandle, request: &Request) -> io::Result<u64> {
+type Done = Box<dyn FnOnce(io::Result<u64>) + Send>;
+
+static QUEUE: OnceLock<Sender<(Request, Done)>> = OnceLock::new();
+
+/// テキストパッドを開く。補助プロセスの起動と指示の書き込みは作業スレッドで行い、結果 (指示を受け取った
+/// 補助プロセスの世代) を `done` にメインスレッドで渡す。その世代が終わった時に `imk::textpad_stopped` が呼ばれる。
+/// 作業スレッドを 1 本にしているのは、続けて開いた時に指示が届く順番を入れ替えないため。
+pub fn open(app: &AppHandle, request: Request, done: impl FnOnce(io::Result<u64>) + Send + 'static) {
+    let queue = QUEUE.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<(Request, Done)>();
+        let app = app.clone();
+        thread::spawn(move || {
+            for (request, done) in receiver {
+                let result = send(&app, &request);
+                let _ = app.run_on_main_thread(move || done(result));
+            }
+        });
+        sender
+    });
+    if let Err(mpsc::SendError((_, done))) = queue.send((request, Box::new(done))) {
+        done(Err(io::Error::other("the text pad worker has stopped")));
+    }
+}
+
+/// 補助プロセスが動いていなければ起動して、指示を書く。終わっていたら、起動し直して送り直す。
+fn send(app: &AppHandle, request: &Request) -> io::Result<u64> {
     let line = encode(request);
     let mut helper = HELPER.lock().expect("helper lock");
     for _ in 0..2 {
@@ -55,6 +79,15 @@ pub fn open(app: &AppHandle, request: &Request) -> io::Result<u64> {
         }
     }
     Err(io::Error::other("the text pad helper does not accept requests"))
+}
+
+/// その世代の補助プロセスが、まだ動いているものとして残っているか。
+pub fn is_running(generation: u64) -> bool {
+    HELPER
+        .lock()
+        .expect("helper lock")
+        .as_ref()
+        .is_some_and(|running| running.generation == generation)
 }
 
 /// 終わった補助プロセスを、メインスレッドとロックの外で待って片付ける。

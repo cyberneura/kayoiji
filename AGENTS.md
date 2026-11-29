@@ -56,6 +56,10 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 入力モードやアイコンを変えた版は、ログインし直すまで、システム設定の一覧やメニューバーに前の内容が残る
   ことがある。OS が持っている内容は、`TISCreateInputSourceList` を読むだけの Swift で確かめられる
   (入力ソースを登録・有効化・選択するコマンドは、利用者に断らずに実行しない)
+- 入力メニューで Kayoiji がグレーアウトし、「かな」で入力先に表示できない文字が入る時は、OS が保存した入力ソース
+  (`com.apple.HIToolbox` の `AppleEnabledInputSources`) と TIS の報告が食い違っていることがある。
+  システム設定で Kayoiji を外して追加し直すと直る。`pnpm tauri build` はビルドした `target/` の `Kayoiji.app` を
+  LaunchServices に登録するので、同じバンドル ID が 2 つ登録された状態になる (`lsregister -u` で外せる)
 - 打鍵の文字は、Shift を反映した `characters` から取る (`imk.rs` の `key_press`)。
   `charactersIgnoringModifiers` は、入力メソッドに届く時には Shift も無視した小文字になっている
 - メニューバーのアイコンは `scripts/make-menu-icon.swift` で作る

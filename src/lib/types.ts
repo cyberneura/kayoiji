@@ -58,6 +58,12 @@ export interface View {
   page: number;
   page_count: number;
   emoji: EmojiView | null;
+  /** 変換中の文節ごとの表記。 */
+  segments: string[];
+  /** `segments` の中で、候補を選んでいる文節。 */
+  focus: number | null;
+  /** 絞り込み中の読み (かな)。絞り込んでいなければ null。 */
+  narrowing: string | null;
 }
 
 /** 絵文字モードの内容。Rust 側の `kayoiji_core::emoji_search::EmojiView` と同じ形。 */

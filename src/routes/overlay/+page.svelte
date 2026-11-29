@@ -21,7 +21,10 @@
     selected: null,
     page: 0,
     page_count: 0,
-    emoji: null
+    emoji: null,
+    segments: [],
+    focus: null,
+    narrowing: null
   });
   let panel = $state<HTMLElement>();
   let report = $state<SpellingReport | null>(null);
@@ -84,6 +87,24 @@
   class="flex w-max flex-col bg-white text-sm whitespace-nowrap text-gray-900 select-none dark:bg-gray-800 dark:text-gray-100"
 >
   {#if view.mode === 'converting'}
+    {#if view.segments.length > 1}
+      <!-- 入力先によっては、候補を選んでいる文節が未確定文字列の中で見分けられないので、ここでも示す。 -->
+      <div class="flex items-center border-b border-gray-200 px-2 py-1 dark:border-gray-700">
+        {#each view.segments as segment, index}
+          <span
+            class="rounded px-0.5 {index === view.focus
+              ? 'bg-amber-200 font-medium text-gray-900 underline decoration-2 underline-offset-4 dark:bg-amber-400'
+              : 'text-gray-500 dark:text-gray-400'}">{segment}</span
+          >
+        {/each}
+      </div>
+    {/if}
+    {#if view.narrowing !== null}
+      <div class="flex items-center gap-2 border-b border-gray-200 px-3 py-1 text-xs dark:border-gray-700">
+        <span class="text-gray-500 dark:text-gray-400">絞り込み</span>
+        <span class="min-w-8 border-b border-indigo-600 font-medium">{view.narrowing}</span>
+      </div>
+    {/if}
     <ol class="flex flex-col py-1">
       {#each view.candidates as candidate, index}
         <li
@@ -94,13 +115,16 @@
           <span class="w-3 text-xs opacity-60">{index + 1}</span>
           <span>{candidate}</span>
         </li>
+      {:else}
+        <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">見つかりません</li>
       {/each}
     </ol>
     <div
       class="flex items-center justify-between gap-4 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
     >
       <span>{view.reading}</span>
-      <span>{view.page + 1}/{view.page_count}</span>
+      <span>{view.narrowing !== null ? 'Enter 選択  Esc 戻る' : '/ 絞り込み'}</span>
+      <span>{view.page + 1}/{Math.max(view.page_count, 1)}</span>
     </div>
   {:else if view.mode === 'checking'}
     <dl class="flex max-w-lg flex-col gap-1 px-3 py-2 text-xs whitespace-normal">

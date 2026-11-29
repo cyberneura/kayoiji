@@ -15,9 +15,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMenu, NSMenuItem, NSScreen,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMarkedClauseSegmentAttributeName,
+    NSMenu, NSMenuItem, NSScreen, NSUnderlineStyle, NSUnderlineStyleAttributeName,
 };
-use objc2_foundation::{ns_string, NSAttributedString, NSBundle, NSNotFound, NSRange, NSRect, NSString};
+use objc2_foundation::{
+    ns_string, NSAttributedString, NSBundle, NSMutableAttributedString, NSNotFound, NSNumber, NSRange, NSRect,
+    NSString,
+};
 use objc2_input_method_kit::{IMKInputController, IMKServer};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -616,26 +620,67 @@ fn apply(client: &AnyObject, output: Output) {
         return;
     }
     let text = NSString::from_str(&output.preedit);
+    let utf16_len =
+        |skip: usize, take: usize| -> usize { output.preedit.chars().skip(skip).take(take).map(char::len_utf16).sum() };
     // 変換中は、候補を選んでいる文節を選択範囲として示す。それ以外は末尾にキャレットを置く。
     let selection = match output.focus {
-        Some((start, length)) => {
-            let utf16_len = |skip: usize, take: usize| -> usize {
-                output.preedit.chars().skip(skip).take(take).map(char::len_utf16).sum()
-            };
-            NSRange::new(utf16_len(0, start), utf16_len(start, length))
-        }
+        Some((start, length)) => NSRange::new(utf16_len(0, start), utf16_len(start, length)),
         None => NSRange::new(text.length(), 0),
+    };
+    let attributed = marked_clauses(&text, &output, utf16_len);
+    let marked: &AnyObject = match &attributed {
+        Some(attributed) => attributed,
+        None => &text,
     };
     // SAFETY: `setMarkedText:selectionRange:replacementRange:` は IMKTextInput のメソッド。
     // 文字列と範囲は呼び出しの間有効。
     let _: () = unsafe {
         msg_send![
             client,
-            setMarkedText: &*text,
+            setMarkedText: marked,
             selectionRange: selection,
             replacementRange: replacement
         ]
     };
+}
+
+/// 入力先に渡す未確定文字列。変換中は文節ごとに下線を引き、候補を選んでいる文節を太い下線にする。
+/// 選択範囲だけでは、候補を選んでいる文節を描き分けない入力先がある。
+fn marked_clauses(
+    text: &NSString,
+    output: &Output,
+    utf16_len: impl Fn(usize, usize) -> usize,
+) -> Option<Retained<NSMutableAttributedString>> {
+    if output.clauses.is_empty() {
+        return None;
+    }
+    let attributed = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), text);
+    let mut start = 0;
+    for (index, &length) in output.clauses.iter().enumerate() {
+        let range = NSRange::new(utf16_len(0, start), utf16_len(start, length));
+        let focused = output.focus.is_some_and(|(focus, _)| focus == start);
+        let style = if focused {
+            NSUnderlineStyle::Thick
+        } else {
+            NSUnderlineStyle::Single
+        };
+        // SAFETY: 下線の値は NSUnderlineStyle の NSNumber、文節の値は文節の番号の NSNumber。
+        // 範囲は文字列の中にある。
+        unsafe {
+            attributed.addAttribute_value_range(
+                NSUnderlineStyleAttributeName,
+                &NSNumber::new_isize(style.0),
+                range,
+            );
+            attributed.addAttribute_value_range(
+                NSMarkedClauseSegmentAttributeName,
+                &NSNumber::new_usize(index),
+                range,
+            );
+        }
+        start += length;
+    }
+    Some(attributed)
 }
 
 /// 未確定文字列の先頭の位置を、左上を原点とする座標で返す。
@@ -717,6 +762,7 @@ fn commit_all(client: Option<&AnyObject>) {
                 commit,
                 preedit: String::new(),
                 focus: None,
+                clauses: Vec::new(),
             },
         );
     }

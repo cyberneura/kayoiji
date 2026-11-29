@@ -5,6 +5,7 @@ use std::io;
 use std::path::Path;
 
 use crate::engine::EngineConfig;
+use crate::shortcut::Shortcut;
 use serde::{Deserialize, Serialize};
 
 /// 設定できる打鍵の間隔の範囲 (ミリ秒)。
@@ -18,6 +19,8 @@ pub struct Settings {
     pub auto_switch: bool,
     /// 日本語入力で、何も入力していない時に英語を打ち始めたら (大文字、英語が続く記号、スペース)、直接入力に切り替える。
     pub leave_japanese_for_english: bool,
+    /// 入力中にテキストパッド (文章を書いてから入力先へ流し込むエディター) を開くキー。
+    pub textpad_shortcut: String,
 }
 
 impl Default for Settings {
@@ -26,6 +29,7 @@ impl Default for Settings {
             sequence_timeout_ms: EngineConfig::default().sequence_timeout_ms,
             auto_switch: false,
             leave_japanese_for_english: false,
+            textpad_shortcut: "cmd+space".to_string(),
         }
     }
 }
@@ -64,7 +68,12 @@ impl Settings {
                 SEQUENCE_TIMEOUT_RANGE.end()
             ));
         }
+        self.textpad_shortcut()?;
         Ok(())
+    }
+
+    pub fn textpad_shortcut(&self) -> Result<Shortcut, String> {
+        self.textpad_shortcut.parse()
     }
 
     pub fn engine_config(&self) -> EngineConfig {
@@ -99,6 +108,7 @@ mod tests {
             sequence_timeout_ms: 350,
             auto_switch: true,
             leave_japanese_for_english: true,
+            textpad_shortcut: "cmd+shift+e".to_string(),
         };
 
         // Act
@@ -153,6 +163,11 @@ mod tests {
             sequence_timeout_ms: 5000,
             ..Settings::default()
         };
+        let unreadable_shortcut = Settings {
+            textpad_shortcut: "e".to_string(),
+            ..Settings::default()
+        };
+        assert!(unreadable_shortcut.validate().is_err());
         assert!(too_short.validate().is_err());
         assert!(too_long.validate().is_err());
         assert!(Settings::default().validate().is_ok());

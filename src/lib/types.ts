@@ -88,6 +88,8 @@ export interface Settings {
   auto_switch: boolean;
   /** 日本語入力で英語を打ち始めたら (大文字、ローマ字として読めない並び)、直接入力に切り替える。 */
   leave_japanese_for_english: boolean;
+  /** 入力中にテキストパッドを開くキー (`cmd+space` など)。 */
+  textpad_shortcut: string;
 }
 
 export interface AppStatus {
@@ -100,4 +102,22 @@ export interface AppStatus {
   rules_path: string;
   /** 起動時に読めなかった利用者のファイルと、その理由。 */
   warnings: string[];
+}
+
+/** テキストパッドを開いてから閉じるまで。Rust 側の `TextpadSession` と同じ形。 */
+export interface TextpadSession {
+  /** 入力メソッドが開くたびに付ける番号。閉じる時に送り返す。 */
+  request: number;
+  /** 内容の控えの ID。 */
+  id: string;
+  /** 開いた時に入力中だった文字列。 */
+  seed: string;
+}
+
+/** テキストパッドの内容の控え。Rust 側の `textpad::Entry` と同じ形。 */
+export interface TextpadEntry {
+  id: string;
+  /** 最後に書き込んだ時刻 (UNIX 時間のミリ秒)。 */
+  modified_ms: number;
+  preview: string;
 }

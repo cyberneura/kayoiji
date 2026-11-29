@@ -14,6 +14,7 @@
     ['Shift + ← / →', '変換中: 文節を縮める / 伸ばす'],
     ['1 - 9', '候補を番号で選ぶ'],
     ['/', '変換中: 候補を別の読みで絞り込む (Enter で選ぶ、Esc でやめる)'],
+    ['Cmd + Space', 'テキストパッドを開く (キーは設定で変えられる)。Cmd + Enter で入力先に送る'],
     ['Ctrl + K / F7', 'カタカナにする'],
     ['英数 / 無変換', '直接入力にする (文字のキーをそのまま入力する)']
   ];
@@ -47,6 +48,15 @@
     ['Backspace', '検索語を 1 文字消す。空なら絵文字モードをやめる'],
     ['Esc', '肌の色の違いを閉じる。出ていなければ、絵文字モードをやめる']
   ];
+  // 設定画面は入力メソッドのプロセスの中にあるので、文字を打たせる欄を置かない。打つと、同じプロセスの
+  // 入力メソッドへの問い合わせでメインスレッドが止まる。キーは一覧から選ばせる。
+  const textpadShortcuts = ['cmd+space', 'cmd+shift+space', 'option+space', 'ctrl+option+t', 'cmd+shift+e'];
+  const shortcutChoices = $derived(
+    status && !textpadShortcuts.includes(status.settings.textpad_shortcut)
+      ? [status.settings.textpad_shortcut, ...textpadShortcuts]
+      : textpadShortcuts
+  );
+
   const keys = $derived([...commonKeys, ...(status?.settings.auto_switch ? autoKeys : japaneseKeys)]);
 
   async function refresh() {
@@ -157,6 +167,25 @@
           />
           <span class="text-xs text-gray-500 dark:text-gray-400">
             自動切り替えで使います。これより間隔が空いた単語は、英語として確定します。
+          </span>
+        </div>
+      </label>
+
+      <label class="flex flex-col gap-1">
+        <span>テキストパッドを開くキー</span>
+        <div class="flex items-center gap-3">
+          <select
+            data-annotate="input-textpad-shortcut"
+            class="w-44 rounded border border-gray-300 bg-white px-2 py-1 font-mono dark:border-gray-600 dark:bg-gray-700"
+            bind:value={status.settings.textpad_shortcut}
+            onchange={save}
+          >
+            {#each shortcutChoices as shortcut}
+              <option value={shortcut}>{shortcut}</option>
+            {/each}
+          </select>
+          <span class="text-xs text-gray-500 dark:text-gray-400">
+            Kayoiji で入力中にこのキーを押すと、エディターが開きます。Cmd+Enter で、書いた文章を入力先に送ります。macOS の既定では Cmd+Space は Spotlight が使うので、Spotlight のキーを変えるか、別のキーを選んでください。一覧に無い組み合わせは settings.toml の textpad_shortcut に書けます。
           </span>
         </div>
       </label>

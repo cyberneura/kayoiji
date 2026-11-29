@@ -5,6 +5,8 @@ mod input_source;
 #[cfg(target_os = "macos")]
 mod keys;
 mod overlay;
+#[cfg(target_os = "macos")]
+mod textpad;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -17,8 +19,9 @@ use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 
-use overlay::Overlay;
 use kayoiji_core::settings::Settings;
+use kayoiji_core::shortcut::Shortcut;
+use overlay::Overlay;
 
 const SETTINGS_WINDOW: &str = "settings";
 const ABOUT_WINDOW: &str = "about";
@@ -101,6 +104,15 @@ fn apply_engine_config(app: &AppHandle, engine: Arc<Mutex<Engine>>, config: Engi
 #[cfg(not(target_os = "macos"))]
 fn apply_engine_config(_app: &AppHandle, engine: Arc<Mutex<Engine>>, config: EngineConfig) {
     engine.lock().expect("engine lock").set_config(config);
+}
+
+pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
+    app.state::<AppState>()
+        .settings
+        .lock()
+        .expect("settings lock")
+        .textpad_shortcut()
+        .ok()
 }
 
 pub(crate) fn auto_switch_enabled(app: &AppHandle) -> bool {
@@ -224,7 +236,13 @@ mod tests {
     use super::*;
 
     /// 配布物に入るクレートの `Cargo.toml` (アプリと、そのワークスペース内の依存)。
-    const SHIPPED_MANIFESTS: [&str; 3] = ["Cargo.toml", "../crates/kayoiji-core/Cargo.toml", "../crates/kayoiji-check/Cargo.toml"];
+    /// テキストパッドの補助プロセスも、Kayoiji.app に入れて配る。
+    const SHIPPED_MANIFESTS: [&str; 4] = [
+        "Cargo.toml",
+        "../crates/kayoiji-core/Cargo.toml",
+        "../crates/kayoiji-check/Cargo.toml",
+        "../textpad/src-tauri/Cargo.toml",
+    ];
 
     #[test]
     fn third_party_notices_list_every_direct_dependency() {

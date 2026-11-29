@@ -11,12 +11,14 @@ use std::time::{Duration, Instant};
 use kayoiji_check::review::{Event, Review, Reviewer};
 use kayoiji_check::spelling::{self, Guesses, Spelling};
 use kayoiji_core::engine::{Engine, EngineConfig, InputMode, Key, Mode, Output, View};
+use kayoiji_core::textpad;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSMarkedClauseSegmentAttributeName,
-    NSMenu, NSMenuItem, NSScreen, NSUnderlineStyle, NSUnderlineStyleAttributeName,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSMarkedClauseSegmentAttributeName, NSMenu, NSMenuItem, NSRunningApplication, NSScreen,
+    NSUnderlineStyle, NSUnderlineStyleAttributeName, NSWorkspace,
 };
 use objc2_foundation::{
     ns_string, NSAttributedString, NSBundle, NSMutableAttributedString, NSNotFound, NSNumber, NSRange, NSRect,
@@ -27,7 +29,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 use crate::input_source;
-use crate::keys::{translate, KeyPress};
+use crate::keys::{self, translate, KeyPress};
 use crate::overlay::{self, Rect};
 
 /// Info.plist で、入力メソッドの接続名を指定するキー。
@@ -103,9 +105,32 @@ struct Runtime {
     check: EnglishCheck,
     /// 英文チェックの訂正文と訳を作る補助プロセス。起動できていなければ `None`。
     reviewer: Option<Reviewer>,
+    /// テキストパッドを開いた時の入力先。閉じた時に戻る先と、流し込む先。
+    textpad: Option<TextpadTarget>,
     /// 保持していないと、OS からの接続を受けられなくなる。
     _server: Retained<IMKServer>,
 }
+
+struct TextpadTarget {
+    /// 開くたびに変わる番号。前に開いた時の返事やタイマーが、今の流し込みを横取りしないようにする。
+    session: u64,
+    app: Option<Retained<NSRunningApplication>>,
+    client: Retained<AnyObject>,
+    /// テキストパッドを開いた後に、開いた時のアプリでつながり直した入力先。流し込む文章が届く前に
+    /// つながり直すこともある。Electron のアプリは、つながり直した後は前の入力先で文字を受け付けない。
+    reconnected: Option<Retained<AnyObject>>,
+    /// 流し込む文章。入力先のアプリに戻って、入力先が入力メソッドにつながってから入れる。
+    pending: Option<String>,
+    /// 開いた時に入力中だった文字列。テキストパッドが返事をせずに終わったら、入力先に戻す。
+    seed: String,
+    /// 開く指示を受け取った補助プロセスの世代。この世代が終わった時だけ、入力中だった文字列を戻す。
+    helper: Option<u64>,
+}
+
+static TEXTPAD_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// テキストパッドから戻った入力先がつながるのを待つ時間。過ぎたら、開いた時の入力先に流し込む。
+const TEXTPAD_INSERT_WAIT: Duration = Duration::from_millis(600);
 
 thread_local! {
     // InputMethodKit のコールバックは、すべてメインスレッドで呼ばれる。
@@ -138,8 +163,24 @@ define_class!(
             commit_all(client);
         }
 
+        /// 入力先が、この入力メソッドにつながった時に呼ばれる。
+        #[unsafe(method(activateServer:))]
+        fn activate_server(&self, client: Option<&AnyObject>) {
+            if let Some(client) = client {
+                let session = RUNTIME.with(|runtime| {
+                    runtime.borrow().as_ref()?.textpad.as_ref().map(|target| target.session)
+                });
+                if let Some(session) = session {
+                    insert_textpad_text(Some(client), session);
+                }
+            }
+        }
+
         #[unsafe(method(deactivateServer:))]
         fn deactivate_server(&self, client: Option<&AnyObject>) {
+            if let Some(client) = client {
+                forget_reconnected(client);
+            }
             commit_all(client);
         }
 
@@ -270,6 +311,7 @@ pub fn start(app: AppHandle, engine: Arc<Mutex<Engine>>) -> bool {
             commit_count: 0,
             check: EnglishCheck::default(),
             reviewer: None,
+            textpad: None,
             _server: server,
         });
     });
@@ -483,6 +525,9 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     let Some((key, reread)) = prepared else {
         return false;
     };
+    if opens_textpad(press, client) {
+        return true;
+    }
     // エンジンには渡さないが、入力先にも通さない。通すと、このキーで空白を入力する入力先がある。
     if key == Key::Henkan && settles_mode_switch() {
         return true;
@@ -533,6 +578,226 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
         input_source::select_ascii_layout();
     }
     consumed
+}
+
+/// 打鍵がテキストパッドを開くキーなら、入力中の文字列を持ってテキストパッドを開く。
+fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
+    let Some(app) = app_handle() else {
+        return false;
+    };
+    if !crate::textpad_shortcut(&app).is_some_and(|shortcut| keys::matches(press, &shortcut)) {
+        return false;
+    }
+    // テキストパッドそのものの中では開き直さない。
+    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
+    let bundle: Option<Retained<NSString>> = unsafe { msg_send![client, bundleIdentifier] };
+    if bundle.is_some_and(|bundle| bundle.to_string() == textpad::HELPER_BUNDLE_ID) {
+        return false;
+    }
+    // 未確定文字列を消す前に、その位置を取る。エディターをそこに出す。
+    let anchor = preedit_rect(client).map(|rect| textpad::Anchor {
+        x: rect.x,
+        y: rect.y,
+        width: rect.width,
+        height: rect.height,
+    });
+    // 前に送った文章の流し込みを待っている間に開き直したら、待っていた文章を先に入れる。
+    // 入れないと、開き直した時に流し込みの対象が入れ替わって、その文章はどこにも入らない。
+    flush_textpad_text();
+    let taken = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let mut engine = runtime.engine.lock().expect("engine lock");
+        let seed = engine.commit_composition();
+        let view = engine.view();
+        drop(engine);
+        runtime.last_view = view.clone();
+        // SAFETY: `client` は、この呼び出しの間有効な入力先のオブジェクト。
+        let client = unsafe { Retained::retain(client as *const AnyObject as *mut AnyObject) }?;
+        let target_app = NSWorkspace::sharedWorkspace().frontmostApplication();
+        let target_pid = target_app.as_ref().map(|app| app.processIdentifier());
+        let session = TEXTPAD_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        runtime.textpad = Some(TextpadTarget {
+            session,
+            app: target_app,
+            client,
+            reconnected: None,
+            pending: None,
+            seed: seed.clone(),
+            helper: None,
+        });
+        Some((seed, view, target_pid, session))
+    });
+    let Some((seed, view, target_pid, session)) = taken else {
+        return false;
+    };
+    // 入力中の文字列はテキストパッドへ移すので、入力先には確定せずに消す。
+    apply(
+        client,
+        Output {
+            consumed: true,
+            ..Output::default()
+        },
+    );
+    if let Err(error) = overlay::hide(&app, view) {
+        eprintln!("kayoiji: candidate window: {error}");
+    }
+    let request = textpad::Request::Open {
+        session,
+        seed: seed.clone(),
+        anchor,
+        target_pid,
+    };
+    match crate::textpad::open(&app, &request) {
+        Ok(generation) => RUNTIME.with(|runtime| {
+            if let Some(target) = runtime.borrow_mut().as_mut().and_then(|runtime| runtime.textpad.as_mut()) {
+                target.helper = Some(generation);
+            }
+        }),
+        Err(error) => {
+            eprintln!("kayoiji: textpad: {error}");
+            // 開けなかった。移すはずだった文字列を失わないように、入力先に確定する。
+            RUNTIME.with(|runtime| {
+                if let Some(runtime) = runtime.borrow_mut().as_mut() {
+                    runtime.textpad = None;
+                }
+            });
+            apply(
+                client,
+                Output {
+                    consumed: true,
+                    commit: seed,
+                    ..Output::default()
+                },
+            );
+        }
+    }
+    true
+}
+
+/// 流し込みを待っている文章があれば、すぐに入れる。つながり直した入力先が無ければ、開いた時の入力先に入れる。
+fn flush_textpad_text() {
+    let waiting = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        runtime.textpad.as_ref()?.pending.as_ref()?;
+        let target = runtime.textpad.take()?;
+        Some((target.pending?, target.reconnected.unwrap_or(target.client)))
+    });
+    if let Some((text, client)) = waiting {
+        insert_text(&client, &text);
+    }
+}
+
+/// テキストパッドの補助プロセスが終わった。返事を受け取らないままの流し込みの対象が残っていたら、
+/// 開いた時に入力中だった文字列を、送った文章と同じ手順で入力先に戻す (つながり直した入力先を待つ)。
+/// `generation` は終わった補助プロセスの世代。起動し直した補助プロセスで開いた対象には触らない。
+pub fn textpad_stopped(generation: u64) {
+    let orphaned = RUNTIME.with(|runtime| {
+        let runtime = runtime.borrow();
+        let target = runtime.as_ref()?.textpad.as_ref()?;
+        (target.pending.is_none() && target.helper == Some(generation)).then_some(target.session)
+    });
+    if let Some(session) = orphaned {
+        finish_textpad(session, None);
+    }
+}
+
+fn insert_text(client: &AnyObject, text: &str) {
+    let text = NSString::from_str(text);
+    let not_found = NSRange::new(NSNotFound as usize, 0);
+    // SAFETY: `insertText:replacementRange:` は IMKTextInput のメソッド。文字列は呼び出しの間有効。
+    let _: () = unsafe { msg_send![client, insertText: &*text, replacementRange: not_found] };
+}
+
+/// 入力先が入力メソッドから外れた。テキストパッドの流し込み先として覚えていたなら忘れる。
+/// 外れた入力先は、アプリによっては文字を受け付けない。
+fn forget_reconnected(client: &AnyObject) {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let Some(target) = runtime.as_mut().and_then(|runtime| runtime.textpad.as_mut()) else {
+            return;
+        };
+        if target
+            .reconnected
+            .as_ref()
+            .is_some_and(|reconnected| std::ptr::eq(&**reconnected, client))
+        {
+            target.reconnected = None;
+        }
+    });
+}
+
+/// テキストパッドが閉じた。開いた時のアプリへは、テキストパッドが前面を譲って戻している。
+/// `text` があれば、そのアプリの入力先に流し込む。
+pub fn finish_textpad(session: u64, text: Option<String>) {
+    let app = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        if runtime.textpad.as_ref()?.session != session {
+            return None;
+        }
+        let target = runtime.textpad.as_mut()?;
+        // 送らずに閉じたら、開く前に入力中だった文字列を、送った文章と同じ手順で戻す。
+        let text = text.or_else(|| Some(target.seed.clone()).filter(|seed| !seed.is_empty()));
+        if text.is_none() {
+            runtime.textpad = None;
+            return None;
+        }
+        target.pending = text;
+        Some((runtime.app.clone(), target.reconnected.clone()))
+    });
+    let Some((app, reconnected)) = app else {
+        return;
+    };
+    if let Some(client) = reconnected {
+        insert_textpad_text(Some(&client), session);
+        return;
+    }
+    thread::spawn(move || {
+        thread::sleep(TEXTPAD_INSERT_WAIT);
+        let _ = app.run_on_main_thread(move || insert_textpad_text(None, session));
+    });
+}
+
+/// 流し込む文章があれば、入力先に入れる。`client` が無ければ、テキストパッドを開いた時の入力先に入れる。
+/// 戻ったアプリでは、入力先が入力メソッドにつながり直す (`activateServer:`) ので、その入力先を使う。
+/// 開いた時の入力先は、アプリによっては、つながり直した後は文字を受け付けない。
+fn insert_textpad_text(client: Option<&AnyObject>, session: u64) {
+    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
+    let bundle: Option<Retained<NSString>> = client.and_then(|client| unsafe { msg_send![client, bundleIdentifier] });
+    // テキストパッドそのものの入力先は、開いている間につながる。そこには流し込まない。
+    if bundle.as_ref().is_some_and(|bundle| bundle.to_string() == textpad::HELPER_BUNDLE_ID) {
+        return;
+    }
+    let taken = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let target = runtime.textpad.as_mut()?;
+        if target.session != session {
+            return None;
+        }
+        // 別のアプリの入力先には入れない。開いた時のアプリが分からなければ、どのアプリの入力先かを
+        // 確かめられないので、つながり直した入力先は使わない。待つ時間が過ぎたら、開いた時の入力先に入れる。
+        let target_bundle = target.app.as_ref().and_then(|app| app.bundleIdentifier());
+        if client.is_some() && (target_bundle.is_none() || bundle != target_bundle) {
+            return None;
+        }
+        if target.pending.is_none() {
+            // 文章がまだ届いていない。届いた時に使えるように、つながり直した入力先を覚えておく。
+            if let Some(client) = client {
+                // SAFETY: `client` は、この呼び出しの間有効な入力先のオブジェクト。
+                target.reconnected = unsafe { Retained::retain(client as *const AnyObject as *mut AnyObject) };
+            }
+            return None;
+        }
+        let target = runtime.textpad.take()?;
+        Some((target.pending?, target.client))
+    });
+    let Some((text, saved)) = taken else {
+        return;
+    };
+    insert_text(client.unwrap_or(&saved), &text);
 }
 
 /// 今届いた「かな」キーが、OS が済ませた入力モードの切り替えの一部かどうか。

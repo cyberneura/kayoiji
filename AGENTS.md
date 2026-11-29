@@ -15,7 +15,10 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
   キーの読み替え (`keys.rs`) と候補ウインドウの内容 (`panel.rs`) はどの OS でもテストする
 - `src-tauri`: Tauri アプリ。`imk.rs` が InputMethodKit との接続、`overlay.rs` が候補ウインドウ
 - `pad/src-tauri`: KayoijiPad。エンジンを入力メソッドとして入れずに試すための、テキストエリアだけのアプリ
-- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、KayoijiPad の `/pad`)。
+- `textpad/src-tauri`: テキストパッドの補助アプリ。入力中に開くエディター (CodeMirror、`src/routes/textpad`) で、
+  書いた文章を入力先へ流し込む。`Kayoiji.app/Contents/Helpers` に入れて配り (`tauri.conf.json` の
+  `beforeBuildCommand` と `bundle.macOS.files`)、入力メソッドが常駐させる (`src-tauri/src/textpad.rs`)
+- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、KayoijiPad の `/pad`、テキストパッドの `/textpad`)。
   KayoijiPad のテキストの編集は `src/lib/pad.ts` にあり、`pad.test.ts` でテストする
 
 ## コマンド
@@ -77,6 +80,8 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 入力メソッドは OS が起動する。`pnpm tauri dev` では入力を試せないので、入力メソッドとしての確認は
   `./scripts/install-macos.sh` で入れ直して行う。入れ直すと利用者の入力環境が変わるので、
   利用者に断ってから行う
+- 入力メソッドのプロセスの中に、文字を入力させるウインドウを作らない。そのウインドウでの打鍵が同じプロセスの
+  入力メソッドへの問い合わせになり、メインスレッドが自分の返事を待って止まる。テキストパッドを別のプロセスにしたのはこのため
 - InputMethodKit のコールバックはメインスレッドで呼ばれる。入力先 (`client`) のメソッドを呼ぶ間は、
   `imk.rs` の `RUNTIME` を借用しない (入力先からの呼び出しが戻ってくることがある)
 - KayoijiPad を開発モードで起動している間は、Rust のソースを保存するたびにアプリが再起動する。

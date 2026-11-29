@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/kayoiji-core", "crates/kayoiji-check", "crates/kayoiji-cli", "crates/kayoiji-windows", "src-tauri", "pad/src-tauri"]
+members = ["crates/kayoiji-core", "crates/kayoiji-check", "crates/kayoiji-cli", "crates/kayoiji-windows", "src-tauri", "pad/src-tauri", "textpad/src-tauri"]
 
 [workspace.package]
 version = "0.8.1"

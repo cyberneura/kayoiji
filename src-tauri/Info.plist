@@ -83,7 +83,7 @@
 				<key>tsInputModeDefaultStateKey</key>
 				<true/>
 				<key>tsInputModeIsVisibleKey</key>
-				<true/>
+				<false/>
 				<key>tsInputModePrimaryInScriptKey</key>
 				<false/>
 			</dict>

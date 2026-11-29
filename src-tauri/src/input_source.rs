@@ -80,7 +80,16 @@ pub fn keep_one_mode_enabled(wanted: &str, unwanted: &str) {
         if let Some(source) = wanted_source {
             let added = enabled(source) || unwanted_source.is_some_and(enabled);
             if added {
-                let mut status = if enabled(source) { 0 } else { TISEnableInputSource(source) };
+                let was_enabled = enabled(source);
+                let mut status = if was_enabled { 0 } else { TISEnableInputSource(source) };
+                // 入力ソースを追加する画面に出さない入力モードは、有効にしても有効にならない。OS がエラーを返すとは
+                // 限らないので、取り直した一覧で確かめる。有効になっていないのに `unwanted` を無効にすると、
+                // Kayoiji の入力モードがどれも有効でなくなり、何も打てなくなる。
+                if status == 0 && !was_enabled && !enabled_now(wanted) {
+                    eprintln!("kayoiji: the input mode {wanted} did not become enabled");
+                    CFRelease(sources);
+                    return;
+                }
                 if let Some(other) = unwanted_source {
                     if status == 0 && flag(other, kTISPropertyInputSourceIsSelected) {
                         status = TISSelectInputSource(source);
@@ -95,5 +104,29 @@ pub fn keep_one_mode_enabled(wanted: &str, unwanted: &str) {
             }
         }
         CFRelease(sources);
+    }
+}
+
+/// 一覧を取り直して、入力ソース `identifier` が有効かを返す。前に取った一覧の入力ソースのプロパティが、
+/// 有効にした後に更新されるとは限らない。
+fn enabled_now(identifier: &str) -> bool {
+    // SAFETY: 一覧は呼び出し側が所有するので、最後に解放する。一覧の中の入力ソースは、一覧が生きている間だけ使う。
+    unsafe {
+        let sources = TISCreateInputSourceList(std::ptr::null(), 1);
+        if sources.is_null() {
+            return false;
+        }
+        let enabled = (0..CFArrayGetCount(sources))
+            .map(|index| CFArrayGetValueAtIndex(sources, index))
+            .find(|&source| {
+                let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceID);
+                !value.is_null() && (*value.cast::<NSString>()).to_string() == identifier
+            })
+            .is_some_and(|source| {
+                let value = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled);
+                !value.is_null() && CFBooleanGetValue(value) != 0
+            });
+        CFRelease(sources);
+        enabled
     }
 }

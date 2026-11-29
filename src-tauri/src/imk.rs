@@ -276,6 +276,10 @@ pub fn start(app: AppHandle, engine: Arc<Mutex<Engine>>) -> bool {
 
 /// OS の入力モードを、設定に合わせる。日本語入力と自動切り替えのうち、「かな」キーで入る側だけを
 /// 有効にする。メニューバーのアイコンが、その側のものになる。
+///
+/// 自動切り替えの入力モードは追加の画面に出さないので、有効にしても有効にならない。自動切り替えでアイコンが
+/// 通 になるのは、前の版で利用者が追加した自動切り替えが、まだ有効なままの時だけ。有効にできなければ
+/// 日本語入力を残す (`keep_one_mode_enabled`) ので、入力できなくなることはない。
 fn sync_input_mode() {
     let auto = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
@@ -805,6 +809,25 @@ mod tests {
         assert_eq!(modes, 2);
         assert_eq!(declared(JAPANESE_MODE_ID).as_deref(), Some(JAPANESE_MODE_ID));
         assert_eq!(declared(AUTO_MODE_ID).as_deref(), Some(AUTO_MODE_ID));
+    }
+
+    #[test]
+    fn only_the_japanese_mode_is_offered_in_the_list_to_add() {
+        // Arrange
+        let info_plist = include_str!("../Info.plist");
+
+        // Act
+        let visible = |identifier: &str| {
+            info_plist
+                .split_once(&format!("<key>{identifier}</key>"))
+                .and_then(|(_, mode)| mode.split_once("<key>tsInputModeIsVisibleKey</key>"))
+                .map(|(_, rest)| rest.trim_start().starts_with("<true/>"))
+        };
+
+        // Assert
+        // 自動切り替えは設定で選ぶもので、利用者が一覧から直接足すものではない。
+        assert_eq!(visible(JAPANESE_MODE_ID), Some(true));
+        assert_eq!(visible(AUTO_MODE_ID), Some(false));
     }
 
     fn review(corrected: &str, unchanged: bool) -> Review {

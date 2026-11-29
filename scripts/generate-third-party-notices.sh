@@ -82,7 +82,34 @@ HEADER
 const fs = require("fs");
 const path = require("path");
 
-const BUNDLED_PACKAGES = ["@sveltejs/kit", "@tauri-apps/api", "esm-env", "svelte", "tailwindcss"];
+const BUNDLED_PACKAGES = [
+  "@codemirror/autocomplete",
+  "@codemirror/commands",
+  "@codemirror/lang-css",
+  "@codemirror/lang-html",
+  "@codemirror/lang-javascript",
+  "@codemirror/lang-markdown",
+  "@codemirror/language",
+  "@codemirror/search",
+  "@codemirror/state",
+  "@codemirror/view",
+  "@lezer/common",
+  "@lezer/css",
+  "@lezer/highlight",
+  "@lezer/html",
+  "@lezer/javascript",
+  "@lezer/lr",
+  "@lezer/markdown",
+  "@marijn/find-cluster-break",
+  "@sveltejs/kit",
+  "@tauri-apps/api",
+  "crelt",
+  "esm-env",
+  "style-mod",
+  "svelte",
+  "tailwindcss",
+  "w3c-keyname",
+];
 
 const all = Object.values(JSON.parse(fs.readFileSync(process.env.ALL_JSON, "utf8"))).flat();
 for (const name of BUNDLED_PACKAGES) {

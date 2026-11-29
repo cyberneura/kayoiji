@@ -1,6 +1,7 @@
 //! macOS のキーイベントを、エンジンのキーに読み替える。
 
 use kayoiji_core::engine::{Key, Mode};
+use kayoiji_core::shortcut::{Shortcut, ShortcutKey};
 
 const KEY_RETURN: u16 = 36;
 const KEY_TAB: u16 = 48;
@@ -69,6 +70,20 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
     }
 }
 
+/// 打鍵が、設定したキーの組み合わせかどうか。
+pub fn matches(press: KeyPress, shortcut: &Shortcut) -> bool {
+    let modifiers = press.command == shortcut.command
+        && press.shift == shortcut.shift
+        && press.option == shortcut.option
+        && press.control == shortcut.control;
+    modifiers
+        && match shortcut.key {
+            ShortcutKey::Space => press.key_code == KEY_SPACE,
+            ShortcutKey::Return => press.key_code == KEY_RETURN || press.key_code == KEY_KEYPAD_ENTER,
+            ShortcutKey::Char(c) => press.character.map(|pressed| pressed.to_ascii_lowercase()) == Some(c),
+        }
+}
+
 /// キーの文字に Shift を反映する。入力メソッドに届く文字は、Shift を押していても小文字のことがある。
 pub fn with_shift(character: char, shift: bool) -> char {
     if shift && character.is_ascii_lowercase() {
@@ -86,6 +101,27 @@ fn is_function_key(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_matches_a_shortcut_only_with_the_same_modifiers() {
+        let shortcut: Shortcut = "cmd+space".parse().expect("valid");
+        let command_space = KeyPress {
+            command: true,
+            ..code(KEY_SPACE)
+        };
+        assert!(matches(command_space, &shortcut));
+        assert!(!matches(code(KEY_SPACE), &shortcut));
+        assert!(!matches(KeyPress { shift: true, ..command_space }, &shortcut));
+
+        // Shift を含む英字のキーは、Shift で大文字になって届く。
+        let shortcut: Shortcut = "cmd+shift+e".parse().expect("valid");
+        let press = KeyPress {
+            command: true,
+            shift: true,
+            ..character('E')
+        };
+        assert!(matches(press, &shortcut));
+    }
 
     #[test]
     fn shift_makes_a_lowercase_letter_uppercase() {

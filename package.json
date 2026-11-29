@@ -15,10 +15,18 @@
     "helper": "bash scripts/build-helper.sh",
     "notices": "bash scripts/generate-third-party-notices.sh",
     "pad": "cd pad && tauri dev",
-    "pad:build": "cd pad && tauri build"
+    "pad:build": "cd pad && tauri build",
+    "textpad:build": "cd textpad && tauri build --bundles app"
   },
   "license": "MIT",
   "dependencies": {
+    "@codemirror/commands": "^6.11.1",
+    "@codemirror/lang-markdown": "^6.5.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/search": "^6.7.2",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.43.15",
+    "@lezer/highlight": "^1.2.5",
     "@tailwindcss/vite": "^4.1.11",
     "@tauri-apps/api": "^2"
   },

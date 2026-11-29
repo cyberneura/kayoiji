@@ -14,4 +14,6 @@ pub mod resources;
 pub mod romaji;
 pub mod rules;
 pub mod settings;
+pub mod shortcut;
 pub mod simulate;
+pub mod textpad;

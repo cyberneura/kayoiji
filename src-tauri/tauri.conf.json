@@ -7,7 +7,7 @@
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "beforeBuildCommand": "pnpm build && pnpm textpad:build",
     "frontendDist": "../build"
   },
   "app": {
@@ -22,7 +22,10 @@
       "app"
     ],
     "macOS": {
-      "signingIdentity": "-"
+      "signingIdentity": "-",
+      "files": {
+        "Helpers/KayoijiTextpad.app": "../target/release/bundle/macos/KayoijiTextpad.app"
+      }
     },
     "icon": [
       "icons/32x32.png",

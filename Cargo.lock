@@ -1928,6 +1928,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "kayoiji-textpad"
+version = "0.8.1"
+dependencies = [
+ "kayoiji-core",
+ "objc2",
+ "objc2-app-kit",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+]
+
+[[package]]
 name = "kayoiji-windows"
 version = "0.8.1"
 dependencies = [

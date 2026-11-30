@@ -715,11 +715,31 @@ pub fn textpad_stopped(generation: u64) {
     }
 }
 
+/// テキストパッドの文章を入力先に入れる。変換の確定と同じく、未確定文字列を出してから、文章で置き換えて確定する。
+///
+/// 打鍵の処理の外から確定文字列だけを入れると、xterm.js のターミナル (Orca など) は、keydown の後の keyup を
+/// 見ていない間、その文字を捨てる。テキストパッドを開くキーの keyup は、前面になったテキストパッドに届くので、
+/// 戻った直後のターミナルはこの状態にある。未確定文字列の確定は、キーの状態に関係なく受け取る。
 fn insert_text(client: &AnyObject, text: &str) {
+    let marked = NSString::from_str(marked_part(text));
     let text = NSString::from_str(text);
     let not_found = NSRange::new(NSNotFound as usize, 0);
-    // SAFETY: `insertText:replacementRange:` は IMKTextInput のメソッド。文字列は呼び出しの間有効。
+    let caret = NSRange::new(marked.length(), 0);
+    // SAFETY: どちらも IMKTextInput のメソッド。文字列と範囲は呼び出しの間有効。
+    let _: () =
+        unsafe { msg_send![client, setMarkedText: &*marked, selectionRange: caret, replacementRange: not_found] };
     let _: () = unsafe { msg_send![client, insertText: &*text, replacementRange: not_found] };
+}
+
+/// 流し込む文章のうち、未確定文字列として先に出す部分。1 行目だけにする。
+///
+/// WebKit の入力欄は、改行を含む文字列を未確定文字列にできない。前の行を確定済みの文字として入れてしまい、
+/// 続く確定で文章の全体が入ると、前の行が 2 度入る。1 行目が空の時は、未確定文字列が始まるように空白を出す。
+fn marked_part(text: &str) -> &str {
+    match text.lines().next() {
+        Some(line) if !line.is_empty() => line,
+        _ => " ",
+    }
 }
 
 /// 入力先が入力メソッドから外れた。テキストパッドの流し込み先として覚えていたなら忘れる。
@@ -1109,6 +1129,25 @@ fn fire_timeout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_line_is_shown_as_marked_text() {
+        // Arrange
+        let cases = [
+            ("ls -la", "ls -la"),
+            ("1 行目\n2 行目\n", "1 行目"),
+            ("1 行目\r\n2 行目", "1 行目"),
+            ("\n2 行目", " "),
+            ("", " "),
+        ];
+        for (text, expected) in cases {
+            // Act
+            let marked = marked_part(text);
+            // Assert
+            assert_eq!(marked, expected, "{text:?}");
+            assert!(!marked.contains(['\n', '\r']));
+        }
+    }
 
     #[test]
     fn the_info_plist_declares_the_two_input_modes() {

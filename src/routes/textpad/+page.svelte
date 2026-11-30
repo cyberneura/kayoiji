@@ -113,10 +113,16 @@
     backupTimer = setTimeout(backup, BACKUP_DELAY_MS);
   }
 
+  let opening = 0;
+
   /** 開き直した時は、前の内容の控えを書いてから、新しい内容にする。 */
   async function open() {
+    const turn = ++opening;
     if (backupTimer !== undefined) await backup();
     const session = await invoke<TextpadSession>('textpad_session');
+    // 待っている間に次の開く指示が来たら、後の呼び出しに任せる。両方が内容を作り直すと、入力メソッドが
+    // 出し直した未確定文字列を、遅れた側が消す。
+    if (turn !== opening) return;
     sessionId = session.id;
     request = session.request;
     showHistory = false;
@@ -126,6 +132,11 @@
       EditorState.create({ doc: session.seed, selection: { anchor: session.seed.length }, extensions })
     );
     if (session.seed) scheduleBackup();
+    view?.focus();
+    // エディターの内容を作り終えたことを知らせる。補助アプリはウインドウを表示し、入力メソッドは、開く時に
+    // 取り出した未確定文字列をエディターに出し直す。先に表示したり出したりすると、上の作り直しで消える。
+    await invoke('textpad_ready', { request: session.request }).catch((cause) => (error = String(cause)));
+    // ウインドウは、上の知らせで表示される。隠れている間に置いたフォーカスが、表示した後も効くとは限らない。
     view?.focus();
   }
 

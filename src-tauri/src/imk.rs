@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use kayoiji_check::review::{Event, Review, Reviewer};
 use kayoiji_check::spelling::{self, Guesses, Spelling};
-use kayoiji_core::engine::{Engine, EngineConfig, InputMode, Key, Mode, Output, View};
+use kayoiji_core::engine::{Composition, Engine, EngineConfig, InputMode, Key, Mode, Output, View};
 use kayoiji_core::textpad;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
@@ -123,11 +123,29 @@ struct TextpadTarget {
     pending: Option<String>,
     /// 開いた時に入力中だった文字列。テキストパッドが返事をせずに終わったら、入力先に戻す。
     seed: String,
+    /// 開いた時にエンジンから取り出した未確定文字列。エディターの準備ができて、エディターの入力先がつながったら、
+    /// エンジンに戻してエディターに出し直す。出し直した後と、取り出すものが無かった時は `None`。
+    carry: Option<Composition>,
+    /// エディターが、開く指示のとおりの内容になった (`Reply::Ready`) 時刻。
+    ready: Option<Instant>,
+    /// 取り出した未確定文字列を、もうエディターに出し直さない。出し直す前に打鍵があった時に立てる。
+    stale: bool,
+    /// つながっている、テキストパッドのエディターの入力先。
+    pad: Option<Retained<AnyObject>>,
+    /// 未確定文字列をエディターに出し直してから、まだ打鍵していない。この間の Esc は、エディターを閉じる操作にする。
+    untouched: bool,
     /// 開く指示を受け取った補助プロセスの世代。この世代が終わった時だけ、入力中だった文字列を戻す。
     helper: Option<u64>,
 }
 
 static TEXTPAD_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// エディターの準備ができてから、取り出した未確定文字列をエディターに出し直せる時間。
+///
+/// エディターの入力先は、ウインドウが前面になった時につながる。これより遅れてつながるのは、利用者が入力ソースを
+/// メニューで切り替えてから戻した時で、その間にエディターの内容は進んでいる。遅れた時は出し直さず、閉じる時に
+/// 文字列として入れる。出し直す前に打鍵があった時も、出し直さない (`expire_textpad_carry`)。
+const TEXTPAD_DELIVERY_WINDOW: Duration = Duration::from_secs(2);
 
 /// テキストパッドから戻った入力先がつながるのを待つ時間。過ぎたら、開いた時の入力先に流し込む。
 const TEXTPAD_INSERT_WAIT: Duration = Duration::from_millis(600);
@@ -171,7 +189,11 @@ define_class!(
                     runtime.borrow().as_ref()?.textpad.as_ref().map(|target| target.session)
                 });
                 if let Some(session) = session {
-                    insert_textpad_text(Some(client), session);
+                    if is_textpad(client) {
+                        textpad_connected(client, session);
+                    } else {
+                        insert_textpad_text(Some(client), session);
+                    }
                 }
             }
         }
@@ -528,6 +550,10 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     if opens_textpad(press, client) {
         return true;
     }
+    if closes_untouched_textpad(key, client) {
+        return false;
+    }
+    expire_textpad_carry();
     // エンジンには渡さないが、入力先にも通さない。通すと、このキーで空白を入力する入力先がある。
     if key == Key::Henkan && settles_mode_switch() {
         return true;
@@ -589,9 +615,7 @@ fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
         return false;
     }
     // テキストパッドそのものの中では開き直さない。
-    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
-    let bundle: Option<Retained<NSString>> = unsafe { msg_send![client, bundleIdentifier] };
-    if bundle.is_some_and(|bundle| bundle.to_string() == textpad::HELPER_BUNDLE_ID) {
+    if is_textpad(client) {
         return false;
     }
     // 未確定文字列を消す前に、その位置を取る。エディターをそこに出す。
@@ -608,9 +632,24 @@ fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
         let mut engine = runtime.engine.lock().expect("engine lock");
-        let seed = engine.commit_composition();
+        // かなの入力中と変換中は、状態ごと取り出して、エディターで続きから入力できるようにする。
+        // 取り出した後のエンジンは空なので、エディターが開くまでの間の打鍵や入力先の切り替えは、普段どおりに動く。
+        let carry = engine.take_composition();
+        let seed = match &carry {
+            Some(composition) => composition.text().to_string(),
+            None => engine.commit_composition(),
+        };
         let view = engine.view();
         drop(engine);
+        // 前に開いた時に取り出した未確定文字列が、エディターに出し直されないまま残っていたら、今度のエディターの
+        // 初めの内容に足す。前の入力先は、もう文字を受け付けないことがあるので、そこには戻さない。
+        let inherited = runtime
+            .textpad
+            .as_mut()
+            .and_then(|target| target.carry.take())
+            .map(|composition| composition.text().to_string())
+            .unwrap_or_default();
+        let (initial, seed) = opening_texts(inherited, seed, carry.is_some());
         runtime.last_view = view.clone();
         // SAFETY: `client` は、この呼び出しの間有効な入力先のオブジェクト。
         let client = unsafe { Retained::retain(client as *const AnyObject as *mut AnyObject) }?;
@@ -623,10 +662,16 @@ fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
             client,
             reconnected: None,
             pending: None,
-            seed: seed.clone(),
+            seed,
+            // 未確定文字列として出し直すものは、エディターの初めの内容 (`initial`) にしない。両方に入れると 2 度入る。
+            carry,
+            ready: None,
+            stale: false,
+            pad: None,
+            untouched: false,
             helper: None,
         });
-        Some((seed, view, target_pid, session))
+        Some((initial, view, target_pid, session))
     });
     let Some((seed, view, target_pid, session)) = taken else {
         return false;
@@ -742,6 +787,172 @@ fn marked_part(text: &str) -> &str {
     }
 }
 
+/// 入力先が、テキストパッドのエディターか。
+fn is_textpad(client: &AnyObject) -> bool {
+    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
+    let bundle: Option<Retained<NSString>> = unsafe { msg_send![client, bundleIdentifier] };
+    bundle.is_some_and(|bundle| bundle.to_string() == textpad::HELPER_BUNDLE_ID)
+}
+
+/// テキストパッドのエディターの入力先が、入力メソッドにつながった。
+fn textpad_connected(client: &AnyObject, session: u64) {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let Some(target) = runtime.as_mut().and_then(|runtime| runtime.textpad.as_mut()) else {
+            return;
+        };
+        if target.session == session {
+            // SAFETY: `client` は、この呼び出しの間有効な入力先のオブジェクト。
+            target.pad = unsafe { Retained::retain(client as *const AnyObject as *mut AnyObject) };
+        }
+    });
+    deliver_to_textpad(session);
+}
+
+/// テキストパッドのエディターが、開く指示のとおりの内容になった。
+pub fn textpad_ready(session: u64) {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let Some(target) = runtime.as_mut().and_then(|runtime| runtime.textpad.as_mut()) else {
+            return;
+        };
+        if target.session == session {
+            target.ready = Some(Instant::now());
+        }
+    });
+    deliver_to_textpad(session);
+}
+
+/// 開いた時に取り出した未確定文字列を、エンジンに戻して、エディターに出し直す。
+///
+/// 出し直すのは、エディターの準備ができて、エディターの入力先がつながった後。準備の前に出すと、エディターが内容を
+/// 作り直す時に消える。出し直せない時 (取り出した後に何か入力した、入力モードが変わった、つながるのが遅れた) は、
+/// 何もせずに持ち続ける。エディターを閉じる時に、文字列として入力先に入る (`finish_textpad`)。
+fn deliver_to_textpad(session: u64) {
+    let delivered = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let target = runtime.textpad.as_mut()?;
+        if target.session != session || target.stale || target.ready?.elapsed() > TEXTPAD_DELIVERY_WINDOW {
+            return None;
+        }
+        let pad = target.pad.clone()?;
+        let composition = target.carry.take()?;
+        let mut engine = runtime.engine.lock().expect("engine lock");
+        match engine.restore_composition(composition) {
+            Ok(output) => {
+                let view = engine.view();
+                drop(engine);
+                // 続きの打鍵と、打鍵の間隔のタイマーの相手を、エディターにする。
+                runtime.client = Some(pad.clone());
+                if let Some(target) = runtime.textpad.as_mut() {
+                    target.untouched = true;
+                }
+                Some((pad, output, view))
+            }
+            Err(composition) => {
+                drop(engine);
+                runtime.textpad.as_mut()?.carry = Some(composition);
+                None
+            }
+        }
+    });
+    let Some((pad, output, view)) = delivered else {
+        return;
+    };
+    apply(&pad, output);
+    refresh_overlay(&pad, view);
+}
+
+/// 取り出した未確定文字列を、エディターに出し直す前に打鍵があった。もう出し直さない。
+///
+/// 出し直す前の打鍵は、利用者が入力モードを切り替えたか、別の文字を打ち始めたことを表す。その後で出し直すと、
+/// エディターの内容が進んだ所や、送る文章を画面が読み取った後に出て、送った文章にも入力先にも入らないことがある。
+/// 出し直さなかった分は、閉じる時に文字列として入力先に入る。
+fn expire_textpad_carry() {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        if let Some(target) = runtime.as_mut().and_then(|runtime| runtime.textpad.as_mut()) {
+            target.stale |= target.carry.is_some();
+        }
+    });
+}
+
+/// エディターに出し直した未確定文字列に触らないまま押した Esc か。そうなら、未確定文字列を消して、キーをエディターに通す。
+///
+/// 通した Esc で、エディターは送らずに閉じて、元の文字列が入力先に戻る。エンジンに渡すと、Esc は未確定文字列の
+/// 取り消しに使われて、閉じるのにもう 1 度押すことになる。自動切り替えでは、取り消した読みを英語として覚えてしまう。
+fn closes_untouched_textpad(key: Key, client: &AnyObject) -> bool {
+    let untouched = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let target = runtime.as_mut()?.textpad.as_mut()?;
+        // 出し直した後の最初の打鍵で、印を外す。
+        std::mem::take(&mut target.untouched).then_some(())
+    });
+    if untouched.is_none() || key != Key::Escape || !is_textpad(client) {
+        return false;
+    }
+    let cleared = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let mut engine = runtime.engine.lock().expect("engine lock");
+        engine.reset();
+        let view = engine.view();
+        drop(engine);
+        runtime.last_view = view.clone();
+        Some((runtime.app.clone(), view))
+    });
+    let Some((app, view)) = cleared else {
+        return false;
+    };
+    apply(
+        client,
+        Output {
+            consumed: true,
+            ..Output::default()
+        },
+    );
+    if let Err(error) = overlay::hide(&app, view) {
+        eprintln!("kayoiji: candidate window: {error}");
+    }
+    true
+}
+
+/// テキストパッドを開く時の、エディターの初めの内容と、送らずに閉じた時に入力先へ戻す文字列。
+///
+/// `inherited` は、前に開いた時に取り出して、エディターに出し直せなかった文字列。`seed` は、今入力中だった文字列。
+/// `carried` は、`seed` を未確定文字列として後で出し直すか。出し直すものは、初めの内容に入れない。両方に入れると 2 度入る。
+fn opening_texts(inherited: String, seed: String, carried: bool) -> (String, String) {
+    let initial = if carried {
+        inherited.clone()
+    } else {
+        inherited.clone() + &seed
+    };
+    (initial, inherited + &seed)
+}
+
+/// テキストパッドが閉じた時に、入力先に入れる文字列。
+///
+/// `sent` は送った文章。`undelivered` は、エディターに出し直せなかった未確定文字列で、エディターの内容に入っていないので、
+/// 送った文章の前に足す。送らずに閉じた時は、開く前に入力中だった文字列 (`seed`) を戻す。
+fn closing_text(sent: Option<String>, undelivered: Option<String>, seed: &str) -> Option<String> {
+    match sent {
+        Some(sent) => Some(undelivered.unwrap_or_default() + &sent),
+        None => Some(seed.to_string()).filter(|seed| !seed.is_empty()),
+    }
+}
+
+/// エンジンの未確定文字列が、テキストパッドのエディターのもので、外れた入力先 (`leaving`) がエディターではないか。
+///
+/// エディターに出し直した未確定文字列は、エディターのもの。開いた時の入力先が外れた知らせは、出し直した後に
+/// 届くことがある。その知らせで確定すると、元の入力先に入った上に、閉じた時にもう一度戻る。
+fn belongs_to_pad<T: ?Sized>(pad: Option<&T>, current: Option<&T>, leaving: Option<&T>) -> bool {
+    let Some(pad) = pad else {
+        return false;
+    };
+    current.is_some_and(|current| std::ptr::eq(pad, current)) && leaving.is_some_and(|leaving| !std::ptr::eq(pad, leaving))
+}
+
 /// 入力先が入力メソッドから外れた。テキストパッドの流し込み先として覚えていたなら忘れる。
 /// 外れた入力先は、アプリによっては文字を受け付けない。
 fn forget_reconnected(client: &AnyObject) {
@@ -757,29 +968,61 @@ fn forget_reconnected(client: &AnyObject) {
         {
             target.reconnected = None;
         }
+        if target.pad.as_ref().is_some_and(|pad| std::ptr::eq(&**pad, client)) {
+            target.pad = None;
+        }
     });
 }
 
 /// テキストパッドが閉じた。開いた時のアプリへは、テキストパッドが前面を譲って戻している。
 /// `text` があれば、そのアプリの入力先に流し込む。
 pub fn finish_textpad(session: u64, text: Option<String>) {
-    let app = RUNTIME.with(|runtime| {
+    let finished = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
         if runtime.textpad.as_ref()?.session != session {
             return None;
         }
-        let target = runtime.textpad.as_mut()?;
-        // 送らずに閉じたら、開く前に入力中だった文字列を、送った文章と同じ手順で戻す。
-        let text = text.or_else(|| Some(target.seed.clone()).filter(|seed| !seed.is_empty()));
-        if text.is_none() {
-            runtime.textpad = None;
-            return None;
+        // エディターで入力中だった未確定文字列は、送った文章に入っているか、閉じて捨てたもの。エンジンに残すと、
+        // 戻った入力先での次の打鍵が、その続きになる。エディターの入力先が外れる知らせは、これより後に届くことがある。
+        let composing_in_pad = match (&runtime.textpad.as_ref()?.pad, &runtime.client) {
+            (Some(pad), Some(client)) => std::ptr::eq(&**pad, &**client),
+            _ => false,
+        };
+        let view = composing_in_pad.then(|| {
+            let mut engine = runtime.engine.lock().expect("engine lock");
+            engine.reset();
+            engine.view()
+        });
+        if let Some(view) = &view {
+            runtime.client = None;
+            runtime.has_preedit = false;
+            runtime.last_view = view.clone();
         }
-        target.pending = text;
-        Some((runtime.app.clone(), target.reconnected.clone()))
+        let target = runtime.textpad.as_mut()?;
+        target.pad = None;
+        let undelivered = target.carry.take().map(|composition| composition.text().to_string());
+        let waiting = match closing_text(text, undelivered, &target.seed) {
+            Some(text) => {
+                target.pending = Some(text);
+                Some(target.reconnected.clone())
+            }
+            None => {
+                runtime.textpad = None;
+                None
+            }
+        };
+        Some((runtime.app.clone(), view, waiting))
     });
-    let Some((app, reconnected)) = app else {
+    let Some((app, view, waiting)) = finished else {
+        return;
+    };
+    if let Some(view) = view {
+        if let Err(error) = overlay::hide(&app, view) {
+            eprintln!("kayoiji: candidate window: {error}");
+        }
+    }
+    let Some(reconnected) = waiting else {
         return;
     };
     if let Some(client) = reconnected {
@@ -796,12 +1039,12 @@ pub fn finish_textpad(session: u64, text: Option<String>) {
 /// 戻ったアプリでは、入力先が入力メソッドにつながり直す (`activateServer:`) ので、その入力先を使う。
 /// 開いた時の入力先は、アプリによっては、つながり直した後は文字を受け付けない。
 fn insert_textpad_text(client: Option<&AnyObject>, session: u64) {
-    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
-    let bundle: Option<Retained<NSString>> = client.and_then(|client| unsafe { msg_send![client, bundleIdentifier] });
     // テキストパッドそのものの入力先は、開いている間につながる。そこには流し込まない。
-    if bundle.as_ref().is_some_and(|bundle| bundle.to_string() == textpad::HELPER_BUNDLE_ID) {
+    if client.is_some_and(is_textpad) {
         return;
     }
+    // SAFETY: `bundleIdentifier` は IMKTextInput のメソッドで、NSString か nil を返す。
+    let bundle: Option<Retained<NSString>> = client.and_then(|client| unsafe { msg_send![client, bundleIdentifier] });
     let taken = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
@@ -1036,6 +1279,10 @@ fn commit_all(client: Option<&AnyObject>) {
     let committed = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
+        let pad = runtime.textpad.as_ref().and_then(|target| target.pad.as_deref());
+        if belongs_to_pad(pad, runtime.client.as_deref(), client) {
+            return None;
+        }
         runtime.client = None;
         runtime.commit_count += 1;
         // 確定した英文に対する訂正案を残さない。残すと、次の Tab がその訂正案に使われて消える。
@@ -1129,6 +1376,63 @@ fn fire_timeout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_carried_composition_is_left_out_of_the_initial_editor_content() {
+        // Arrange
+        let text = |text: &str| text.to_string();
+        let cases = [
+            // (前の回の未配達, 今の文字列, 出し直すか) → (初めの内容, 閉じた時に戻す文字列)
+            ((text(""), text("しけん"), true), (text(""), text("しけん"))),
+            ((text(""), text("しけん"), false), (text("しけん"), text("しけん"))),
+            ((text("まえ"), text("しけん"), true), (text("まえ"), text("まえしけん"))),
+            ((text("まえ"), text("しけん"), false), (text("まえしけん"), text("まえしけん"))),
+            ((text(""), text(""), false), (text(""), text(""))),
+        ];
+        for ((inherited, seed, carried), expected) in cases {
+            // Act
+            let texts = opening_texts(inherited.clone(), seed.clone(), carried);
+            // Assert
+            assert_eq!(texts, expected, "{inherited:?} {seed:?} {carried}");
+        }
+    }
+
+    #[test]
+    fn closing_never_drops_the_text_typed_before_opening() {
+        // Arrange
+        let some = |text: &str| Some(text.to_string());
+        let cases = [
+            // (送った文章, 未配達, 開く前の文字列) → 入力先に入れる文字列
+            ((some("本文"), None, "しけん"), some("本文")),
+            ((some("本文"), some("しけん"), "しけん"), some("しけん本文")),
+            ((some(""), some("しけん"), "しけん"), some("しけん")),
+            ((None, None, "しけん"), some("しけん")),
+            ((None, some("しけん"), "しけん"), some("しけん")),
+            ((None, None, ""), None),
+        ];
+        for ((sent, undelivered, seed), expected) in cases {
+            // Act
+            let text = closing_text(sent.clone(), undelivered.clone(), seed);
+            // Assert
+            assert_eq!(text, expected, "{sent:?} {undelivered:?} {seed:?}");
+        }
+    }
+
+    #[test]
+    fn a_composition_shown_in_the_pad_is_not_committed_when_another_client_leaves() {
+        // Arrange
+        let (pad, origin) = (1, 2);
+
+        // Act / Assert: エディターで入力中に、開いた時の入力先が外れた知らせが遅れて届いた。
+        assert!(belongs_to_pad(Some(&pad), Some(&pad), Some(&origin)));
+        // エディター自身が外れた時と、エディターでの確定は、確定する。
+        assert!(!belongs_to_pad(Some(&pad), Some(&pad), Some(&pad)));
+        assert!(!belongs_to_pad(Some(&pad), Some(&pad), None));
+        // エディターで入力していない時 (未確定文字列は、ほかの入力先のもの) は、普段どおりに確定する。
+        assert!(!belongs_to_pad(Some(&pad), Some(&origin), Some(&origin)));
+        assert!(!belongs_to_pad(Some(&pad), None, Some(&origin)));
+        assert!(!belongs_to_pad(None, Some(&origin), Some(&origin)));
+    }
 
     #[test]
     fn only_the_first_line_is_shown_as_marked_text() {

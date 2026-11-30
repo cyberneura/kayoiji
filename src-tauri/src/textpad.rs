@@ -118,6 +118,9 @@ fn spawn(app: &AppHandle) -> io::Result<Helper> {
                 Some(Reply::Finished { session, text }) => {
                     let _ = handle.run_on_main_thread(move || crate::imk::finish_textpad(session, text));
                 }
+                Some(Reply::Ready { session }) => {
+                    let _ = handle.run_on_main_thread(move || crate::imk::textpad_ready(session));
+                }
                 None => eprintln!("kayoiji: unreadable reply from the text pad: {line}"),
             }
         }

@@ -550,6 +550,20 @@ enum State {
     Converting(Converting),
 }
 
+/// エンジンから取り出した、入力中の未確定文字列 (`Engine::take_composition`)。
+pub struct Composition {
+    state: Box<State>,
+    input_mode: InputMode,
+    text: String,
+}
+
+impl Composition {
+    /// 取り出した時に確定していたら、入力先に入っていた文字列。
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 pub struct Engine {
     detector: Detector,
     learning: Learning,
@@ -673,12 +687,53 @@ impl Engine {
     /// 未確定文字列を、表示されているとおりに確定する。入力先が切り替わる時に呼ぶ。
     /// 戻り値は、入力先に確定する文字列。
     pub fn commit_composition(&mut self) -> String {
-        let text = match &self.state {
-            State::Converting(converting) => converting.committed_text(),
-            _ => self.preedit(),
-        };
+        let text = self.composition_text();
         self.reset();
         text
+    }
+
+    /// 今の未確定文字列を確定したら、入力先に入る文字列。状態は変えない。
+    pub fn composition_text(&self) -> String {
+        match &self.state {
+            State::Converting(converting) => converting.committed_text(),
+            _ => self.preedit(),
+        }
+    }
+
+    /// 入力中の未確定文字列を、変換の状態ごと取り出す。エンジンは、何も入力していない状態に戻る。
+    /// 別の入力先で続ける時 (テキストパッドを開いた時) に使う。
+    ///
+    /// 取り出すのは、かなの入力中と変換中だけ。判定中の英字は、移る間に打鍵の間隔が空いて英語に確定するものなので、
+    /// 取り出さない。英文チェックの英文と絵文字モードの検索語も取り出さない。
+    pub fn take_composition(&mut self) -> Option<Composition> {
+        if self.emoji_search.is_some() || self.input_mode == InputMode::English {
+            return None;
+        }
+        if !matches!(self.state, State::Composing { .. } | State::Converting(_)) {
+            return None;
+        }
+        let text = self.composition_text();
+        let state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
+        let input_mode = self.input_mode;
+        self.reset();
+        Some(Composition {
+            state: Box::new(state),
+            input_mode,
+            text,
+        })
+    }
+
+    /// 取り出した未確定文字列を戻して、入力先に出すための出力を返す。
+    ///
+    /// 戻せるのは、取り出した後に何も入力しておらず、入力モードも変わっていない時だけ。戻せない時は、
+    /// 受け取ったものをそのまま返す。呼び出し側は、文字列 (`Composition::text`) として扱う。
+    pub fn restore_composition(&mut self, composition: Composition) -> Result<Output, Composition> {
+        let idle = self.emoji_search.is_none() && self.preedit().is_empty();
+        if !idle || self.input_mode != composition.input_mode {
+            return Err(composition);
+        }
+        self.state = *composition.state;
+        Ok(self.output(Step::consume()))
     }
 
     /// 現在の未確定文字列。
@@ -3475,6 +3530,101 @@ mod tests {
         assert_eq!(simulator.engine.preedit(), "");
         assert_eq!(simulator.engine.view().mode, Mode::Direct);
         assert_eq!(simulator.engine.commit_composition(), "");
+    }
+
+    #[test]
+    fn a_conversion_taken_out_continues_after_it_is_restored() {
+        // Arrange: 変換中に、2 つ目の文節へ移ってある。
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+        simulator.engine.handle(Key::Right, 10_000);
+
+        // Act
+        let composition = simulator.engine.take_composition().expect("a conversion is in progress");
+
+        // Assert: 取り出した後のエンジンは、何も入力していない。
+        assert_eq!(composition.text(), "今日は晴れ");
+        assert_eq!(simulator.engine.preedit(), "");
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+        assert_eq!(simulator.engine.commit_composition(), "");
+
+        // Act
+        let shown = simulator.engine.restore_composition(composition).ok().expect("the engine is idle");
+
+        // Assert: 未確定文字列、選んでいる文節、文節の区切りが、取り出す前のとおりに出る。
+        assert_eq!(
+            shown,
+            Output {
+                consumed: true,
+                reread: String::new(),
+                commit: String::new(),
+                preedit: "今日は晴れ".to_string(),
+                focus: Some((3, 2)),
+                clauses: vec![3, 2],
+            }
+        );
+        assert_eq!(simulator.engine.view().mode, Mode::Converting);
+        assert_eq!(simulator.engine.view().reading, "はれ");
+        assert_eq!(simulator.engine.commit_composition(), "今日は晴れ");
+    }
+
+    #[test]
+    fn kana_taken_out_can_still_be_converted_after_it_is_restored() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouha");
+
+        // Act
+        let composition = simulator.engine.take_composition().expect("kana is being typed");
+        let text = composition.text().to_string();
+        let shown = simulator.engine.restore_composition(composition).ok().expect("the engine is idle");
+        simulator.run(" \n");
+
+        // Assert
+        assert_eq!(text, "きょうは");
+        assert_eq!(shown.preedit, "きょうは");
+        assert_eq!(simulator.text, "今日は");
+    }
+
+    #[test]
+    fn nothing_is_taken_out_unless_kana_or_a_conversion_is_in_progress() {
+        // Arrange: 何も入力していないエンジンと、英文チェックで英文を受け取っているエンジン。
+        let mut idle = simulator_with(false);
+        let mut checking = simulator_with(false);
+        checking.engine.set_input_mode(InputMode::English);
+        checking.run("hello");
+
+        // Act / Assert
+        assert!(idle.engine.take_composition().is_none());
+        assert!(checking.engine.take_composition().is_none());
+        // 取り出さなかった時は、状態を変えない。
+        assert_eq!(checking.engine.preedit(), "hello");
+    }
+
+    #[test]
+    fn a_composition_is_not_restored_over_new_input_or_another_mode() {
+        // Arrange: 取り出した後に、別の文字を入力した。
+        let mut typed = simulator_with(false);
+        typed.run("kyou");
+        let taken = typed.engine.take_composition().expect("kana is being typed");
+        typed.run("a");
+
+        // Act
+        let refused = typed.engine.restore_composition(taken);
+
+        // Assert: 戻さずに返す。後から入力した文字は、そのまま残る。
+        assert_eq!(refused.err().map(|composition| composition.text().to_string()), Some("きょう".to_string()));
+        assert_eq!(typed.engine.preedit(), "あ");
+
+        // Arrange: 取り出した後に、直接入力に切り替えた。
+        let mut switched = simulator_with(false);
+        switched.run("kyou");
+        let taken = switched.engine.take_composition().expect("kana is being typed");
+        switched.engine.set_input_mode(InputMode::Direct);
+
+        // Act / Assert
+        assert!(switched.engine.restore_composition(taken).is_err());
+        assert_eq!(switched.engine.preedit(), "");
     }
 
     fn typed_in_japanese_mode(script: &str) -> String {

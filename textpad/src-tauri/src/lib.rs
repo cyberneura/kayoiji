@@ -9,6 +9,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
+use std::time::Duration;
 
 use backups::{Backups, Entry};
 use kayoiji_core::textpad::{decode, encode, Anchor, Reply, Request};
@@ -28,6 +29,8 @@ const CHAT_WIDTH: f64 = 440.0;
 const CHAT_HEIGHT: f64 = 520.0;
 /// 未確定文字列とエディターの間隔。
 const GAP: f64 = 6.0;
+/// エディターが準備できたと知らせて来るのを待つ時間。過ぎたら、準備を待たずにウインドウを表示する。
+const READY_WAIT: Duration = Duration::from_millis(1500);
 /// 控えを置くディレクトリを渡す引数。入力メソッドが自分のデータのディレクトリの中を渡す。
 const DATA_DIR_ARGUMENT: &str = "--data-dir";
 
@@ -49,6 +52,10 @@ struct Session {
     /// 送った文章の流し込みを、後から届いた取り消しが消す。
     #[serde(skip)]
     finished: bool,
+    /// ウインドウを表示した。エディターの準備ができてから表示する。先に表示すると、エディターが内容を作り直す
+    /// 前に打鍵が届いて、その打鍵で入った文字が消える。
+    #[serde(skip)]
+    shown: bool,
     /// 内容の控えの ID。
     id: String,
     /// 開いた時に入力中だった文字列。エディターの初めの内容にする。
@@ -155,6 +162,48 @@ fn open_link(url: String) -> Result<(), String> {
     Err("この OS ではリンクを開けません".to_string())
 }
 
+/// エディターが、開く指示のとおりの内容になって、入力を受けられるようになった。ウインドウを表示して、
+/// 入力メソッドに知らせる。入力メソッドは、開く時に取り出した未確定文字列を、この後でエディターに出し直す。
+#[tauri::command]
+fn textpad_ready(app: AppHandle, request: u64) -> Result<(), String> {
+    {
+        let state = app.state::<Textpad>();
+        let session = state.session.lock().expect("session lock");
+        // 開き直す前の画面の知らせや、閉じた後の知らせは、送らない。
+        if session.request != request || session.finished {
+            return Ok(());
+        }
+    }
+    reveal(&app, request).map_err(|error| error.to_string())?;
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{}", encode(&Reply::Ready { session: request }))
+        .and_then(|()| stdout.flush())
+        .map_err(|error| error.to_string())
+}
+
+/// その回のウインドウを、まだ表示していなければ表示して、前面にする。
+fn reveal(app: &AppHandle, request: u64) -> tauri::Result<()> {
+    {
+        let state = app.state::<Textpad>();
+        let session = state.session.lock().expect("session lock");
+        if session.request != request || session.finished || session.shown {
+            return Ok(());
+        }
+    }
+    let Some(window) = app.get_webview_window(WINDOW) else {
+        return Ok(());
+    };
+    window.show()?;
+    // 表示できた後で印を付ける。先に付けると、表示に失敗した時に、待ち時間の後のやり直しまで飛ばされる。
+    let state = app.state::<Textpad>();
+    let mut session = state.session.lock().expect("session lock");
+    if session.request == request {
+        session.shown = true;
+    }
+    drop(session);
+    window.set_focus()
+}
+
 fn finish(app: &AppHandle, text: Option<String>) -> io::Result<()> {
     if let Some(window) = app.get_webview_window(WINDOW) {
         window.hide().map_err(io::Error::other)?;
@@ -203,6 +252,7 @@ fn open(app: &AppHandle, request: u64, seed: String, anchor: Option<Anchor>, tar
     *state.session.lock().expect("session lock") = Session {
         request,
         finished: false,
+        shown: false,
         id: Backups::new_id(),
         seed,
     };
@@ -223,8 +273,19 @@ fn open(app: &AppHandle, request: u64, seed: String, anchor: Option<Anchor>, tar
     } else {
         window.center()?;
     }
-    window.show()?;
-    window.set_focus()
+    // ウインドウは、画面がエディターの内容を作り終えて `textpad_ready` を呼んだ時に表示する。画面が知らせて
+    // 来ない時は、少し待ってから表示する (開く操作をしたのに、何も出ないままにしない)。
+    let handle = app.clone();
+    thread::spawn(move || {
+        thread::sleep(READY_WAIT);
+        let app = handle.clone();
+        let _ = handle.run_on_main_thread(move || {
+            if let Err(error) = reveal(&app, request) {
+                eprintln!("kayoiji-textpad: {error}");
+            }
+        });
+    });
+    Ok(())
 }
 
 fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -329,10 +390,10 @@ fn read_requests(app: AppHandle) {
         };
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Err(error) = open(&handle, session, seed.clone(), anchor, target_pid) {
+            if let Err(error) = open(&handle, session, seed, anchor, target_pid) {
                 eprintln!("kayoiji-textpad: {error}");
-                // 開けなかった。入力中だった文字列を、そのまま入力先に戻させる。
-                if let Err(error) = reply(&handle, Some(seed).filter(|seed| !seed.is_empty())) {
+                // 開けなかった。入力メソッドは、入力中だった文字列を、開いた時の入力先に戻す。
+                if let Err(error) = reply(&handle, None) {
                     eprintln!("kayoiji-textpad: {error}");
                 }
             }
@@ -367,6 +428,7 @@ pub fn run() {
                 session: Mutex::new(Session {
                     request: 0,
                     finished: true,
+                    shown: false,
                     id: Backups::new_id(),
                     seed: String::new(),
                 }),
@@ -383,6 +445,7 @@ pub fn run() {
             textpad_history,
             textpad_load,
             textpad_finish,
+            textpad_ready,
             textpad_chat,
             open_link,
             agent::agent_reset,

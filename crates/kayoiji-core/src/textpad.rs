@@ -24,6 +24,8 @@ pub enum Request {
     /// エディターを開く。`session` は開くたびに変わる番号で、`Reply` にそのまま返す。
     /// `seed` はエディターの初めの内容、`anchor` は入力先の未確定文字列の位置、
     /// `target_pid` は閉じた時に前面に戻すアプリ。
+    /// 開く時に入力中だった未確定文字列を、入力メソッドが確定前のままエディターに出し直す時は、その文字列を
+    /// `seed` に入れない (前に開いた時に出し直せなかった文字列だけが入る)。
     Open {
         session: u64,
         seed: String,
@@ -38,6 +40,10 @@ pub enum Reply {
     /// エディターを閉じた。`text` があれば、入力先に流し込む。`session` は開いた時の番号。
     /// 入力メソッドは、今開いているのと違う番号の返事を捨てる。
     Finished { session: u64, text: Option<String> },
+    /// エディターが、開く指示のとおりの内容になって、入力を受けられるようになった。入力メソッドは、
+    /// 開く時に取り出した未確定文字列を、この後でエディターに出し直す。先に出すと、エディターが
+    /// 内容を作り直す時に消える。
+    Ready { session: u64 },
 }
 
 /// 1 行に書く形。改行を含む文章も、JSON の中ではエスケープされて 1 行になる。
@@ -77,6 +83,7 @@ mod tests {
         let reply_line = encode(&reply);
 
         // Assert
+        assert_eq!(decode::<Reply>(&encode(&Reply::Ready { session: 3 })), Some(Reply::Ready { session: 3 }));
         assert!(!request_line.contains('\n') && !reply_line.contains('\n'));
         assert_eq!(decode::<Request>(&format!("{request_line}\n")), Some(request));
         assert_eq!(decode::<Reply>(&reply_line), Some(reply));

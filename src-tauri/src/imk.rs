@@ -715,10 +715,17 @@ pub fn textpad_stopped(generation: u64) {
     }
 }
 
+/// テキストパッドの文章を入力先に入れる。変換の確定と同じく、未確定文字列にしてから確定する。
+///
+/// 打鍵の処理の外から確定文字列だけを入れると、xterm.js のターミナル (Orca など) は、keydown の後の keyup を
+/// 見ていない間、その文字を捨てる。テキストパッドを開くキーの keyup は、前面になったテキストパッドに届くので、
+/// 戻った直後のターミナルはこの状態にある。未確定文字列の確定は、キーの状態に関係なく受け取る。
 fn insert_text(client: &AnyObject, text: &str) {
     let text = NSString::from_str(text);
     let not_found = NSRange::new(NSNotFound as usize, 0);
-    // SAFETY: `insertText:replacementRange:` は IMKTextInput のメソッド。文字列は呼び出しの間有効。
+    let caret = NSRange::new(text.length(), 0);
+    // SAFETY: どちらも IMKTextInput のメソッド。文字列と範囲は呼び出しの間有効。
+    let _: () = unsafe { msg_send![client, setMarkedText: &*text, selectionRange: caret, replacementRange: not_found] };
     let _: () = unsafe { msg_send![client, insertText: &*text, replacementRange: not_found] };
 }
 

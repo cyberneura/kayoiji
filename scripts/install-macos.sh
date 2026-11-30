@@ -5,6 +5,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# 依存を足した変更を取り込んだだけでは node_modules が追いつかず、フロントエンドのビルドで止まる。
+pnpm install --frozen-lockfile
+
 for file in kayoiji.dict english.fst symbols.dict emoji.dict emoji.json; do
   if [[ ! -s "data/build/$file" ]]; then
     pnpm data

@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
   import { markdown } from '@codemirror/lang-markdown';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
@@ -9,11 +9,20 @@
   import { EditorState, type Extension } from '@codemirror/state';
   import { EditorView, drawSelection, highlightActiveLine, keymap, placeholder } from '@codemirror/view';
   import { tags } from '@lezer/highlight';
+  import { Chat, DEFAULT_MODELS, isProvider, type ModelProvider } from '$lib/chat/chat.svelte';
+  import ChatPane from '$lib/chat/ChatPane.svelte';
+  import type { InsertMode } from '$lib/chat/insert';
   import { formatJst } from '$lib/time';
   import type { TextpadEntry, TextpadSession } from '$lib/types';
 
   /** 書き換えてから控えを書くまでの時間。 */
   const BACKUP_DELAY_MS = 500;
+  /** 選んだ AI を覚えておく、localStorage のキー。 */
+  const PROVIDER_KEY = 'kayoiji.textpad.chat.provider';
+  /** AI ごとに選んだモデルを覚えておく、localStorage のキーの先頭。 */
+  const MODEL_KEY = 'kayoiji.textpad.chat.model.';
+  /** 「ふだんの設定を使う」を覚えておく、localStorage のキー。 */
+  const INHERIT_KEY = 'kayoiji.textpad.chat.inherit';
 
   // 色は、下の <style> の変数で明るい時と暗い時を分ける。CodeMirror の既定の色は、明るい背景向けしか無い。
   const markdownStyle = HighlightStyle.define([
@@ -48,6 +57,32 @@
   let showHistory = $state(false);
   let error = $state('');
   let copied = $state(false);
+
+  // AI の出力のイベントを受け取れるようになってから、チャットを初期化する。
+  // 受け取れなかった時は、初期化を失敗させる (待ち続けると、チャットが「起動中」のまま戻らない)。
+  let markSubscribed!: () => void;
+  let failSubscribed!: (cause: unknown) => void;
+  const subscribed = new Promise<void>((resolve, reject) => {
+    markSubscribed = resolve;
+    failSubscribed = reject;
+  });
+
+  const chat = new Chat({
+    reset: async () => {
+      await subscribed;
+      return invoke('agent_reset');
+    },
+    start: (id, generation, agent, instructions, model, inherit) =>
+      invoke('agent_start', { id, generation, agent, instructions, model, inherit }),
+    respond: (id, generation, conversation, prompt, instructions) =>
+      invoke('agent_respond', { id, generation, conversation, prompt, instructions }),
+    write: (id, line) => invoke('agent_write', { id, line }),
+    stop: (id, generation) => invoke('agent_stop', { id, generation })
+  });
+  let chatOpen = $state(false);
+  // 初めて開くまでは、チャットの要素を作らない。開いた後は、閉じても会話と書きかけを残す。
+  let chatUsed = $state(false);
+  let chatPane = $state<ReturnType<typeof ChatPane>>();
 
   function text(): string {
     return view?.state.doc.toString() ?? '';
@@ -85,6 +120,8 @@
     sessionId = session.id;
     request = session.request;
     showHistory = false;
+    // 開くたびに、チャットは閉じた状態から始める。ウインドウの大きさは、Rust の側が戻している。会話は残す。
+    chatOpen = false;
     view?.setState(
       EditorState.create({ doc: session.seed, selection: { anchor: session.seed.length }, extensions })
     );
@@ -126,6 +163,77 @@
     copied = true;
     setTimeout(() => (copied = false), 1200);
     view?.focus();
+  }
+
+  /** チャットを開閉する。開閉に合わせて、Rust の側がウインドウの幅を変える。 */
+  async function setChat(open: boolean) {
+    if (open === chatOpen) return;
+    // 待っている間に開き直されたら、前に開いた時の操作なので捨てる (Rust の側も、番号が違う要求を捨てる)。
+    const opened = request;
+    try {
+      await invoke('textpad_chat', { request: opened, open });
+    } catch (cause) {
+      error = String(cause);
+      return;
+    }
+    if (request !== opened) return;
+    chatOpen = open;
+    if (!open) {
+      view?.focus();
+      return;
+    }
+    chatUsed = true;
+    chat.open();
+    // 初めて開いた時は、要素ができてからフォーカスを移す。
+    await tick();
+    chatPane?.focus();
+  }
+
+  /** Cmd+L。閉じていれば開き、開いていればチャットの入力欄へ移る。 */
+  function enterChat() {
+    if (chatOpen) chatPane?.focus();
+    else setChat(true);
+  }
+
+  function selectProvider(provider: string) {
+    if (!isProvider(provider)) return;
+    localStorage.setItem(PROVIDER_KEY, provider);
+    chat.setProvider(provider);
+  }
+
+  function selectModel(model: string) {
+    if (chat.provider === 'fm') return;
+    localStorage.setItem(MODEL_KEY + chat.provider, model.trim());
+    chat.setModel(model);
+  }
+
+  function selectInherit(inherit: boolean) {
+    localStorage.setItem(INHERIT_KEY, inherit ? '1' : '0');
+    chat.setInherit(inherit);
+  }
+
+  function editorContext(): { text: string; selection: string } {
+    const state = view?.state;
+    if (!state) return { text: '', selection: '' };
+    const { from, to } = state.selection.main;
+    return { text: state.doc.toString(), selection: state.sliceDoc(from, to) };
+  }
+
+  /** チャットの答えをエディターに入れる。Cmd+Z で戻せる。 */
+  function insertFromChat(content: string, mode: InsertMode) {
+    if (!view) return;
+    if (mode === 'replace') setText(content);
+    else view.dispatch(view.state.replaceSelection(content));
+    showHistory = false;
+    view.focus();
+  }
+
+  async function openLink(url: string) {
+    try {
+      await invoke('open_link', { url });
+    } catch (cause) {
+      error = String(cause);
+    }
   }
 
   async function toggleHistory() {
@@ -177,6 +285,7 @@
       theme,
       keymap.of([
         { key: 'Mod-Enter', run: () => (finish(true), true) },
+        { key: 'Mod-l', run: () => (enterChat(), true) },
         ...searchKeymap,
         // 検索パネルが開いていれば、先に検索パネルの Esc が閉じる。
         { key: 'Escape', run: () => (finish(false), true) },
@@ -190,9 +299,27 @@
     ];
     view = new EditorView({ parent: host, state: EditorState.create({ extensions }) });
     open();
-    const unlisten = listen('textpad-open', open);
+    const saved = localStorage.getItem(PROVIDER_KEY);
+    if (isProvider(saved)) chat.provider = saved;
+    for (const provider of Object.keys(DEFAULT_MODELS) as ModelProvider[]) {
+      // 空の文字列も「CLI の既定のモデル」という選択なので、覚えた値として使う。
+      const model = localStorage.getItem(MODEL_KEY + provider);
+      if (model !== null) chat.models[provider] = model;
+    }
+    chat.inherit = localStorage.getItem(INHERIT_KEY) === '1';
+    const listeners = [
+      listen('textpad-open', open),
+      listen<{ id: number; line: string }>('agent_event', ({ payload }) => chat.line(payload.id, payload.line)),
+      listen<{ id: number; text: string }>('agent_chunk', ({ payload }) => chat.chunk(payload.id, payload.text)),
+      listen<{ id: number; line: string }>('agent_stderr', ({ payload }) => chat.stderr(payload.id, payload.line)),
+      listen<{ id: number; code: number | null }>('agent_exit', ({ payload }) => chat.exit(payload.id, payload.code))
+    ];
+    Promise.all(listeners)
+      .then(markSubscribed, failSubscribed)
+      .then(() => chat.init())
+      .catch((cause) => (error = String(cause)));
     return () => {
-      unlisten.then((stop) => stop());
+      for (const listener of listeners) listener.then((stop) => stop());
       view?.destroy();
     };
   });
@@ -202,27 +329,44 @@
   class="flex h-screen flex-col bg-white text-base text-gray-900 dark:bg-gray-900 dark:text-gray-100"
   data-annotate="textpad"
 >
-  <div class="relative min-h-0 flex-1">
-    <div bind:this={host} class="h-full" data-annotate="textpad-editor"></div>
-    {#if showHistory}
-      <section
-        class="absolute inset-0 overflow-y-auto bg-white p-3 text-sm dark:bg-gray-900"
-        data-annotate="textpad-history"
-      >
-        {#each entries as entry (entry.id)}
-          <button
-            class="flex w-full items-baseline gap-3 rounded px-2 py-1.5 text-left hover:bg-gray-100 dark:hover:bg-gray-800"
-            onclick={() => restore(entry)}
-          >
-            <span class="shrink-0 text-xs text-gray-500 dark:text-gray-400"
-              >{formatJst(Math.floor(entry.modified_ms / 1000))}</span
+  <div class="flex min-h-0 flex-1">
+    <div class="relative min-h-0 min-w-0 flex-1">
+      <div bind:this={host} class="h-full" data-annotate="textpad-editor"></div>
+      {#if showHistory}
+        <section
+          class="absolute inset-0 overflow-y-auto bg-white p-3 text-sm dark:bg-gray-900"
+          data-annotate="textpad-history"
+        >
+          {#each entries as entry (entry.id)}
+            <button
+              class="flex w-full items-baseline gap-3 rounded px-2 py-1.5 text-left hover:bg-gray-100 dark:hover:bg-gray-800"
+              onclick={() => restore(entry)}
             >
-            <span class="truncate">{entry.preview}</span>
-          </button>
-        {:else}
-          <p class="text-gray-500 dark:text-gray-400">控えはまだありません</p>
-        {/each}
-      </section>
+              <span class="shrink-0 text-xs text-gray-500 dark:text-gray-400"
+                >{formatJst(Math.floor(entry.modified_ms / 1000))}</span
+              >
+              <span class="truncate">{entry.preview}</span>
+            </button>
+          {:else}
+            <p class="text-gray-500 dark:text-gray-400">控えはまだありません</p>
+          {/each}
+        </section>
+      {/if}
+    </div>
+    {#if chatUsed}
+      <ChatPane
+        bind:this={chatPane}
+        {chat}
+        visible={chatOpen}
+        editor={editorContext}
+        onInsert={insertFromChat}
+        onOpenLink={openLink}
+        onProvider={selectProvider}
+        onModel={selectModel}
+        onInherit={selectInherit}
+        onClose={() => setChat(false)}
+        onLeave={() => view?.focus()}
+      />
     {/if}
   </div>
   <footer
@@ -230,10 +374,19 @@
   >
     <span>Cmd+Enter 送信</span>
     <span>Esc 閉じる</span>
+    <span>Cmd+L チャット</span>
     {#if error}
       <span class="truncate text-red-600 dark:text-red-400">{error}</span>
     {/if}
     <span class="flex-1"></span>
+    <button
+      data-annotate="button-textpad-chat"
+      class="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
+      aria-pressed={chatOpen}
+      onclick={() => setChat(!chatOpen)}
+    >
+      {chatOpen ? 'チャットを閉じる' : 'チャット'}
+    </button>
     <button
       data-annotate="button-textpad-history"
       class="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"

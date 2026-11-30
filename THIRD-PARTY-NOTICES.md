@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-Kayoiji は、以下の第三者のデータを使う。
+Kayoiji は、以下の第三者のデータとコードを使う。
 
 ## Mozc
 
@@ -101,3 +101,33 @@ authorization of the copyright holder.
   (commit `d11c4fab211156e96ab5943850dd6f98604707fb`)
 - リポジトリには含めず、`scripts/fetch-data.sh` で取得して、ビルドしたものをアプリに同梱する
 - ライセンス: MIT (Copyright (c) 2015 Ilya Semenov)。全文は取得後の `data/raw/english/LICENSE` にある
+
+## Beckwell のチャットのエンジン
+
+- 用途: テキストパッドのチャット (`src/lib/chat/beckwell`)。Claude Code の stream-json と Codex の app-server の解釈、
+  Markdown の表示、コードのコピー。子プロセスの中継 (`textpad/src-tauri/src/agent.rs`) も、これを元にしている
+- 入手元: Cyberneura の Beckwell (revision `d9c5c3456cd1bf3fdedb7f050a28e6cc33560983`) を、Astragal
+  (https://github.com/cyberneura/astragal) に写されたものから写した
+- ライセンス: MIT
+
+```
+Copyright (c) 2026 Cyberneura
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

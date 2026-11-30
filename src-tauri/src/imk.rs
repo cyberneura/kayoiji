@@ -128,6 +128,8 @@ struct TextpadTarget {
     carry: Option<Composition>,
     /// エディターが、開く指示のとおりの内容になった (`Reply::Ready`) 時刻。
     ready: Option<Instant>,
+    /// 取り出した未確定文字列を、もうエディターに出し直さない。出し直す前に打鍵があった時に立てる。
+    stale: bool,
     /// つながっている、テキストパッドのエディターの入力先。
     pad: Option<Retained<AnyObject>>,
     /// 未確定文字列をエディターに出し直してから、まだ打鍵していない。この間の Esc は、エディターを閉じる操作にする。
@@ -141,8 +143,8 @@ static TEXTPAD_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomic
 /// エディターの準備ができてから、取り出した未確定文字列をエディターに出し直せる時間。
 ///
 /// エディターの入力先は、ウインドウが前面になった時につながる。これより遅れてつながるのは、利用者が入力ソースを
-/// 切り替えてから戻した時で、その間にエディターの内容は進んでいる。そこへ出し直すと、送る文章を画面が読み取った後に
-/// 出て、送った文章にも入力先にも入らないことがある。遅れた時は出し直さず、閉じる時に文字列として入れる。
+/// メニューで切り替えてから戻した時で、その間にエディターの内容は進んでいる。遅れた時は出し直さず、閉じる時に
+/// 文字列として入れる。出し直す前に打鍵があった時も、出し直さない (`expire_textpad_carry`)。
 const TEXTPAD_DELIVERY_WINDOW: Duration = Duration::from_secs(2);
 
 /// テキストパッドから戻った入力先がつながるのを待つ時間。過ぎたら、開いた時の入力先に流し込む。
@@ -551,6 +553,7 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     if closes_untouched_textpad(key, client) {
         return false;
     }
+    expire_textpad_carry();
     // エンジンには渡さないが、入力先にも通さない。通すと、このキーで空白を入力する入力先がある。
     if key == Key::Henkan && settles_mode_switch() {
         return true;
@@ -663,6 +666,7 @@ fn opens_textpad(press: KeyPress, client: &AnyObject) -> bool {
             // 未確定文字列として出し直すものは、エディターの初めの内容 (`initial`) にしない。両方に入れると 2 度入る。
             carry,
             ready: None,
+            stale: false,
             pad: None,
             untouched: false,
             helper: None,
@@ -829,7 +833,7 @@ fn deliver_to_textpad(session: u64) {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
         let target = runtime.textpad.as_mut()?;
-        if target.session != session || target.ready?.elapsed() > TEXTPAD_DELIVERY_WINDOW {
+        if target.session != session || target.stale || target.ready?.elapsed() > TEXTPAD_DELIVERY_WINDOW {
             return None;
         }
         let pad = target.pad.clone()?;
@@ -858,6 +862,20 @@ fn deliver_to_textpad(session: u64) {
     };
     apply(&pad, output);
     refresh_overlay(&pad, view);
+}
+
+/// 取り出した未確定文字列を、エディターに出し直す前に打鍵があった。もう出し直さない。
+///
+/// 出し直す前の打鍵は、利用者が入力モードを切り替えたか、別の文字を打ち始めたことを表す。その後で出し直すと、
+/// エディターの内容が進んだ所や、送る文章を画面が読み取った後に出て、送った文章にも入力先にも入らないことがある。
+/// 出し直さなかった分は、閉じる時に文字列として入力先に入る。
+fn expire_textpad_carry() {
+    RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        if let Some(target) = runtime.as_mut().and_then(|runtime| runtime.textpad.as_mut()) {
+            target.stale |= target.carry.is_some();
+        }
+    });
 }
 
 /// エディターに出し直した未確定文字列に触らないまま押した Esc か。そうなら、未確定文字列を消して、キーをエディターに通す。

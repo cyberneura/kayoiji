@@ -17,9 +17,12 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 - `pad/src-tauri`: KayoijiPad。エンジンを入力メソッドとして入れずに試すための、テキストエリアだけのアプリ
 - `textpad/src-tauri`: テキストパッドの補助アプリ。入力中に開くエディター (CodeMirror、`src/routes/textpad`) で、
   書いた文章を入力先へ流し込む。`Kayoiji.app/Contents/Helpers` に入れて配り (`tauri.conf.json` の
-  `beforeBuildCommand` と `bundle.macOS.files`)、入力メソッドが常駐させる (`src-tauri/src/textpad.rs`)
+  `beforeBuildCommand` と `bundle.macOS.files`)、入力メソッドが常駐させる (`src-tauri/src/textpad.rs`)。
+  エディターの横のチャットの AI (Claude Code、Codex、fm) を子プロセスとして起動し、出力を画面へ中継する (`agent.rs`)
 - `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、KayoijiPad の `/pad`、テキストパッドの `/textpad`)。
-  KayoijiPad のテキストの編集は `src/lib/pad.ts` にあり、`pad.test.ts` でテストする
+  KayoijiPad のテキストの編集は `src/lib/pad.ts` にあり、`pad.test.ts` でテストする。
+  テキストパッドのチャットは `src/lib/chat` にある。会話の状態と AI のプロセスの管理は `chat.svelte.ts`、
+  AI ごとの通信の解釈は `beckwell/` (Beckwell からの写し。出どころと変えた点は `beckwell/README.md`) と `fm.ts`
 
 ## コマンド
 
@@ -127,6 +130,28 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   基本の絵文字を引く辞書 (`emoji.dict`) を作る。索引には U+FE0F の無い形や一覧に無い記号が混ざるので、
   一覧の絵文字に読み替えてから使う。漢字のキーワードには、Mozc の辞書で読みを足す。
   `data/build` に絵文字のデータが無ければ、エンジンは絵文字を出さずに動く
+- テキストパッドのチャットは、AI を控えのフォルダーで起動する。控えを書き換えさせないために、Claude Code は
+  サンドボックスと `--permission-mode default` (利用者の既定が auto でも、許可を画面に聞く) で動かし、控えのフォルダーへの
+  書き込みを `sandbox.filesystem.denyWrite` と `Edit` の deny で禁じる (`agent.rs` の `claude_settings`)。利用者の設定の
+  許可ルール (`permissions.allow`) は、モードだけでは守れない。Codex は `read-only` のサンドボックスで、
+  承認の方針を `never` にして動かす (`chat.svelte.ts` の `CODEX_THREAD`)。`on-request` にすると、画面で承認したコマンドが
+  サンドボックスの外で動いて、控えも書き換えられる。ここを緩めない。
+- チャットの Claude Code と Codex は、既定では、利用者の CLI の設定のうちサンドボックスの外で動くものを使わせずに
+  起動する (`Chat.inherit` が false。`agent.rs` の `claude_arguments` と `codex_arguments`)。Claude Code は設定を読ませない。
+  Codex の app-server は設定ファイルも許可ルールも必ず読むので、機能を切る。利用者の設定には、サンドボックスの外で動くものがある
+  (MCP のツール、フック、Claude Code の `sandbox.excludedCommands`、Codex の `~/.codex/rules` の許可ルール)。
+  Codex は、許可ルールに合うコマンドを `read-only` + `never` でも外で実行する。app-server には許可ルールを読ませない
+  方法が無いので、コマンドを実行する機能ごと切る (`CODEX_ISOLATED_FEATURES`)。設定ファイルの `notify` のプログラムも
+  毎ターン外で起動するので、`-c notify=[]` で消す。MCP サーバーは、機能を切っても残るので、設定ファイルから名前を読んで
+  1 つずつ止め、起動した後に `mcpServerStatus/list` でツールを持つサーバーが残っていないことを確かめる (`codex.ts` の
+  `requireNoMcpTools`)。Codex を上げた時は、隔離の引数で起動して、モデルに渡る道具にシェルや MCP が無いことを確かめる。起動の引数を変えたら、実際の CLI で、広い許可ルール
+  (`--allowedTools 'Bash(touch:*)' Write Edit`) を付けても控えのフォルダーに書けないことと、読むコマンドが通ることを確かめる。
+  Codex の `read-only` は `/tmp` の下には書けるので、確かめるフォルダーはホームの下に作る
+- チャットの AI のプロセスは、作り直すと番号 (ID) が変わる。前のプロセスから遅れて届いた出力や非同期の戻りに、
+  今の会話を書き換えさせない (`chat.svelte.ts` の `live()`、Rust の側の世代)。`cargo test -p kayoiji-textpad -- --ignored` は、
+  利用者のログインシェルと実際の `fm` を通す
+- テキストパッドを開くたびに、チャットは閉じた状態から始める。広げたウインドウは、位置を決める前に Rust の側が戻す
+  (`textpad/src-tauri/src/lib.rs` の `shrink_without_chat`)
 - 絵文字モード (`Engine::emoji_search`、`emoji_search.rs`) の検索語は、未確定文字列にせず候補ウインドウにだけ出す。
   未確定文字列にすると、入力先の切り替えなどで検索語が確定されてしまう
 - コードコメントは日本語で、コードから読み取れない理由だけを書く

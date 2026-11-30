@@ -1,6 +1,8 @@
 //! Kayoiji のテキストパッド。入力メソッドが起動して常駐させる補助プロセス。
 //! 標準入力で開く指示を受け、エディターで書いた文章を標準出力で返す (`kayoiji_core::textpad`)。
+//! エディターの横のチャットの AI も、このプロセスが起動する (`agent`)。
 
+mod agent;
 mod backups;
 
 use std::io::{self, BufRead, Write};
@@ -11,13 +13,19 @@ use std::thread;
 use backups::{Backups, Entry};
 use kayoiji_core::textpad::{decode, encode, Anchor, Reply, Request};
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    WindowEvent,
+};
 
-const WINDOW: &str = "textpad";
+pub(crate) const WINDOW: &str = "textpad";
 /// 開いているエディターに、新しく開き直したことを知らせるイベント。
 const OPEN_EVENT: &str = "textpad-open";
 const WIDTH: f64 = 640.0;
 const HEIGHT: f64 = 320.0;
+/// チャットを開いた時に足す幅と、その時の高さの下限。
+const CHAT_WIDTH: f64 = 440.0;
+const CHAT_HEIGHT: f64 = 520.0;
 /// 未確定文字列とエディターの間隔。
 const GAP: f64 = 6.0;
 /// 控えを置くディレクトリを渡す引数。入力メソッドが自分のデータのディレクトリの中を渡す。
@@ -28,6 +36,8 @@ struct Textpad {
     session: Mutex<Session>,
     /// 閉じた時に前面に戻すアプリ。
     target_pid: Mutex<Option<i32>>,
+    /// チャットを開く前のウインドウの高さ。チャットを開いている間だけ入っている。
+    height_without_chat: Mutex<Option<f64>>,
 }
 
 /// エディターを開いてから閉じるまで。
@@ -79,6 +89,70 @@ fn textpad_finish(app: AppHandle, request: u64, text: Option<String>) -> Result<
         session.finished = true;
     }
     finish(&app, text).map_err(|error| error.to_string())
+}
+
+/// チャットを開閉した時に、ウインドウの大きさを合わせる。開く時はエディターの幅を保ったまま右に広げ、
+/// 閉じる時は開く前の大きさに戻す。
+///
+/// `request` は画面が開いた時の番号。入力メソッドが開き直した後に届いた、前に開いた時の要求は捨てる。
+/// 捨てないと、開き直して閉じた状態から始めたチャットが、開いてしまう。
+#[tauri::command]
+fn textpad_chat(window: WebviewWindow, state: State<'_, Textpad>, request: u64, open: bool) -> Result<(), String> {
+    if state.session.lock().expect("session lock").request != request {
+        return Ok(());
+    }
+    let resized = if open {
+        widen_for_chat(&window, &state)
+    } else {
+        shrink_without_chat(&window, &state)
+    };
+    resized.map_err(|error| error.to_string())
+}
+
+fn widen_for_chat(window: &WebviewWindow, state: &Textpad) -> tauri::Result<()> {
+    let (width, height) = window_size(window);
+    {
+        let mut before = state.height_without_chat.lock().expect("chat lock");
+        if before.is_some() {
+            return Ok(());
+        }
+        *before = Some(height);
+    }
+    let size = (width + CHAT_WIDTH, height.max(CHAT_HEIGHT));
+    window.set_size(LogicalSize::new(size.0, size.1))?;
+    // 広げた分が画面の外に出ないようにする。
+    let position = window.outer_position()?.to_logical::<f64>(window.scale_factor()?);
+    if let Some(monitor) = window.current_monitor()? {
+        let (x, y) = fit((position.x, position.y), size, screen_of(&monitor));
+        window.set_position(LogicalPosition::new(x, y))?;
+    }
+    Ok(())
+}
+
+/// チャットのために広げたウインドウを、広げる前の大きさに戻す。広げていなければ何もしない。
+fn shrink_without_chat(window: &WebviewWindow, state: &Textpad) -> tauri::Result<()> {
+    let Some(height) = state.height_without_chat.lock().expect("chat lock").take() else {
+        return Ok(());
+    };
+    let (width, _) = window_size(window);
+    window.set_size(LogicalSize::new((width - CHAT_WIDTH).max(WIDTH), height))
+}
+
+/// チャットの中のリンクを、既定のブラウザーで開く。WebView の中では開かない (開いた先のページが、このアプリの
+/// コマンドを呼べてしまう)。
+#[tauri::command]
+fn open_link(url: String) -> Result<(), String> {
+    if !["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
+        return Err(format!("開けないリンク: {url}"));
+    }
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("/usr/bin/open")
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    #[cfg(not(target_os = "macos"))]
+    Err("この OS ではリンクを開けません".to_string())
 }
 
 fn finish(app: &AppHandle, text: Option<String>) -> io::Result<()> {
@@ -135,13 +209,16 @@ fn open(app: &AppHandle, request: u64, seed: String, anchor: Option<Anchor>, tar
     *state.target_pid.lock().expect("target lock") = target_pid;
     let window = match app.get_webview_window(WINDOW) {
         Some(window) => {
+            // 開くたびに、チャットは閉じた状態から始める (画面も、この知らせでチャットを閉じる)。
+            // 位置を決める前に、元の大きさに戻しておく。
+            shrink_without_chat(&window, &state)?;
             app.emit_to(WINDOW, OPEN_EVENT, ())?;
             window
         }
         None => create_window(app)?,
     };
     if let Some(anchor) = anchor {
-        let (x, y) = position(anchor, screen_containing(&window, anchor));
+        let (x, y) = position(anchor, window_size(&window), screen_containing(&window, anchor));
         window.set_position(LogicalPosition::new(x, y))?;
     } else {
         window.center()?;
@@ -181,29 +258,53 @@ struct Screen {
 }
 
 /// 未確定文字列の下に置く。画面の下端からはみ出す時は上に、右端からはみ出す時は左に寄せる。
-fn position(anchor: Anchor, screen: Option<Screen>) -> (f64, f64) {
+/// `size` はウインドウの今の大きさ。チャットを開いたままだと、初めの大きさより大きい。
+fn position(anchor: Anchor, (width, height): (f64, f64), screen: Option<Screen>) -> (f64, f64) {
     let mut x = anchor.x;
     let mut y = anchor.y + anchor.height + GAP;
     if let Some(screen) = screen {
-        if y + HEIGHT > screen.y + screen.height {
-            y = (anchor.y - GAP - HEIGHT).max(screen.y);
+        if y + height > screen.y + screen.height {
+            y = (anchor.y - GAP - height).max(screen.y);
         }
-        x = x.min(screen.x + screen.width - WIDTH).max(screen.x);
+        x = x.min(screen.x + screen.width - width).max(screen.x);
     }
     (x, y)
 }
 
+/// ウインドウが画面からはみ出さない位置。画面より大きい時は、左上を画面に合わせる。
+fn fit((x, y): (f64, f64), (width, height): (f64, f64), screen: Screen) -> (f64, f64) {
+    (
+        x.min(screen.x + screen.width - width).max(screen.x),
+        y.min(screen.y + screen.height - height).max(screen.y),
+    )
+}
+
+/// ウインドウの中身の大きさ (論理ピクセル)。取れなければ、初めの大きさ。
+fn window_size(window: &WebviewWindow) -> (f64, f64) {
+    match (window.inner_size(), window.scale_factor()) {
+        (Ok(size), Ok(scale)) => {
+            let size = size.to_logical::<f64>(scale);
+            (size.width, size.height)
+        }
+        _ => (WIDTH, HEIGHT),
+    }
+}
+
+fn screen_of(monitor: &tauri::Monitor) -> Screen {
+    let scale = monitor.scale_factor();
+    let position = monitor.position().to_logical::<f64>(scale);
+    let size = monitor.size().to_logical::<f64>(scale);
+    Screen {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    }
+}
+
 fn screen_containing(window: &WebviewWindow, anchor: Anchor) -> Option<Screen> {
     window.available_monitors().ok()?.into_iter().find_map(|monitor| {
-        let scale = monitor.scale_factor();
-        let position = monitor.position().to_logical::<f64>(scale);
-        let size = monitor.size().to_logical::<f64>(scale);
-        let screen = Screen {
-            x: position.x,
-            y: position.y,
-            width: size.width,
-            height: size.height,
-        };
+        let screen = screen_of(&monitor);
         let inside = (screen.x..screen.x + screen.width).contains(&anchor.x)
             && (screen.y..screen.y + screen.height).contains(&anchor.y);
         inside.then_some(screen)
@@ -260,6 +361,7 @@ pub fn run() {
                 Some(dir) => dir,
                 None => app.path().app_data_dir()?,
             };
+            app.manage(agent::Agents::new(dir.clone()));
             app.manage(Textpad {
                 backups: Backups::new(dir),
                 session: Mutex::new(Session {
@@ -269,6 +371,7 @@ pub fn run() {
                     seed: String::new(),
                 }),
                 target_pid: Mutex::new(None),
+                height_without_chat: Mutex::new(None),
             });
             let handle = app.handle().clone();
             thread::spawn(move || read_requests(handle));
@@ -279,15 +382,23 @@ pub fn run() {
             textpad_backup,
             textpad_history,
             textpad_load,
-            textpad_finish
+            textpad_finish,
+            textpad_chat,
+            open_link,
+            agent::agent_reset,
+            agent::agent_start,
+            agent::agent_respond,
+            agent::agent_write,
+            agent::agent_stop
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Kayoiji text pad")
-        .run(|_app, event| {
+        .run(|app, event| match event {
             // ウインドウを隠しても、次に開く指示を待ち続ける。
-            if let tauri::RunEvent::ExitRequested { api, code: None, .. } = event {
-                api.prevent_exit();
-            }
+            tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
+            // チャットの AI を残したまま終わらない。
+            tauri::RunEvent::Exit => app.state::<agent::Agents>().stop_all_and_wait(),
+            _ => {}
         });
 }
 
@@ -313,16 +424,40 @@ mod tests {
 
     #[test]
     fn the_editor_goes_below_the_caret() {
-        assert_eq!(position(caret(100.0, 200.0), Some(SCREEN)), (100.0, 226.0));
+        assert_eq!(position(caret(100.0, 200.0), (WIDTH, HEIGHT), Some(SCREEN)), (100.0, 226.0));
     }
 
     #[test]
     fn the_editor_goes_above_the_caret_near_the_bottom_edge() {
-        assert_eq!(position(caret(100.0, 800.0), Some(SCREEN)), (100.0, 800.0 - GAP - HEIGHT));
+        assert_eq!(position(caret(100.0, 800.0), (WIDTH, HEIGHT), Some(SCREEN)), (100.0, 800.0 - GAP - HEIGHT));
     }
 
     #[test]
     fn the_editor_stays_inside_the_right_edge() {
-        assert_eq!(position(caret(1400.0, 200.0), Some(SCREEN)).0, 1440.0 - WIDTH);
+        assert_eq!(position(caret(1400.0, 200.0), (WIDTH, HEIGHT), Some(SCREEN)).0, 1440.0 - WIDTH);
+    }
+
+    #[test]
+    fn a_window_widened_by_the_chat_is_placed_by_its_current_size() {
+        // Arrange: チャットを開いたままのウインドウ。
+        let size = (WIDTH + CHAT_WIDTH, CHAT_HEIGHT);
+
+        // Act
+        let (x, y) = position(caret(1000.0, 800.0), size, Some(SCREEN));
+
+        // Assert: 右端からも下端からもはみ出さない。
+        assert_eq!(x, 1440.0 - size.0);
+        assert_eq!(y, 800.0 - GAP - size.1);
+    }
+
+    #[test]
+    fn widening_near_the_right_edge_moves_the_window_back_inside() {
+        let size = (WIDTH + CHAT_WIDTH, CHAT_HEIGHT);
+
+        let moved = fit((900.0, 500.0), size, SCREEN);
+        let kept = fit((100.0, 100.0), size, SCREEN);
+
+        assert_eq!(moved, (1440.0 - size.0, 900.0 - size.1));
+        assert_eq!(kept, (100.0, 100.0));
     }
 }

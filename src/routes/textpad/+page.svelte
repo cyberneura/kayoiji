@@ -1,8 +1,9 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
+  import { getCurrentWebview } from '@tauri-apps/api/webview';
   import { onMount, tick } from 'svelte';
-  import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+  import { defaultKeymap, history, historyKeymap, indentWithTab, isolateHistory } from '@codemirror/commands';
   import { markdown } from '@codemirror/lang-markdown';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { highlightSelectionMatches, searchKeymap } from '@codemirror/search';
@@ -12,6 +13,7 @@
   import { Chat, DEFAULT_MODELS, isProvider, type ModelProvider } from '$lib/chat/chat.svelte';
   import ChatPane from '$lib/chat/ChatPane.svelte';
   import type { InsertMode } from '$lib/chat/insert';
+  import { droppedPathsText, dropTarget, isOnChat } from '$lib/drop';
   import { formatJst } from '$lib/time';
   import type { TextpadEntry, TextpadSession } from '$lib/types';
 
@@ -239,6 +241,31 @@
     view.focus();
   }
 
+  /**
+   * ドロップされたファイルのパスを入れる。文章の上に落とせばその位置に、それ以外 (足元、履歴の上、文章の下の余白) なら
+   * キャレットの位置に入れる。選択範囲は置き換えない。チャットの上に落とした時は、チャットが添付にするので何もしない。
+   * ファイルのフルパスは HTML の drop イベントでは取れないので、Tauri のドラッグアンドドロップのイベントを使う。
+   */
+  function insertDroppedFiles(paths: string[], position: { x: number; y: number }) {
+    if (!view || paths.length === 0) return;
+    const target = dropTarget(position);
+    if (isOnChat(target)) return;
+    // posAtCoords は、文章の外の座標でも近い位置を返す。文章の要素の上に落ちた時だけ使う。
+    const onText = !showHistory && target !== null && view.contentDOM.contains(target);
+    const at = (onText ? view.posAtCoords(position) : null) ?? view.state.selection.main.head;
+    const changes = view.state.changes({ from: at, insert: droppedPathsText(paths) });
+    view.dispatch({
+      changes,
+      // 改行は CodeMirror が正規化するので、入れた後の位置は変更から求める。
+      selection: { anchor: changes.mapPos(at, 1) },
+      // 直前の入力とまとめると、Cmd+Z で打った文字まで消える。
+      annotations: isolateHistory.of('full'),
+      userEvent: 'input.drop'
+    });
+    showHistory = false;
+    view.focus();
+  }
+
   async function openLink(url: string) {
     try {
       await invoke('open_link', { url });
@@ -325,12 +352,17 @@
       listen<{ id: number; line: string }>('agent_stderr', ({ payload }) => chat.stderr(payload.id, payload.line)),
       listen<{ id: number; code: number | null }>('agent_exit', ({ payload }) => chat.exit(payload.id, payload.code))
     ];
+    const dragDrop = getCurrentWebview().onDragDropEvent(({ payload }) => {
+      if (payload.type === 'drop') insertDroppedFiles(payload.paths, payload.position);
+    });
+    dragDrop.catch((cause) => (error = String(cause)));
     Promise.all(listeners)
       .then(markSubscribed, failSubscribed)
       .then(() => chat.init())
       .catch((cause) => (error = String(cause)));
     return () => {
       for (const listener of listeners) listener.then((stop) => stop());
+      dragDrop.then((stop) => stop(), () => {});
       view?.destroy();
     };
   });

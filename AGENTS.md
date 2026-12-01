@@ -22,7 +22,10 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 - `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、KayoijiPad の `/pad`、テキストパッドの `/textpad`)。
   KayoijiPad のテキストの編集は `src/lib/pad.ts` にあり、`pad.test.ts` でテストする。
   テキストパッドのチャットは `src/lib/chat` にある。会話の状態と AI のプロセスの管理は `chat.svelte.ts`、
-  AI ごとの通信の解釈は `beckwell/` (Beckwell からの写し。出どころと変えた点は `beckwell/README.md`) と `fm.ts`
+  AI ごとの通信の解釈は共有のエンジン `vendor/beckwell-ai-chat` (git submodule、import は `$ai-chat/<名前>.ts`)。
+  Kayoiji の側にあるのは、プロトコルの選択と Codex への Kayoiji 固有のオプション (`agents.ts`)、コードブロックの
+  挿入ボタン (`insert.ts`。`ChatLog.svelte` が `configureMarkdown` で渡す) だけ。エンジンを変える時は、
+  エンジンのリポジトリで変えて push してから、ここの submodule を上げる
 
 ## コマンド
 
@@ -143,7 +146,7 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   Codex は、許可ルールに合うコマンドを `read-only` + `never` でも外で実行する。app-server には許可ルールを読ませない
   方法が無いので、コマンドを実行する機能ごと切る (`CODEX_ISOLATED_FEATURES`)。設定ファイルの `notify` のプログラムも
   毎ターン外で起動するので、`-c notify=[]` で消す。MCP サーバーは、機能を切っても残るので、設定ファイルから名前を読んで
-  1 つずつ止め、起動した後に `mcpServerStatus/list` でツールを持つサーバーが残っていないことを確かめる (`codex.ts` の
+  1 つずつ止め、起動した後に `mcpServerStatus/list` でツールを持つサーバーが残っていないことを確かめる (エンジンの `codex.ts` の
   `requireNoMcpTools`)。Codex を上げた時は、隔離の引数で起動して、モデルに渡る道具にシェルや MCP が無いことを確かめる。起動の引数を変えたら、実際の CLI で、広い許可ルール
   (`--allowedTools 'Bash(touch:*)' Write Edit`) を付けても控えのフォルダーに書けないことと、読むコマンドが通ることを確かめる。
   Codex の `read-only` は `/tmp` の下には書けるので、確かめるフォルダーはホームの下に作る

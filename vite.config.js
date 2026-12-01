@@ -1,4 +1,5 @@
 import { defineConfig } from "vite";
+import { configDefaults } from "vitest/config";
 import { sveltekit } from "@sveltejs/kit/vite";
 import tailwindcss from "@tailwindcss/vite";
 
@@ -7,6 +8,11 @@ const host = process.env.TAURI_DEV_HOST;
 
 export default defineConfig(async () => ({
   plugins: [tailwindcss(), sveltekit()],
+
+  // エンジンのテストは、エンジンのリポジトリの CI で回す。
+  test: {
+    exclude: [...configDefaults.exclude, "vendor/**"],
+  },
 
   // 画面を消すと、Rust のビルドエラーが読めなくなる。
   clearScreen: false,

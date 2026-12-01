@@ -289,12 +289,20 @@ fn open(app: &AppHandle, request: u64, seed: String, anchor: Option<Anchor>, tar
 }
 
 fn create_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
-    let window = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("textpad".into()))
+    let builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("textpad".into()))
         .title("Kayoiji テキストパッド")
         .inner_size(WIDTH, HEIGHT)
         .always_on_top(true)
-        .visible(false)
-        .build()?;
+        .visible(false);
+    // タイトルバーは画面 (`src/routes/textpad/+page.svelte` の header) が描く。OS のタイトルの文字は
+    // 色を変えられず、背景とのコントラストを決められないため。
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .hidden_title(true)
+        // 画面のタイトルバー (30px) の縦の真ん中に置く
+        .traffic_light_position(LogicalPosition::new(14.0, 15.0));
+    let window = builder.build()?;
     let handle = app.clone();
     window.on_window_event(move |event| {
         // 閉じるボタンは、送らずに閉じる操作にする。ウインドウは次に開く時のために残す。

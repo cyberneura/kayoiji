@@ -498,13 +498,13 @@ authorization of the copyright holder.
 
 ## Beckwell のチャットのエンジン
 
-- 用途: テキストパッドのチャット (`src/lib/chat/beckwell`)。Claude Code の stream-json と Codex の app-server の解釈、
-  Markdown の表示、コードのコピー。子プロセスの中継 (`textpad/src-tauri/src/agent.rs`) も、これを元にしている
-- 入手元: Cyberneura の Beckwell (revision `d9c5c3456cd1bf3fdedb7f050a28e6cc33560983`) を、Astragal
-  (https://github.com/cyberneura/astragal) に写されたものから写した
+- 用途: テキストパッドのチャット。Claude Code の stream-json、Codex の app-server、fm の解釈、
+  Markdown の表示、コードのコピー。子プロセスの中継 (`textpad/src-tauri/src/agent.rs`) も、Beckwell を元にしている
+- 入手元: https://github.com/cyberneura/beckwell-ai-chat を git submodule (`vendor/beckwell-ai-chat`) で取り込む
 - ライセンス: MIT
 
 ```
+Copyright (c) 2025 ytyng
 Copyright (c) 2026 Cyberneura
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

@@ -94,11 +94,11 @@
   });
 
   const buttonClass =
-    'rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 disabled:opacity-50 dark:border-gray-600 dark:hover:bg-gray-800';
+    'rounded border border-gray-300 bg-white px-2 py-0.5 hover:bg-neutral-100 disabled:opacity-50 dark:border-gray-600 dark:bg-neutral-800 dark:hover:bg-neutral-700';
 </script>
 
 <aside
-  class="chat h-full w-[440px] shrink-0 flex-col border-l border-gray-200 text-sm dark:border-gray-700 {visible
+  class="chat h-full w-[440px] shrink-0 flex-col border-l border-neutral-300 bg-neutral-50 text-sm dark:border-neutral-700 dark:bg-neutral-900 {visible
     ? 'flex'
     : 'hidden'}"
   data-annotate="chat"
@@ -107,7 +107,7 @@
     <select
       data-annotate="select-chat-provider"
       aria-label="AI"
-      class="rounded border border-gray-300 bg-transparent px-1 py-0.5 dark:border-gray-600"
+      class="rounded border border-gray-300 bg-white dark:bg-neutral-800 px-1 py-0.5 dark:border-gray-600"
       value={chat.provider}
       disabled={chat.starting}
       onchange={(event) => isProvider(event.currentTarget.value) && onProvider(event.currentTarget.value)}
@@ -144,7 +144,7 @@
       <!-- 確定 (Enter かフォーカスを外す) で、そのモデルの新しいチャットを始める。 -->
       <input
         data-annotate="input-chat-model"
-        class="min-w-0 flex-1 rounded border border-gray-300 bg-transparent px-1 py-0.5 disabled:opacity-50 dark:border-gray-600"
+        class="min-w-0 flex-1 rounded border border-gray-300 bg-white dark:bg-neutral-800 px-1 py-0.5 disabled:opacity-50 dark:border-gray-600"
         list="chat-models"
         spellcheck="false"
         autocomplete="off"
@@ -188,7 +188,7 @@
       <textarea
         data-annotate="input-chat-context-text"
         aria-label="コンテクストとして渡すテキスト"
-        class="rounded border border-gray-300 bg-transparent px-2 py-1 dark:border-gray-600"
+        class="rounded border border-gray-300 bg-white dark:bg-neutral-800 px-2 py-1 dark:border-gray-600"
         rows="3"
         placeholder="AI に渡すテキストを貼り付ける"
         bind:value={contextText}
@@ -234,7 +234,7 @@
       bind:this={input}
       data-annotate="input-chat"
       aria-label="AI へのメッセージ"
-      class="resize-none rounded border border-gray-300 bg-transparent px-2 py-1 dark:border-gray-600"
+      class="resize-none rounded border border-gray-300 bg-white dark:bg-neutral-800 px-2 py-1 dark:border-gray-600"
       rows="3"
       placeholder="AI に相談する (Cmd+Enter で送信)"
       bind:value={draft}

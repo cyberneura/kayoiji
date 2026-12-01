@@ -340,6 +340,30 @@
   class="flex h-screen flex-col bg-white text-base text-gray-900 dark:bg-gray-900 dark:text-gray-100"
   data-annotate="textpad"
 >
+  <!-- OS のタイトルバーは隠してあり (textpad/src-tauri の title_bar_style)、ここで描く。左端は信号機のボタンが重なる。
+       高さは Rust の traffic_light_position と合わせる。ドラッグで動かせるのは data-tauri-drag-region を付けた要素の上だけ -->
+  <header
+    data-tauri-drag-region
+    class="flex h-7.5 shrink-0 items-center gap-2 border-b border-neutral-300 bg-neutral-100 pr-3 pl-[80px] text-xs text-neutral-800 select-none dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-200"
+  >
+    <span class="pointer-events-none font-medium">Kayoiji テキストパッド</span>
+    <span data-tauri-drag-region class="h-full flex-1"></span>
+    <button
+      data-annotate="button-textpad-chat"
+      class="rounded border border-neutral-300 bg-neutral-50 px-2 py-0.5 hover:bg-white dark:border-neutral-600 dark:bg-neutral-700 dark:hover:bg-neutral-600"
+      aria-pressed={chatOpen}
+      onclick={() => setChat(!chatOpen)}
+    >
+      {chatOpen ? 'チャットを閉じる' : 'チャット'}
+    </button>
+    <button
+      data-annotate="button-textpad-history"
+      class="rounded border border-neutral-300 bg-neutral-50 px-2 py-0.5 hover:bg-white dark:border-neutral-600 dark:bg-neutral-700 dark:hover:bg-neutral-600"
+      onclick={toggleHistory}
+    >
+      {showHistory ? 'エディターに戻る' : '履歴'}
+    </button>
+  </header>
   <div class="flex min-h-0 flex-1">
     <div class="relative min-h-0 min-w-0 flex-1">
       <div bind:this={host} class="h-full" data-annotate="textpad-editor"></div>
@@ -381,7 +405,7 @@
     {/if}
   </div>
   <footer
-    class="flex items-center gap-4 border-t border-gray-200 px-4 py-2 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
+    class="flex items-center gap-4 border-t border-neutral-300 bg-neutral-100 px-4 py-2 text-xs text-neutral-700 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300"
   >
     <span>Cmd+Enter 送信</span>
     <span>Esc 閉じる</span>
@@ -391,23 +415,8 @@
     {/if}
     <span class="flex-1"></span>
     <button
-      data-annotate="button-textpad-chat"
-      class="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
-      aria-pressed={chatOpen}
-      onclick={() => setChat(!chatOpen)}
-    >
-      {chatOpen ? 'チャットを閉じる' : 'チャット'}
-    </button>
-    <button
-      data-annotate="button-textpad-history"
-      class="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
-      onclick={toggleHistory}
-    >
-      {showHistory ? 'エディターに戻る' : '履歴'}
-    </button>
-    <button
       data-annotate="button-textpad-copy"
-      class="rounded border border-gray-300 px-2 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
+      class="rounded border border-neutral-300 bg-neutral-50 px-2 py-0.5 hover:bg-white dark:border-neutral-600 dark:bg-neutral-700 dark:hover:bg-neutral-600"
       onclick={copy}
     >
       {copied ? 'コピーしました' : 'コピー'}

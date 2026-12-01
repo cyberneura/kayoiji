@@ -7,6 +7,10 @@ const config = {
   preprocess: vitePreprocess(),
   kit: {
     adapter: adapter(),
+    // テキストパッドのチャットのエンジン。git submodule で取り込む。
+    alias: {
+      "$ai-chat": "vendor/beckwell-ai-chat/src",
+    },
   },
 };
 

@@ -1,6 +1,6 @@
 // テキストパッドのチャットの会話。AI のプロセスの起動と終了、送信、許可や質問への返事を受け持つ。
 // 画面 (ChatPane.svelte) は、ここの状態を表示して操作を呼ぶだけ。
-import { createProtocol } from './beckwell';
+import { createProtocol } from './agents';
 import type {
   ChatHost,
   ChatProtocol,
@@ -8,9 +8,9 @@ import type {
   PermissionDecision,
   PermissionItem,
   QuestionItem
-} from './beckwell/types';
+} from '$ai-chat/types.ts';
 import { chatPrompt, describeContext, INSTRUCTIONS, type ChatContext } from './context';
-import { createFmProtocol, type FmProtocol } from './fm';
+import { createFmProtocol, type FmProtocol } from '$ai-chat/fm.ts';
 
 export type Provider = 'claude' | 'codex' | 'fm';
 

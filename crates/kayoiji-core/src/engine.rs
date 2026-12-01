@@ -1967,11 +1967,11 @@ fn select_katakana(segment: &mut ConvertingSegment) {
     };
 }
 
-/// 日本語入力で打つと、続けて英語を打つと分かる記号 ("/"、"@"、"#")。
+/// 日本語入力で打つと、続けて英語を打つと分かる記号 ("@"、"#")。
 /// ローマ字の表で日本語の記号になるもの (句読点、かぎ括弧、長音記号、波ダッシュ)、
-/// ローマ字の一部として打つ "'"、日本語の文末に付ける "!" と "?" は含めない。
+/// ローマ字の一部として打つ "'"、日本語の文末に付ける "!" と "?"、日本語の文の中でも打つ "/" は含めない。
 fn leads_english(c: char) -> bool {
-    c.is_ascii_punctuation() && !matches!(c, ',' | '.' | '[' | ']' | '-' | '~' | '\'' | '!' | '?')
+    c.is_ascii_punctuation() && !matches!(c, ',' | '.' | '[' | ']' | '-' | '~' | '\'' | '!' | '?' | '/')
 }
 
 fn japanese_punctuation(c: char) -> char {
@@ -3929,6 +3929,19 @@ mod tests {
 
         // Assert
         assert_eq!(simulator.text, "「らーめん〜」、。かんい!?");
+        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
+    }
+
+    #[test]
+    fn a_slash_with_nothing_typed_does_not_leave_japanese_input() {
+        // Arrange
+        let mut simulator = leaving_simulator();
+
+        // Act
+        simulator.run("/");
+
+        // Assert
+        assert_eq!(simulator.engine.preedit(), "/");
         assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
     }
 

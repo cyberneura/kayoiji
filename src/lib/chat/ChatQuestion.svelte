@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { collectAnswers, emptyDraft, setText, toggleOption } from './beckwell/questions';
-  import type { QuestionItem } from './beckwell/types';
+  import { collectAnswers, emptyDraft, setText, toggleOption } from '$ai-chat/questions.ts';
+  import type { QuestionItem } from '$ai-chat/types.ts';
 
   let {
     item,
@@ -41,7 +41,7 @@
                 title={option.description}
                 class="rounded border px-2 py-0.5 {drafts[index].selected.includes(option.label)
                   ? 'border-indigo-600 bg-indigo-600 text-white'
-                  : 'border-gray-300 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800'}"
+                  : 'border-gray-300 bg-white hover:bg-neutral-100 dark:border-gray-600 dark:bg-neutral-800 dark:hover:bg-neutral-700'}"
                 onclick={() => toggleOption(question, drafts[index], option.label)}
               >
                 {option.label}
@@ -51,7 +51,7 @@
         {/if}
         <input
           data-annotate="input-chat-question"
-          class="rounded border border-gray-300 bg-transparent px-2 py-0.5 dark:border-gray-600"
+          class="rounded border border-gray-300 bg-white dark:bg-neutral-800 px-2 py-0.5 dark:border-gray-600"
           type={question.kind === 'number' ? 'number' : 'text'}
           placeholder={question.placeholder || (question.kind === 'choice' ? 'ほかの答え' : '')}
           min={question.min}
@@ -75,7 +75,7 @@
       <button
         type="button"
         data-annotate="button-chat-decline"
-        class="rounded border border-gray-300 px-3 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
+        class="rounded border border-gray-300 bg-white px-3 py-0.5 hover:bg-neutral-100 dark:border-gray-600 dark:bg-neutral-800 dark:hover:bg-neutral-700"
         onclick={() => onAnswer(null)}
       >
         答えない

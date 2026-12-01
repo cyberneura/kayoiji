@@ -238,7 +238,7 @@ Enter で送信してしまうチャット欄などに、変換の途中で送�
 
 #### テキストパッドのチャット
 
-エディターの横で、書いている文章について AI に相談できる。フッターの「チャット」か Cmd+L で開き、ウインドウが右に広がる。
+エディターの横で、書いている文章について AI に相談できる。タイトルバーの「チャット」か Cmd+L で開き、ウインドウが右に広がる。
 テキストパッドを開くたびに、チャットは閉じた状態から始まる (会話は残る)。
 
 - AI は Claude Code、Codex、fm (Apple の Foundation Models の `fm` コマンド。macOS 27 以降に入っている。Mac の外に出ない)
@@ -341,6 +341,7 @@ brew install --cask cyberneura/tap/kayoiji
 ### ソースからビルドして入れる
 
 ```sh
+git submodule update --init # テキストパッドのチャットのエンジン (vendor/beckwell-ai-chat)
 pnpm install
 pnpm data                    # 辞書の元データを取得して data/build に辞書を作る (初回だけ。約 125MB を取得する)
 pnpm helper                  # 英文チェックの補助プロセスを data/build にビルドする (インストールのスクリプトも行う)

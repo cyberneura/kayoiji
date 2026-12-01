@@ -1,10 +1,17 @@
+<script lang="ts" module>
+  import { configureMarkdown } from '$ai-chat/markdown.ts';
+  import { INSERT_BUTTONS_HTML } from './insert';
+
+  configureMarkdown({ codeBlockExtraHtml: INSERT_BUTTONS_HTML });
+</script>
+
 <script lang="ts">
-  import { handleCopyClick } from './beckwell/copy';
-  import { isExternalLink, LINK_ATTRIBUTE, renderMarkdown } from './beckwell/markdown';
+  import { handleCopyClick } from '$ai-chat/copy.ts';
+  import { isExternalLink, LINK_ATTRIBUTE, renderMarkdown } from '$ai-chat/markdown.ts';
   import type { Chat } from './chat.svelte';
   import ChatQuestion from './ChatQuestion.svelte';
   import { codeAction, type InsertMode } from './insert';
-  import { shouldFollowBottom, type ScrollMetrics } from './beckwell/scroll';
+  import { shouldFollowBottom, type ScrollMetrics } from '$ai-chat/scroll.ts';
 
   let {
     chat,
@@ -64,7 +71,7 @@
   }
 
   const actionClass =
-    'rounded border border-gray-300 px-1.5 text-xs text-gray-600 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-800';
+    'rounded border border-gray-300 bg-white px-1.5 text-xs text-gray-600 hover:bg-neutral-100 dark:border-gray-600 dark:bg-neutral-800 dark:text-gray-300 dark:hover:bg-neutral-700';
 </script>
 
 <!-- クリックは、Markdown の中のボタンとリンクをまとめて受けるためのもの。キーボードでは、中のボタンそのものが押せる。 -->
@@ -139,7 +146,7 @@
             <button
               type="button"
               data-annotate="button-chat-permission-deny"
-              class="rounded border border-gray-300 px-3 py-0.5 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"
+              class="rounded border border-gray-300 bg-white px-3 py-0.5 hover:bg-neutral-100 dark:border-gray-600 dark:bg-neutral-800 dark:hover:bg-neutral-700"
               onclick={() => chat.respondPermission(item, 'deny')}>拒否</button
             >
           </div>

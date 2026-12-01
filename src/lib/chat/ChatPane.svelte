@@ -4,6 +4,7 @@
   import { MODEL_SUGGESTIONS, PROVIDERS, isProvider, type Chat } from './chat.svelte';
   import ChatLog from './ChatLog.svelte';
   import { addFiles, type ChatContext } from './context';
+  import { dropTarget, isOnChat } from '$lib/drop';
   import type { InsertMode } from './insert';
 
   let {
@@ -82,9 +83,10 @@
   }
 
   onMount(() => {
-    // ファイルのドロップは Tauri が受けて、パスを知らせる。チャットを開いている間だけ、コンテクストに足す。
+    // ファイルのドロップは Tauri が受けて、パスを知らせる。チャットの欄の上に落とした時だけ、コンテクストに足す。
+    // エディターの上に落としたものは、エディターがパスを文章に入れる。
     const unlisten = getCurrentWebview().onDragDropEvent((event) => {
-      if (!visible || event.payload.type !== 'drop') return;
+      if (!visible || event.payload.type !== 'drop' || !isOnChat(dropTarget(event.payload.position))) return;
       files = addFiles(files, event.payload.paths);
       showContext = true;
     });
@@ -207,7 +209,7 @@
           </div>
         {/each}
         <p class="text-gray-500 dark:text-gray-400">
-          ファイルをこのウインドウにドロップすると、そのパスを渡します (中身は AI が読みます)。
+          ファイルをこのチャットの欄にドロップすると、そのパスを渡します (中身は AI が読みます)。
         </p>
         {#if chat.provider === 'fm' && files.length > 0}
           <p class="text-amber-600 dark:text-amber-400">fm はファイルを読めません。中身をテキストとして貼り付けてください。</p>

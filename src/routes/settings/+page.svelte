@@ -2,7 +2,7 @@
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
-  import type { AppStatus } from '$lib/types';
+  import type { AppStatus, NeuralStatus } from '$lib/types';
 
   let status = $state<AppStatus>();
   let error = $state('');
@@ -63,6 +63,12 @@
     status = await invoke<AppStatus>('app_status');
   }
 
+  const megabytes = (bytes: number) => Math.round(bytes / 1e6);
+
+  async function downloadModel() {
+    await invoke('download_neural_model');
+  }
+
   async function save() {
     if (!status) return;
     error = '';
@@ -78,8 +84,13 @@
     refresh();
     // 入力メニューから設定を変えた時に、表示を合わせる。
     const unlisten = listen('settings-changed', refresh);
+    // モデルのダウンロードの進み具合と、補助プロセスがモデルを読み込んだかどうか。
+    const unlistenModel = listen<NeuralStatus>('neural-model', (event) => {
+      if (status) status.neural = event.payload;
+    });
     return () => {
       unlisten.then((stop) => stop());
+      unlistenModel.then((stop) => stop());
     };
   });
 </script>
@@ -189,6 +200,68 @@
           </span>
         </div>
       </label>
+
+      <div class="flex flex-col gap-2">
+        <label class="flex items-start gap-2">
+          <input
+            data-annotate="input-neural-conversion"
+            type="checkbox"
+            class="mt-0.5"
+            bind:checked={status.settings.neural_conversion}
+            onchange={save}
+          />
+          <span class="flex flex-col gap-1">
+            <span>変換の先頭の候補を、言語モデルで選び直す</span>
+            <span class="text-xs text-gray-500 dark:text-gray-400">
+              辞書だけで選んだ変換を、文に合うものに直します
+              (「期間に所属している」を「機関に所属している」)。モデルはこの Mac
+              の中で動き、入力した内容は外に送りません。辞書に 1
+              語で入っている珍しい語や固有名詞を、別の区切りに直してしまうことがあります。候補を選び直して覚えさせた表記は、そのまま先頭に出ます。有効な間は、選び直した文節だけを覚えます。
+            </span>
+          </span>
+        </label>
+        <div
+          data-annotate="neural-model-status"
+          class="ml-6 flex flex-wrap items-center gap-3 text-xs text-gray-600 dark:text-gray-300"
+        >
+          {#if status.neural.model.state === 'downloading'}
+            <span>
+              モデルをダウンロードしています ({megabytes(status.neural.model.bytes)} / {megabytes(
+                status.neural.size
+              )} MB)
+            </span>
+          {:else if status.neural.model.state === 'ready'}
+            {#if !status.settings.neural_conversion}
+              <span>モデル ({status.neural.name}) はダウンロード済みです。</span>
+            {:else if status.neural.running}
+              <span>モデル ({status.neural.name}) を使っています。</span>
+            {:else}
+              <span>
+                モデルを読み込んでいます。この表示が変わらない時は、モデルを読み込めていません
+                (辞書だけの変換で動いています)。
+              </span>
+            {/if}
+          {:else}
+            <span>
+              モデル ({status.neural.name}、{megabytes(status.neural.size)} MB、{status.neural.license}) を
+              Hugging Face からダウンロードすると使えます。
+            </span>
+            <button
+              data-annotate="button-download-neural-model"
+              type="button"
+              class="rounded border border-gray-300 bg-white px-2 py-1 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:hover:bg-gray-600"
+              onclick={downloadModel}
+            >
+              ダウンロード
+            </button>
+            {#if status.neural.model.state === 'failed'}
+              <span class="w-full text-red-600">
+                ダウンロードできませんでした: {status.neural.model.message}
+              </span>
+            {/if}
+          {/if}
+        </div>
+      </div>
 
       {#if error}
         <p class="text-red-600">{error}</p>

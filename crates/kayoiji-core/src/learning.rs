@@ -45,7 +45,8 @@ impl Retain {
 /// 記録への 1 回の変更。保存する時に、ほかのプロセスが書いた内容に重ね直す。
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
-    Conversion { reading: String, surface: String },
+    /// `picked` は、利用者が候補を選び直したかどうか。出たままの表記を確定した時は false。
+    Conversion { reading: String, surface: String, picked: bool },
     RetainConversions { reading: String, retain: Retain },
     Phrase(Phrase),
     ForgetPhrase(String),
@@ -57,6 +58,10 @@ pub struct Learning {
     /// 読みごとの、選ばれた表記。新しく選んだものが先頭。
     #[serde(default)]
     conversions: BTreeMap<String, Vec<String>>,
+    /// `conversions` の読みのうち、利用者が候補を選び直して確定したことのあるもの。出たままの表記を確定した時にも
+    /// `conversions` に記録するので、利用者が選んだ表記かどうかは、これで見分ける。
+    #[serde(default)]
+    picked: BTreeSet<String>,
     /// 新しく覚えたものが先頭。読みは重複しない。
     #[serde(default)]
     phrases: Vec<Phrase>,
@@ -125,6 +130,11 @@ impl Learning {
         self.phrases.iter().map(|phrase| phrase.words.as_slice())
     }
 
+    /// 覚えた語を `(読み, 表記)` の組で返す。
+    pub fn phrase_surfaces(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.phrases.iter().map(|phrase| (phrase.reading.as_str(), phrase.surface.as_str()))
+    }
+
     /// `reading` を読みとする覚えた語の表記。
     pub fn phrase(&self, reading: &str) -> Option<&str> {
         self.phrases
@@ -163,11 +173,27 @@ impl Learning {
         english.chain(japanese)
     }
 
+    /// 文節で確定した表記を記録する。出たままの表記を確定した時に使う。
     pub fn record_conversion(&mut self, reading: &str, surface: &str) -> io::Result<()> {
         self.record(Change::Conversion {
             reading: reading.to_string(),
             surface: surface.to_string(),
+            picked: false,
         })
+    }
+
+    /// 文節で、利用者が候補を選び直して確定した表記を記録する。
+    pub fn record_pick(&mut self, reading: &str, surface: &str) -> io::Result<()> {
+        self.record(Change::Conversion {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+            picked: true,
+        })
+    }
+
+    /// `reading` の文節で、利用者が候補を選び直して確定したことがあるかどうか。
+    pub fn is_picked(&self, reading: &str) -> bool {
+        self.picked.contains(reading)
     }
 
     /// `reading` の文節で選んだ表記のうち、`retain` に当たらないものを忘れる。
@@ -218,14 +244,19 @@ impl Learning {
     /// 変更を適用して、記録が変わったかどうかを返す。同じ変更を 2 度適用しても、結果は 1 度と同じ。
     fn apply(&mut self, change: &Change) -> bool {
         match change {
-            Change::Conversion { reading, surface } => {
+            Change::Conversion {
+                reading,
+                surface,
+                picked,
+            } => {
                 // 区切り直して覚えた語と違う表記を選んだら、その語は忘れる。ほかのプロセスが覚えた語にも
                 // 効くように、保存の時に読み直した記録に重ねる時もここで忘れる。
                 let conflicting = self.phrase(reading).is_some_and(|known| known != surface);
                 let forgotten = conflicting && self.apply(&Change::ForgetPhrase(reading.clone()));
+                let marked = *picked && self.picked.insert(reading.clone());
                 let surfaces = self.conversions.entry(reading.clone()).or_default();
                 if surfaces.first() == Some(surface) {
-                    return forgotten;
+                    return forgotten || marked;
                 }
                 surfaces.retain(|known| known != surface);
                 surfaces.insert(0, surface.clone());
@@ -241,6 +272,10 @@ impl Learning {
                 let changed = known.len() != count;
                 if known.is_empty() {
                     self.conversions.remove(reading);
+                }
+                // 忘れた表記が、選び直したものかもしれない。残った表記を、選び直したものとして扱わない。
+                if changed {
+                    self.picked.remove(reading);
                 }
                 changed
             }
@@ -260,7 +295,11 @@ impl Learning {
                 let phrase = self.phrases.remove(index);
                 for (known, surfaces) in &mut self.conversions {
                     if known != reading && known.contains(reading.as_str()) {
+                        let count = surfaces.len();
                         surfaces.retain(|surface| !surface.contains(&phrase.surface));
+                        if surfaces.len() != count {
+                            self.picked.remove(known);
+                        }
                     }
                 }
                 self.conversions.retain(|_, surfaces| !surfaces.is_empty());
@@ -328,6 +367,7 @@ impl Learning {
             || merged.flow_english_words != self.flow_english_words
             || merged.japanese_words != self.japanese_words;
         self.conversions = merged.conversions;
+        self.picked = merged.picked;
         self.phrases = merged.phrases;
         self.english_words = merged.english_words;
         self.flow_english_words = merged.flow_english_words;
@@ -549,6 +589,74 @@ mod tests {
             "{ not json"
         );
         assert_eq!(Learning::load(&path).expect("new record").conversions("あめ"), ["飴"]);
+    }
+
+    #[test]
+    fn a_picked_surface_is_told_apart_from_one_committed_as_it_was_shown() {
+        // Arrange
+        let path = temporary_file("picked");
+        let mut learning = Learning::load(&path).expect("missing file is an empty record");
+
+        // Act
+        learning.record_conversion("はれ", "晴れ").expect("saved");
+        learning.record_pick("あめ", "飴").expect("saved");
+        // 同じ表記を選び直した時も、印は付く。
+        learning.record_conversion("きょう", "今日").expect("saved");
+        learning.record_pick("きょう", "今日").expect("saved");
+
+        // Assert: 保存し直しても同じ。
+        for learning in [&learning, &Learning::load(&path).expect("saved file loads")] {
+            assert!(!learning.is_picked("はれ"));
+            assert!(learning.is_picked("あめ"));
+            assert!(learning.is_picked("きょう"));
+            assert_eq!(learning.conversions("きょう"), ["今日"]);
+        }
+    }
+
+    #[test]
+    fn a_pick_from_another_process_is_kept() {
+        // Arrange: 同じファイルを、2 つのプロセスが別々に読み込んでいる
+        let path = temporary_file("picked-two-processes");
+        let mut first = Learning::load(&path).expect("missing file is an empty record");
+        let mut second = Learning::load(&path).expect("missing file is an empty record");
+
+        // Act
+        first.record_pick("あめ", "飴").expect("saved");
+        second.record_conversion("はれ", "晴れ").expect("saved");
+
+        // Assert: 後から保存した側は、読み直した印を持つ。
+        assert!(second.is_picked("あめ"));
+        assert!(Learning::load(&path).expect("saved file loads").is_picked("あめ"));
+    }
+
+    #[test]
+    fn the_pick_of_a_reading_is_forgotten_with_its_surfaces() {
+        // Arrange
+        let mut learning = Learning::in_memory();
+        learning.record_pick("あめ", "飴").expect("recorded");
+
+        // Act
+        learning.retain_conversions("あめ", Retain::Equal("雨".to_string())).expect("recorded");
+
+        // Assert
+        assert!(learning.conversions("あめ").is_empty());
+        assert!(!learning.is_picked("あめ"));
+    }
+
+    #[test]
+    fn surfaces_left_after_a_picked_one_is_forgotten_are_not_picked() {
+        // Arrange: 「かよいじを」で「通い路を」を選び直した後に、出たままの「通地を」を確定している。
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("recorded");
+        learning.record_pick("かよいじを", "通い路を").expect("recorded");
+        learning.record_conversion("かよいじを", "通地を").expect("recorded");
+
+        // Act: 覚えた語を忘れると、その語を使った表記も忘れる。
+        learning.forget_phrase("かよいじ").expect("recorded");
+
+        // Assert
+        assert_eq!(learning.conversions("かよいじを"), ["通地を"]);
+        assert!(!learning.is_picked("かよいじを"));
     }
 
     #[test]

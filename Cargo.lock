@@ -1974,16 +1974,18 @@ dependencies = [
 
 [[package]]
 name = "kayoiji"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "kayoiji-check",
  "kayoiji-core",
+ "kayoiji-neural",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
  "objc2-input-method-kit",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tauri",
  "tauri-build",
  "toml 0.8.23",
@@ -1991,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-check"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2002,18 +2004,18 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-cli"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "clap",
  "kayoiji-core",
- "llama-cpp-2",
+ "kayoiji-zenz",
  "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "kayoiji-core"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "fst",
@@ -2024,8 +2026,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "kayoiji-neural"
+version = "0.12.0"
+dependencies = [
+ "kayoiji-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "kayoiji-pad"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "kayoiji-check",
  "kayoiji-core",
@@ -2037,7 +2048,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-textpad"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "kayoiji-core",
  "libc",
@@ -2052,12 +2063,23 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-windows"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "kayoiji-core",
  "toml 0.8.23",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "kayoiji-zenz"
+version = "0.12.0"
+dependencies = [
+ "kayoiji-core",
+ "kayoiji-neural",
+ "llama-cpp-2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

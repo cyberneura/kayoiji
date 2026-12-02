@@ -131,3 +131,17 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## zenz (言語モデル)
+
+- 用途: 変換の先頭の候補を選び直す (macOS 版で、設定で有効にした時)
+- 入手元: https://huggingface.co/Miwa-Keita/zenz-v3.2-small-gguf
+  (revision `ef3e66e3665fe6a19598e6578e9b88a994b647fd` の `ggml-model-Q5_K_M.gguf`)
+- アプリには同梱しない。利用者が設定画面でダウンロードを頼んだ時に、上の入手元から利用者の Mac に取得する
+- ライセンス: CC BY-SA 4.0 (https://creativecommons.org/licenses/by-sa/4.0/)。作者は Miwa-Keita
+
+## llama.cpp
+
+- 用途: 言語モデルの計算。補助プロセス `kayoiji-zenz` に入れて、macOS 版のアプリに同梱する
+- 入手元: https://github.com/ggml-org/llama.cpp (Rust のクレート `llama-cpp-sys-2` に入っているソース)
+- ライセンス: MIT。全文は `THIRD-PARTY-NOTICES.txt` の補助プロセスの節にある

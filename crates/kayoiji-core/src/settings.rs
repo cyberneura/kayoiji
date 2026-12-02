@@ -21,6 +21,8 @@ pub struct Settings {
     pub leave_japanese_for_english: bool,
     /// 入力中にテキストパッド (文章を書いてから入力先へ流し込むエディター) を開くキー。
     pub textpad_shortcut: String,
+    /// 変換の先頭の候補を、言語モデル (zenz) で選び直す。モデルは、利用者が別にダウンロードする。
+    pub neural_conversion: bool,
 }
 
 impl Default for Settings {
@@ -30,6 +32,7 @@ impl Default for Settings {
             auto_switch: false,
             leave_japanese_for_english: false,
             textpad_shortcut: "cmd+space".to_string(),
+            neural_conversion: false,
         }
     }
 }
@@ -109,6 +112,7 @@ mod tests {
             auto_switch: true,
             leave_japanese_for_english: true,
             textpad_shortcut: "cmd+shift+e".to_string(),
+            neural_conversion: true,
         };
 
         // Act
@@ -151,6 +155,7 @@ mod tests {
         assert_eq!(settings.sequence_timeout_ms, 350);
         assert!(!settings.engine_config().auto_switch);
         assert!(!settings.engine_config().leave_japanese_for_english);
+        assert!(!settings.neural_conversion);
     }
 
     #[test]

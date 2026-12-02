@@ -4,13 +4,14 @@
 # THIRD-PARTY-NOTICES-windows.txt に書く。Windows 版には WebView が無いので、JavaScript の節は無い。
 # 依存を足したり上げたりしたら、実行し直してコミットする (src-tauri のテストが、直接の依存が載っているかを確かめる)。
 #
-# 節は 3 つ:
+# 節は 4 つ:
 # - JavaScript: 候補ウインドウと設定画面の WebView に入るパッケージ。`dependencies` の @tailwindcss/vite は
 #   ビルドの道具で配布物に入らず、逆に devDependencies の svelte などは入るので、パッケージ名を
 #   BUNDLED_PACKAGES に書く。この一覧は `vite build --sourcemap true` の client の sourcemap に現れる
 #   node_modules のパッケージと、CSS に入る tailwindcss から決めた。WebView に入る依存を足したら、ここにも足す
 # - Rust: cargo-about (`cargo install cargo-about --locked --features cli`)。設定は src-tauri/about.toml、
 #   書式は src-tauri/about.hbs
+# - 言語モデルの補助プロセス (kayoiji-zenz): Rust のクレートと、その中でビルドする llama.cpp。macOS 版だけ
 # - 辞書と絵文字のデータ: THIRD-PARTY-NOTICES.md の内容と、Mozc の辞書の README (IPAdic と沖縄辞書の
 #   ライセンス)、英単語の頻度表の LICENSE。後の 2 つは `pnpm data` で取得したファイルから読む
 set -euo pipefail
@@ -40,6 +41,19 @@ TMP=$(mktemp "${OUT}.XXXXXX")
 WINDOWS_TMP=$(mktemp "${WINDOWS_OUT}.XXXXXX")
 ALL_JSON=$(mktemp "${OUT}.all.XXXXXX")
 trap 'rm -f "$TMP" "$WINDOWS_TMP" "$ALL_JSON"' EXIT
+
+# llama.cpp の本体は、llama-cpp-sys-2 のクレートに C++ のソースで入っている。cargo-about はクレートのライセンスしか
+# 載せないので、llama.cpp のライセンスはクレートのソースから読む。
+LLAMA_LICENSE="$(cargo metadata --format-version 1 --locked | node -e '
+  const metadata = JSON.parse(require("fs").readFileSync(0, "utf8"));
+  const crate = metadata.packages.find((p) => p.name === "llama-cpp-sys-2");
+  if (!crate) throw new Error("llama-cpp-sys-2 is not a dependency");
+  console.log(require("path").join(require("path").dirname(crate.manifest_path), "llama.cpp", "LICENSE"));
+')"
+if [ ! -s "$LLAMA_LICENSE" ]; then
+  echo "Error: $LLAMA_LICENSE is missing" >&2
+  exit 1
+fi
 
 # 辞書と絵文字のデータの節。macOS 版にも Windows 版にも入る。
 data_notices() {
@@ -152,6 +166,21 @@ HEADER
 
   # --fail: ライセンスが分からないクレートがあれば、警告で載せずに済ませるのではなく失敗する。
   cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail src-tauri/about.hbs
+
+  cat <<'HEADER'
+################################################################################
+# Rust crates and llama.cpp (compiled into the helper kayoiji-zenz, which runs
+# the conversion model)
+################################################################################
+
+HEADER
+  cargo about generate --manifest-path crates/kayoiji-zenz/Cargo.toml --locked --fail \
+    -c src-tauri/about.toml src-tauri/about.hbs
+  echo "================================================================================"
+  echo "llama.cpp (C++ sources built by the llama-cpp-sys-2 crate)"
+  echo ""
+  cat "$LLAMA_LICENSE"
+  echo ""
 
   data_notices
 } > "$TMP"

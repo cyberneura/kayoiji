@@ -9,6 +9,10 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
   かな漢字変換 (`converter.rs`)、辞書 (`dict.rs`)、判断データベース (`rules.rs`、`data/rules.toml`)
 - `crates/kayoiji-check`: 英文チェックの部品。綴りの検査 (`spelling.rs`) と、言語モデルの補助プロセス
   (`helper/english-check.swift`) の呼び出し (`review.rs`)
+- `crates/kayoiji-zenz`: 変換の先頭の候補を言語モデル (zenz) で選び直す補助プロセス。llama.cpp でモデルを動かす。
+  モデルの読み込み・下書きの選び直し (`lib.rs`) と、標準入出力で依頼に答える実行ファイル (`main.rs`)
+- `crates/kayoiji-neural`: 補助プロセス `kayoiji-zenz` を呼ぶ側 (`chooser.rs`)、やり取りの形式 (`protocol.rs`)、
+  ダウンロードするモデルの取得元 (`model.rs`)。llama.cpp はリンクしない
 - `crates/kayoiji-cli`: 辞書のビルド、動作確認 (`type`、`explain`)、精度の評価 (`evaluate`)
 - `crates/kayoiji-windows`: Windows 版。TSF のテキストサービスの DLL。入力先のプロセスに読み込まれ、
   スレッドごとにエンジンを持つ。候補ウインドウは Win32 と GDI で描く (`tsf/window.rs`)。OS に依存しない
@@ -31,7 +35,7 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 
 ```sh
 pnpm data                    # 辞書の元データを取得して data/build に辞書を作る
-pnpm helper                  # 英文チェックの補助プロセスを data/build にビルドする。無いとアプリのクレートをビルドできない
+pnpm helper                  # 英文チェックと言語モデルの補助プロセスを data/build にビルドする。無いとアプリのクレートをビルドできない
 cargo test --workspace
 cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
@@ -110,12 +114,32 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   構造化出力 (`@Generable`) で 1 度に受け取ると、生成が止まらずに 10 秒以上かかることがあった
 - メインスレッドは補助プロセスを待たない。起動・依頼の書き込み・答えの読み取りは `Reviewer` の中のスレッドが行う。
   綴りの訂正候補を作る処理 (1 語あたり数十ミリ秒) も打鍵のたびには行わず、打鍵が止まってから行う (`Guesses::Lookup`)
-- ニューラルかな漢字変換のモデル (zenz) は、`kayoiji-cli` の feature `zenz` で試せる。`pnpm data` で辞書を作り、
-  `scripts/fetch-zenz.sh` でモデルと評価データを取得してから、
-  `cargo run --release -p kayoiji-cli --features zenz -- zenz` を実行する。エンジンには入っていない。
-  llama.cpp をソースからビルドするので、feature は既定で無効。`llama-cpp-2` を上げたら、
-  `KAYOIJI_ZENZ_MODEL=<gguf の絶対パス> cargo test -p kayoiji-cli --features zenz -- --ignored` で、本家の llama.cpp で
-  zenz を読み込むための読み替え (`zenz.rs` の `TOKENIZER` と `END`) がまだ効くことを確かめる
+- 変換の先頭の候補を言語モデル (zenz) で選び直す機能 (設定 `neural_conversion`、既定は無効) は、エンジンの外で作る。
+  エンジンは材料を返し (`Engine::conversion_reading`、`Engine::conversions`)、選んだ結果を受け取る (`Engine::prefer_conversion`) だけ。
+  いつ頼み、いつ置き換えるかは `kayoiji-core` の `suggest.rs`、補助プロセスとのやり取りは `imk.rs` の `suggest` と `chooser_event`
+  - 変換を置き換えるのは、変換を始めてから打鍵が無い間だけ (`Converting::untouched`)。利用者が候補を選んだり
+    区切り直したりした後の変換と、読んでいる途中の変換 (`LATE_ANSWER_MS` より後) は変えない。変換を変えずに戻るキー
+    (日本語入力の「かな」) も打鍵に数えるので、`untouched` は `Engine::handle` の先頭で落とす。エンジンに渡さずに戻る打鍵も
+    数えるように、`imk.rs` の `handle_key` は最初に `Engine::touch` を呼ぶ。置き換えてよい時間は、打鍵を受け取った時刻から数える
+  - 答えが変換を始める前に届いていれば、入力先に出す前に置き換える (`Suggestions::replace_at_start`、`imk.rs` の `handle_key`)。
+    辞書だけの変換を 1 度出してから置き換えない
+  - 利用者が選んだ表記を、モデルに上書きさせない。`prefer_conversion` は、選んだ表記 (`Engine::chosen`) を文節の先頭に置き、
+    その文節の区切りや、区切り直して覚えた語を変える変換を使わない。出たままの表記を確定した時にも学習に記録するので、
+    候補を選び直して確定した読みには印を付ける (`Learning::record_pick`)。印の無い読みは、覚えている表記が 1 つだけで
+    辞書の先頭と同じなら、選んだものとは扱わない
+  - モデルを使っている間 (`Engine::set_advised`) と、モデルが選んだ変換 (`Converting::preferred`) では、候補を選び直した文節と
+    区切り直した文節だけを覚える (`commit`)。出たままの表記まで覚えると、モデルが文に合わせて選んだ表記が、その読みに固定される
+  - 覚えている答えは、学習が変わったら捨てる (`Engine::learning_revision`)。学習が変わると、同じ読みでも辞書の変換が変わる
+  - llama.cpp は補助プロセス (`kayoiji-zenz`) にだけリンクする。入力メソッドのプロセスには入れない。落ちると何も打てなくなる
+  - モデルはアプリに同梱しない。通信するのは、利用者が設定画面でダウンロードを頼んだ時だけ (`src-tauri/src/neural.rs`)。
+    モデルを替える時は、`kayoiji-neural` の `model.rs` (URL、SHA-256、大きさ) と `scripts/fetch-zenz.sh` を合わせる
+  - 入力先を呼ぶ処理 (読みの直前の文章を読む `context_before_preedit`) は、`RUNTIME` を借用せずに行う
+- モデルの使い方や、モデルに許すコストの増加 (`kayoiji-zenz` の `MAX_COST_GAP`) を変えたら、`kayoiji-cli zenz` で
+  変更前後の正解率を比べる (`pnpm data` と `scripts/fetch-zenz.sh` の後に
+  `cargo run --release -p kayoiji-cli --features zenz -- zenz`)。llama.cpp をソースからビルドするので、feature は既定で無効
+- `llama-cpp-2` を上げたら、`KAYOIJI_ZENZ_MODEL=<gguf の絶対パス> cargo test -p kayoiji-zenz -- --ignored` で、
+  本家の llama.cpp で zenz を読み込むための読み替え (`kayoiji-zenz` の `TOKENIZER` と `END`) がまだ効くことを確かめる。
+  補助プロセスから変換の置き換えまでは、`crates/kayoiji-neural/tests/real_helper.rs` の先頭に書いた手順で確かめる
 - 辞書の形式 (`dict.rs` の `MAGIC`) を変えたら、`pnpm data` で `data/build` を作り直す
 - 辞書の元データ (`data/raw`) とビルドした辞書 (`data/build`) はコミットしない
 - Windows 版 (`crates/kayoiji-windows/src/tsf`) は、macOS でも `cargo check -p kayoiji-windows --target x86_64-pc-windows-msvc`

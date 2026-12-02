@@ -1,0 +1,12 @@
+[package]
+name = "kayoiji-neural"
+description = "変換の先頭の候補を言語モデルで選び直す補助プロセス (kayoiji-zenz) の呼び出し"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+kayoiji-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

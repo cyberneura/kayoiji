@@ -16,4 +16,5 @@ pub mod rules;
 pub mod settings;
 pub mod shortcut;
 pub mod simulate;
+pub mod suggest;
 pub mod textpad;

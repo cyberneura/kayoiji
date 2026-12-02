@@ -90,6 +90,27 @@ export interface Settings {
   leave_japanese_for_english: boolean;
   /** 入力中にテキストパッドを開くキー (`cmd+space` など)。 */
   textpad_shortcut: string;
+  /** 変換の先頭の候補を、言語モデルで選び直す。モデルは、利用者が別にダウンロードする。 */
+  neural_conversion: boolean;
+}
+
+/** 変換の先頭の候補を選び直す言語モデルのファイルの状態。 */
+export type NeuralModel =
+  | { state: 'missing' }
+  | { state: 'downloading'; bytes: number }
+  | { state: 'ready' }
+  | { state: 'failed'; message: string };
+
+export interface NeuralStatus {
+  model: NeuralModel;
+  /** 補助プロセスがモデルを読み込んで、先頭の候補を選び直しているかどうか。 */
+  running: boolean;
+  name: string;
+  license: string;
+  page: string;
+  /** モデルのファイルの大きさ (バイト)。 */
+  size: number;
+  path: string;
 }
 
 export interface AppStatus {
@@ -102,6 +123,7 @@ export interface AppStatus {
   rules_path: string;
   /** 起動時に読めなかった利用者のファイルと、その理由。 */
   warnings: string[];
+  neural: NeuralStatus;
 }
 
 /** テキストパッドを開いてから閉じるまで。Rust 側の `TextpadSession` と同じ形。 */

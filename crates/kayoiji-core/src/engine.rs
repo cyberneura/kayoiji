@@ -21,7 +21,7 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use crate::converter::{self, Candidate};
+use crate::converter::{self, Candidate, Conversion};
 use crate::detector::{Context, Detector, DetectorConfig, Verdict};
 use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
@@ -392,9 +392,19 @@ struct Converting {
     /// 始めるので空にする。そこから区切り直しても、変換器の区切りを直したことにはならない。
     converted_ends: Vec<usize>,
     narrowing: Option<Narrowing>,
+    /// 変換を始めてから、まだ打鍵が無い。この間だけ、変換をほかの手段で選んだものに置き換えられる
+    /// (`Engine::prefer_conversion`)。カタカナにする変換では立てない。エンジンから取り出した時 (`take_composition`) にも落とす。
+    untouched: bool,
+    /// 変換を、ほかの手段で選んだものに置き換えた (`Engine::prefer_conversion`)。
+    preferred: bool,
 }
 
 impl Converting {
+    /// 読み全体。
+    fn reading(&self) -> String {
+        self.segments.iter().map(|segment| segment.reading.as_str()).collect()
+    }
+
     /// 未確定文字列に出す、文節の表記。絞り込み中は、絞った候補で選んでいるものを出す。
     fn shown_surface(&self, index: usize) -> &str {
         if index == self.focus {
@@ -583,6 +593,10 @@ pub struct Engine {
     emoji_search: Option<EmojiSearch>,
     /// 最後に「かな」が押された時刻。2 度押しを見分ける。
     last_henkan_ms: Option<u64>,
+    /// 変換の先頭の候補を、外 (言語モデル) で選び直しているかどうか (`Engine::set_advised`)。
+    advised: bool,
+    /// 学習の内容が変わるたびに増える番号 (`Engine::learning_revision`)。
+    learning_revision: u64,
 }
 
 impl Engine {
@@ -606,6 +620,8 @@ impl Engine {
             english: String::new(),
             emoji_search: None,
             last_henkan_ms: None,
+            advised: false,
+            learning_revision: 0,
             config,
         }
     }
@@ -713,7 +729,11 @@ impl Engine {
             return None;
         }
         let text = self.composition_text();
-        let state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
+        let mut state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
+        // 取り出した変換は、別の入力先 (テキストパッド) に出し直される。出し直した後に置き換えない。
+        if let State::Converting(converting) = &mut state {
+            converting.untouched = false;
+        }
         let input_mode = self.input_mode;
         self.reset();
         Some(Composition {
@@ -860,6 +880,8 @@ impl Engine {
 
     /// 打鍵を 1 つ処理する。`time_ms` は単調増加する時刻。
     pub fn handle(&mut self, key: Key, time_ms: u64) -> Output {
+        // どのキーでも、変換に手を付けたとみなす。日本語入力の「かな」のように、変換を変えずに戻るキーも含める。
+        self.touch();
         if self.emoji_search.is_some() && key != Key::Muhenkan {
             return self.handle_emoji(key);
         }
@@ -1454,12 +1476,7 @@ impl Engine {
     }
 
     fn begin_conversion(&mut self, raw: String, tentative: bool, katakana: bool) -> Step {
-        let reading: String = RomajiTable::global()
-            .parse(&raw)
-            .finalize()
-            .iter()
-            .map(|segment| segment.out.as_str())
-            .collect();
+        let reading = kana_reading(&raw);
         let segments = if katakana {
             // カタカナにする時は、文節に区切らずに全体を 1 つとして扱う。
             let mut segment = self.learned(self.detector.converter().segment(&reading, None));
@@ -1469,17 +1486,7 @@ impl Engine {
             let converted = self.detector.converter().segments(&reading);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
-        let converted_ends = if katakana {
-            Vec::new()
-        } else {
-            segments
-                .iter()
-                .scan(0, |end, segment: &ConvertingSegment| {
-                    *end += segment.reading.chars().count();
-                    Some(*end)
-                })
-                .collect()
-        };
+        let converted_ends = if katakana { Vec::new() } else { segment_ends(&segments) };
         let mut converting = Converting {
             raw,
             tentative,
@@ -1487,20 +1494,144 @@ impl Engine {
             focus: 0,
             converted_ends,
             narrowing: None,
+            untouched: !katakana,
+            preferred: false,
         };
         self.offer_emoji_search(&mut converting);
         self.state = State::Converting(converting);
         Step::consume()
     }
 
-    /// 利用者が以前に選んだ表記を、候補の先頭に置く。
-    fn learned(&self, segment: converter::Segment) -> ConvertingSegment {
-        let mut candidates: Vec<Candidate> = self
-            .learning
-            .conversions(&segment.reading)
+    /// 変換の先頭の候補を選び直せる読みと、変換を始めているかどうか。
+    ///
+    /// かなを入力している間と、変換を始めてから打鍵が無い間だけ返す。かなを入力している間に返すのは、
+    /// 変換を始める前に選び終えておけるようにするため。
+    pub fn conversion_reading(&self) -> Option<(String, bool)> {
+        match &self.state {
+            State::Composing { raw, .. } => Some((kana_reading(raw), false)),
+            State::Converting(converting) if converting.untouched => Some((converting.reading(), true)),
+            _ => None,
+        }
+    }
+
+    /// 変換に手を付けたとみなして、置き換えられる時間を終わらせる。エンジンに渡さない打鍵があった時に呼ぶ。
+    pub fn touch(&mut self) {
+        if let State::Converting(converting) = &mut self.state {
+            converting.untouched = false;
+        }
+    }
+
+    /// 読み全体の、辞書の変換の上位 `limit` 件。コストの小さい順。
+    pub fn conversions(&self, reading: &str, limit: usize) -> Vec<Conversion> {
+        self.detector.converter().convert(reading, limit)
+    }
+
+    /// 学習の内容が変わるたびに変わる番号。学習が変わると、同じ読みでも辞書の変換が変わる。
+    pub fn learning_revision(&self) -> u64 {
+        self.learning_revision
+    }
+
+    /// 変換の先頭の候補を、外 (言語モデル) で選び直しているかどうかを伝える。
+    ///
+    /// 選び直している間は、利用者が選び直した文節だけを覚える (`commit`)。出たままの表記を確定しただけの文節まで
+    /// 覚えると、言語モデルが文に合わせて選んだ表記が、その読みに固定されてしまう。
+    pub fn set_advised(&mut self, advised: bool) {
+        self.advised = advised;
+    }
+
+    /// 読み全体の変換を `surface` に置き換える。`surface` は、`conversions` が返した表記から選んだもの。
+    ///
+    /// 置き換えるのは、変換を始めてから打鍵が無く、読みが変わっていない時だけ。利用者が候補を選んだり
+    /// 区切り直したりした後では、見ている変換を変えない。表示が変わらなかった時は `None` を返す。
+    ///
+    /// 利用者が選んだ表記 (`chosen`) は、置き換えた後も文節の先頭に置く。その表記が出ている文節の区切りや、
+    /// 区切り直して覚えた語を、`surface` が変えてしまう時は置き換えない。
+    pub fn prefer_conversion(&mut self, reading: &str, surface: &str, limit: usize) -> Option<Output> {
+        let State::Converting(converting) = &self.state else {
+            return None;
+        };
+        if !converting.untouched || converting.reading() != reading {
+            return None;
+        }
+        let segments: Vec<ConvertingSegment> = self
+            .detector
+            .converter()
+            .segments_of(reading, surface, limit)?
+            .into_iter()
+            .map(|segment| self.with_candidates_first(self.chosen(&segment.reading).to_vec(), segment))
+            .collect();
+        let shown = |segments: &[ConvertingSegment]| -> Vec<(String, String)> {
+            segments
+                .iter()
+                .map(|segment| (segment.reading.clone(), segment.surface().to_string()))
+                .collect()
+        };
+        if shown(&segments) == shown(&converting.segments) {
+            return None;
+        }
+        // 利用者が選んだ表記が出ている文節は、同じ位置に同じ読みで残す。
+        let spans = segment_spans(&segments);
+        let keeps_choices = segment_spans(&converting.segments)
             .iter()
+            .filter(|(_, reading)| !self.chosen(reading).is_empty())
+            .all(|span| spans.contains(span));
+        // 区切り直して覚えた語の表記は、出ている数を減らさない。
+        let text = |segments: &[ConvertingSegment]| -> String {
+            segments.iter().map(ConvertingSegment::surface).collect()
+        };
+        let (before, after) = (text(&converting.segments), text(&segments));
+        let keeps_phrases = self
+            .learning
+            .phrase_surfaces()
+            .filter(|(phrase, _)| reading.contains(phrase))
+            .all(|(_, surface)| after.matches(surface).count() >= before.matches(surface).count());
+        if !keeps_choices || !keeps_phrases {
+            return None;
+        }
+        let State::Converting(mut converting) = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()))
+        else {
+            unreachable!("the state was checked above");
+        };
+        converting.converted_ends = segment_ends(&segments);
+        converting.segments = segments;
+        converting.focus = 0;
+        converting.preferred = true;
+        self.offer_emoji_search(&mut converting);
+        self.state = State::Converting(converting);
+        Some(self.output(Step::consume()))
+    }
+
+    /// 文節の読みに、利用者が選んだ表記。無ければ空。
+    ///
+    /// 候補を選び直して確定した読み (`Learning::is_picked`) は、覚えている表記をそのまま返す。
+    /// その印が無い読み (印を付けるようになる前の記録と、出たままの表記を確定した記録) は、覚えている表記が 1 つだけで、
+    /// それがその読みの辞書の変換の先頭と同じなら、選んだものとは扱わない。
+    fn chosen(&self, reading: &str) -> &[String] {
+        let learned = self.learning.conversions(reading);
+        if self.learning.is_picked(reading) {
+            return learned;
+        }
+        let [only] = learned else {
+            return learned;
+        };
+        let default = self.detector.converter().convert(reading, 1);
+        if default.first().is_some_and(|conversion| conversion.surface == *only) {
+            return &[];
+        }
+        learned
+    }
+
+    /// 利用者が以前に確定した表記を、候補の先頭に置く。
+    fn learned(&self, segment: converter::Segment) -> ConvertingSegment {
+        self.with_candidates_first(self.learning.conversions(&segment.reading).to_vec(), segment)
+    }
+
+    /// `first` の表記を、文節の候補の先頭に置く。
+    fn with_candidates_first(&self, first: Vec<String>, segment: converter::Segment) -> ConvertingSegment {
+        let mut candidates: Vec<Candidate> = first
+            .into_iter()
             .map(|surface| Candidate {
-                surface: surface.clone(),
+                surface,
                 learnable: true,
             })
             .collect();
@@ -1751,11 +1882,22 @@ impl Engine {
     /// 確定して、絵文字モードに入る。
     fn commit(&mut self, converting: Converting) -> Step {
         let opens_emoji_search = converting.segments.iter().any(ConvertingSegment::opens_emoji_search);
+        // 変換を始めた時の文節。位置と読みが同じで、先頭の候補のままの文節は、利用者が選び直していない。
+        let converted: Vec<(usize, usize)> = std::iter::once(0)
+            .chain(converting.converted_ends.iter().copied())
+            .zip(converting.converted_ends.iter().copied())
+            .collect();
+        let mut begin = 0;
         for segment in &converting.segments {
+            let end = begin + segment.reading.chars().count();
             let candidate = &segment.candidates[segment.selected];
-            if candidate.learnable {
-                self.learn_conversion(&segment.reading, &candidate.surface);
+            let picked = segment.selected != 0 || !converted.contains(&(begin, end));
+            // 言語モデルが選んだ変換は、言語モデルを止めた後に確定しても、出たままの表記を覚えない。
+            let only_picked = self.advised || converting.preferred;
+            if candidate.learnable && (picked || !only_picked) {
+                self.learn_conversion(&segment.reading, &candidate.surface, picked);
             }
+            begin = end;
         }
         if !opens_emoji_search {
             for (segments, merged) in converting.regrouped() {
@@ -1788,6 +1930,7 @@ impl Engine {
         if let Err(error) = saved {
             self.last_error = Some(error);
         }
+        self.learning_revision += 1;
         if !self.learning.take_outside_changes() {
             return;
         }
@@ -1808,13 +1951,17 @@ impl Engine {
         self.learning_saved(saved);
     }
 
-    fn learn_conversion(&mut self, reading: &str, surface: &str) {
+    fn learn_conversion(&mut self, reading: &str, surface: &str, picked: bool) {
         // 区切り直して覚えた語と違う表記を選んだら、その語は忘れる。覚えたままにすると、
         // 文の途中ではその語が出続ける。
         if self.learning.phrase(reading).is_some_and(|known| known != surface) {
             self.forget_phrase(reading);
         }
-        let saved = self.learning.record_conversion(reading, surface);
+        let saved = if picked {
+            self.learning.record_pick(reading, surface)
+        } else {
+            self.learning.record_conversion(reading, surface)
+        };
         self.learning_saved(saved);
     }
 
@@ -1952,6 +2099,39 @@ fn continues_romaji(raw: &str, c: char) -> bool {
     }
 }
 
+/// 打鍵をかなにした読み。末尾の `n` は「ん」にする。
+fn kana_reading(raw: &str) -> String {
+    RomajiTable::global()
+        .parse(raw)
+        .finalize()
+        .iter()
+        .map(|segment| segment.out.as_str())
+        .collect()
+}
+
+/// 文節の終わりの位置 (読みの先頭からの文字数)。
+fn segment_ends(segments: &[ConvertingSegment]) -> Vec<usize> {
+    segments
+        .iter()
+        .scan(0, |end, segment| {
+            *end += segment.reading.chars().count();
+            Some(*end)
+        })
+        .collect()
+}
+
+/// 文節の始まりの位置 (読みの先頭からの文字数) と読み。
+fn segment_spans(segments: &[ConvertingSegment]) -> Vec<(usize, &str)> {
+    segments
+        .iter()
+        .scan(0, |begin, segment| {
+            let span = (*begin, segment.reading.as_str());
+            *begin += segment.reading.chars().count();
+            Some(span)
+        })
+        .collect()
+}
+
 /// 文節の候補から、読みをカタカナにしたものを選ぶ。
 fn select_katakana(segment: &mut ConvertingSegment) {
     let katakana = to_katakana(&segment.reading);
@@ -1983,7 +2163,7 @@ fn japanese_punctuation(c: char) -> char {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::detector::tests::sample_detector;
     use crate::simulate::Simulator;
@@ -1992,7 +2172,7 @@ mod tests {
         simulator_with(true)
     }
 
-    fn simulator_with(auto_switch: bool) -> Simulator {
+    pub(crate) fn simulator_with(auto_switch: bool) -> Simulator {
         Simulator::new(Engine::new(
             sample_detector(),
             Learning::in_memory(),
@@ -2435,6 +2615,276 @@ mod tests {
         simulator.run("{enter}");
         assert_eq!(simulator.text, "京は腫れ");
         assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn the_reading_is_offered_while_typing_kana_and_right_after_converting() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+
+        // Act / Assert
+        assert_eq!(simulator.engine.conversion_reading(), None);
+        simulator.run("kyouhahare");
+        assert_eq!(simulator.engine.conversion_reading(), Some(("きょうははれ".to_string(), false)));
+        assert_eq!(simulator.engine.conversions("きょうははれ", 10)[0].surface, "今日は晴れ");
+        simulator.run(" ");
+        assert_eq!(simulator.engine.conversion_reading(), Some(("きょうははれ".to_string(), true)));
+        simulator.run(" ");
+        assert_eq!(simulator.engine.conversion_reading(), None);
+    }
+
+    #[test]
+    fn any_key_ends_the_time_a_conversion_can_be_replaced() {
+        // Arrange: 日本語入力の「かな」は、変換を変えずに戻る。
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouhahare ");
+
+        // Act
+        simulator.run("{henkan}");
+
+        // Assert
+        assert_eq!(simulator.text, "今日は晴れ");
+        assert_eq!(simulator.engine.conversion_reading(), None);
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10), None);
+    }
+
+    #[test]
+    fn a_conversion_taken_out_of_the_engine_is_not_replaced_after_it_is_restored() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouhahare ");
+
+        // Act
+        let composition = simulator.engine.take_composition().expect("converting");
+        assert!(simulator.engine.restore_composition(composition).is_ok());
+
+        // Assert
+        assert_eq!(simulator.engine.conversion_reading(), None);
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10), None);
+    }
+
+    #[test]
+    fn a_preferred_conversion_replaces_an_untouched_one() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouhahare ");
+        assert_eq!(simulator.text, "今日は晴れ");
+
+        // Act
+        let output = simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10).expect("replaced");
+
+        // Assert
+        assert_eq!(output.preedit, "京は腫れ");
+        assert_eq!(output.focus, Some((0, 2)));
+        assert_eq!(output.clauses, [2, 2]);
+        simulator.run("{enter}");
+        assert_eq!(simulator.committed, "京は腫れ");
+    }
+
+    #[test]
+    fn a_preferred_conversion_is_ignored_after_a_key_or_for_another_reading() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouhahare ");
+
+        // Act / Assert: 読みが違う、辞書の変換と同じ、変換の上位に無い。
+        assert_eq!(simulator.engine.prefer_conversion("きょうは", "京は", 10), None);
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "今日は晴れ", 10), None);
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "強は晴れ", 10), None);
+        // 利用者が文節を移った後は、見ている変換を変えない。
+        simulator.run("{right}");
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10), None);
+        assert_eq!(simulator.text, "今日は晴れ");
+    }
+
+    #[test]
+    fn a_preferred_conversion_does_not_replace_a_katakana_conversion() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.press(Key::Char('a'));
+        simulator.press(Key::Char('m'));
+        simulator.press(Key::Char('e'));
+        simulator.press(Key::Katakana);
+        assert_eq!(simulator.text, "アメ");
+
+        // Act / Assert
+        assert_eq!(simulator.engine.conversion_reading(), None);
+        assert_eq!(simulator.engine.prefer_conversion("あめ", "飴", 10), None);
+    }
+
+    #[test]
+    fn a_choice_the_user_made_before_stays_first_in_a_preferred_conversion() {
+        // Arrange: 「はれ」で「腫れ」を選んで確定しておく。
+        let mut simulator = simulator_with(false);
+        simulator.run("hare  {enter}");
+        assert_eq!(simulator.committed, "腫れ");
+        simulator.run("kyouhahare ");
+        assert_eq!(simulator.text, "腫れ今日は腫れ");
+
+        // Act: 言語モデルが「京は晴れ」を選んだとする。
+        let output = simulator.engine.prefer_conversion("きょうははれ", "京は晴れ", 10).expect("replaced");
+
+        // Assert: 「きょうは」は置き換わり、「はれ」は利用者が選んだ表記のまま。
+        assert_eq!(output.preedit, "京は腫れ");
+    }
+
+    #[test]
+    fn a_surface_committed_as_it_was_shown_does_not_stop_a_preferred_conversion() {
+        // Arrange: 「はれ」を、辞書の先頭の「晴れ」のまま確定しておく。利用者が選んだ表記ではない。
+        let mut simulator = simulator_with(false);
+        simulator.run("hare {enter}kyouhahare ");
+        assert_eq!(simulator.text, "晴れ今日は晴れ");
+
+        // Act
+        let output = simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10).expect("replaced");
+
+        // Assert
+        assert_eq!(output.preedit, "京は腫れ");
+    }
+
+    #[test]
+    fn a_preferred_conversion_does_not_regroup_a_segment_the_user_chose() {
+        // Arrange: 「あめ」で「飴」を選んでおく。「これあめ」は「これ」「あめ」に分かれて「これ飴」になる。
+        let mut simulator = simulator_with(false);
+        simulator.run("ame  {enter}koreame ");
+        assert_eq!(simulator.text, "飴これ飴");
+
+        // Act: 言語モデルが、1 語の「此雨」を選んだとする。「あめ」の文節が無くなる。
+        let regrouped = simulator.engine.prefer_conversion("これあめ", "此雨", 10);
+
+        // Assert
+        assert_eq!(regrouped, None);
+        assert_eq!(simulator.text, "飴これ飴");
+    }
+
+    #[test]
+    fn a_preferred_conversion_may_regroup_segments_the_user_never_chose() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("koreame ");
+        assert_eq!(simulator.text, "これ雨");
+
+        // Act
+        let output = simulator.engine.prefer_conversion("これあめ", "此雨", 10).expect("replaced");
+
+        // Assert
+        assert_eq!(output.preedit, "此雨");
+        assert_eq!(output.clauses, [2]);
+    }
+
+    #[test]
+    fn a_preferred_conversion_does_not_remove_a_learned_span() {
+        // Arrange: 「はめ」を「は」「め」に区切り直して、「歯目」を覚えさせる。
+        let mut simulator = simulator_with(false);
+        simulator.run("hame {sleft}{enter}hamega ");
+        assert_eq!(simulator.text, "歯目歯目が");
+
+        // Act
+        let replaced = simulator.engine.prefer_conversion("はめが", "羽目が", 10);
+
+        // Assert
+        assert_eq!(replaced, None);
+        assert_eq!(simulator.text, "歯目歯目が");
+    }
+
+    #[test]
+    fn while_advised_only_the_segments_the_user_picked_are_remembered() {
+        // Arrange: 言語モデルが選んだ「京は腫れ」を、そのまま確定する。
+        let mut simulator = simulator_with(false);
+        simulator.engine.set_advised(true);
+        let revision = simulator.engine.learning_revision();
+        simulator.run("kyouhahare ");
+        simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10).expect("replaced");
+        simulator.run("{enter}");
+        assert_eq!(simulator.committed, "京は腫れ");
+        assert_eq!(simulator.engine.learning_revision(), revision);
+
+        // Act / Assert: 出たままの表記は覚えていないので、次は辞書の変換が出る。
+        simulator.run("hare ");
+        assert_eq!(simulator.text, "京は腫れ晴れ");
+        // 候補を選び直した文節は覚える。
+        simulator.run(" {enter}hare ");
+        assert_eq!(simulator.text, "京は腫れ腫れ腫れ");
+        assert_ne!(simulator.engine.learning_revision(), revision);
+    }
+
+    #[test]
+    fn a_pick_of_the_dictionary_s_first_candidate_stops_a_preferred_conversion() {
+        // Arrange: 言語モデルが「腫れ」を選んだのを、利用者が辞書の先頭の「晴れ」に選び直して確定する。
+        let mut simulator = simulator_with(false);
+        simulator.engine.set_advised(true);
+        simulator.run("hare ");
+        let output = simulator.engine.prefer_conversion("はれ", "腫れ", 10).expect("replaced");
+        assert_eq!(output.preedit, "腫れ");
+        simulator.run(" {enter}");
+        assert_eq!(simulator.committed, "晴れ");
+
+        // Act: 次も言語モデルが「腫れ」を選ぶ。
+        simulator.run("hare ");
+        let again = simulator.engine.prefer_conversion("はれ", "腫れ", 10);
+
+        // Assert
+        assert_eq!(again, None);
+        assert_eq!(simulator.text, "晴れ晴れ");
+    }
+
+    #[test]
+    fn a_preferred_conversion_committed_after_the_model_stopped_is_not_remembered() {
+        // Arrange: 言語モデルが選んだ変換を出している間に、言語モデルを止める。
+        let mut simulator = simulator_with(false);
+        simulator.engine.set_advised(true);
+        simulator.run("kyouhahare ");
+        simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10).expect("replaced");
+        simulator.engine.set_advised(false);
+
+        // Act
+        simulator.run("{enter}hare ");
+
+        // Assert
+        assert_eq!(simulator.text, "京は腫れ晴れ");
+    }
+
+    #[test]
+    fn a_key_that_is_not_given_to_the_engine_can_still_touch_the_conversion() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.run("kyouhahare ");
+
+        // Act
+        simulator.engine.touch();
+
+        // Assert
+        assert_eq!(simulator.engine.conversion_reading(), None);
+        assert_eq!(simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10), None);
+        assert_eq!(simulator.text, "今日は晴れ");
+    }
+
+    #[test]
+    fn a_preferred_conversion_does_not_remove_one_of_two_learned_spans() {
+        // Arrange: 「はめ」を「歯目」と覚えさせる。「はめがはめが」は「歯目が歯目が」になる。
+        let mut simulator = simulator_with(false);
+        simulator.run("hame {sleft}{enter}hamegahamega ");
+        assert_eq!(simulator.text, "歯目歯目が歯目が");
+
+        // Act: 片方だけを「羽目」にする変換。
+        let replaced = simulator.engine.prefer_conversion("はめがはめが", "羽目が歯目が", 100);
+
+        // Assert
+        assert_eq!(replaced, None);
+        assert_eq!(simulator.text, "歯目歯目が歯目が");
+    }
+
+    #[test]
+    fn while_advised_a_regrouped_segment_is_remembered() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+        simulator.engine.set_advised(true);
+
+        // Act: 「はめ」を「は」「め」に区切り直して、先頭の候補のまま確定する。
+        simulator.run("hame {sleft}{enter}hame ");
+
+        // Assert: 区切り直した範囲を覚えている。
+        assert_eq!(simulator.text, "歯目歯目");
     }
 
     #[test]

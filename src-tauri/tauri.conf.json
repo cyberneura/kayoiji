@@ -34,7 +34,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "externalBin": ["../data/build/english-check"],
+    "externalBin": ["../data/build/english-check", "../data/build/kayoiji-zenz"],
     "resources": {
       "../data/build/kayoiji.dict": "data/kayoiji.dict",
       "../data/build/english.fst": "data/english.fst",

@@ -1,0 +1,353 @@
+//! 変換の先頭の候補を選び直す言語モデルのファイル。アプリには同梱せず、利用者が設定画面からダウンロードする。
+//!
+//! 通信するのは、利用者が設定画面でダウンロードを頼んだ時だけ。入力している間は通信しない。
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::thread;
+use std::time::Duration;
+
+use kayoiji_neural::model;
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Emitter, Manager};
+
+/// モデルの状態が変わった時に、設定画面へ送る知らせ。
+const MODEL_EVENT: &str = "neural-model";
+/// ダウンロードの進み具合を知らせる間隔。
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
+/// ダウンロードに使う、OS に付属のコマンド。
+const CURL: &str = "/usr/bin/curl";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum ModelState {
+    Missing,
+    Downloading {
+        /// 受け取ったバイト数。
+        bytes: u64,
+    },
+    Ready,
+    Failed {
+        message: String,
+    },
+}
+
+/// 設定画面に出す内容。
+#[derive(Debug, Clone, Serialize)]
+pub struct Status {
+    pub model: ModelState,
+    /// 補助プロセスがモデルを読み込んで、変換の先頭の候補を選び直しているかどうか。
+    pub running: bool,
+    pub name: &'static str,
+    pub license: &'static str,
+    pub page: &'static str,
+    /// モデルのファイルの大きさ (バイト)。
+    pub size: u64,
+    pub path: String,
+}
+
+enum Download {
+    Idle,
+    Running,
+    Failed(String),
+}
+
+/// 取得するファイル。
+struct Source {
+    url: String,
+    sha256: &'static str,
+    bytes: u64,
+}
+
+pub struct Model {
+    path: PathBuf,
+    source: Source,
+    download: Mutex<Download>,
+    running: AtomicBool,
+}
+
+impl Model {
+    /// `directory` は、モデルを置くディレクトリ。
+    pub fn new(directory: &Path) -> Self {
+        let source = Source {
+            url: model::URL.to_string(),
+            sha256: model::SHA256,
+            bytes: model::BYTES,
+        };
+        Self::from_source(directory, source)
+    }
+
+    fn from_source(directory: &Path, source: Source) -> Self {
+        Self {
+            path: directory.join(model::FILE),
+            source,
+            download: Mutex::new(Download::Idle),
+            running: AtomicBool::new(false),
+        }
+    }
+
+    /// ダウンロードし終えたモデルのファイル。無ければ `None`。
+    ///
+    /// ファイルは、SHA-256 を確かめてからこの名前にする (`fetch`)。ここでは大きさだけを確かめる。
+    pub fn installed(&self) -> Option<&Path> {
+        let length = fs::metadata(&self.path).ok()?.len();
+        (length == self.source.bytes).then_some(&self.path)
+    }
+
+    pub fn set_running(&self, running: bool) {
+        self.running.store(running, Ordering::Relaxed);
+    }
+
+    pub fn status(&self) -> Status {
+        let model = match &*self.download.lock().expect("download lock") {
+            Download::Running => ModelState::Downloading {
+                bytes: fs::metadata(self.part()).map_or(0, |metadata| metadata.len()),
+            },
+            _ if self.installed().is_some() => ModelState::Ready,
+            Download::Failed(message) => ModelState::Failed {
+                message: message.clone(),
+            },
+            Download::Idle => ModelState::Missing,
+        };
+        Status {
+            model,
+            running: self.running.load(Ordering::Relaxed),
+            name: model::NAME,
+            license: model::LICENSE,
+            page: model::PAGE,
+            size: self.source.bytes,
+            path: self.path.display().to_string(),
+        }
+    }
+
+    /// 受け取っている途中のファイル。
+    fn part(&self) -> PathBuf {
+        self.path.with_extension("gguf.part")
+    }
+
+    /// ダウンロードを始める印を付ける。すでに始まっていれば false。
+    fn begin(&self) -> bool {
+        let mut download = self.download.lock().expect("download lock");
+        if matches!(*download, Download::Running) {
+            return false;
+        }
+        *download = Download::Running;
+        true
+    }
+
+    fn finish(&self, result: io::Result<()>) {
+        *self.download.lock().expect("download lock") = match result {
+            Ok(()) => Download::Idle,
+            Err(error) => Download::Failed(error.to_string()),
+        };
+    }
+
+    /// モデルを取得して、SHA-256 が合えば置く。合わなければ、受け取ったファイルを消す。
+    fn fetch(&self, on_progress: &dyn Fn()) -> io::Result<()> {
+        let part = self.part();
+        if let Some(parent) = part.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        // 転送が止まったまま待ち続けないように、30 秒間 1KB/秒を下回ったら打ち切る。
+        let mut child = Command::new(CURL)
+            .args(["--fail", "--silent", "--show-error", "--location"])
+            .args(["--retry", "3", "--connect-timeout", "20"])
+            .args(["--speed-limit", "1024", "--speed-time", "30", "--max-time", "3600"])
+            .arg("--output")
+            .arg(&part)
+            .arg(&self.source.url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            on_progress();
+            thread::sleep(PROGRESS_INTERVAL);
+        };
+        if !status.success() {
+            let mut message = String::new();
+            if let Some(mut stderr) = child.stderr.take() {
+                let _ = stderr.read_to_string(&mut message);
+            }
+            let _ = fs::remove_file(&part);
+            return Err(io::Error::other(format!("the download failed: {}", message.trim())));
+        }
+        if sha256(&part)? != self.source.sha256 {
+            let _ = fs::remove_file(&part);
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the downloaded file does not match the expected SHA-256"));
+        }
+        fs::rename(&part, &self.path)
+    }
+}
+
+fn sha256(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn notify(app: &AppHandle) {
+    let status = app.state::<crate::AppState>().neural.status();
+    if let Err(error) = app.emit_to(crate::SETTINGS_WINDOW, MODEL_EVENT, status) {
+        eprintln!("kayoiji: could not notify the settings window: {error}");
+    }
+}
+
+/// モデルのダウンロードを始める。待たずに戻る。進み具合と結果は、設定画面に知らせる。
+/// 終わったら `on_ready` を呼ぶ。
+pub fn download(app: &AppHandle, on_ready: impl FnOnce(&AppHandle) + Send + 'static) {
+    if !app.state::<crate::AppState>().neural.begin() {
+        return;
+    }
+    notify(app);
+    let app = app.clone();
+    thread::spawn(move || {
+        let state = app.state::<crate::AppState>();
+        let result = state.neural.fetch(&|| notify(&app));
+        let succeeded = result.is_ok();
+        if let Err(error) = &result {
+            eprintln!("kayoiji: could not download the model: {error}");
+        }
+        state.neural.finish(result);
+        notify(&app);
+        if succeeded {
+            on_ready(&app);
+        }
+    });
+}
+
+/// 補助プロセスがモデルを使い始めた、または使うのをやめたことを記録して、設定画面に知らせる。
+pub fn set_running(app: &AppHandle, running: bool) {
+    app.state::<crate::AppState>().neural.set_running(running);
+    notify(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(name: &str) -> PathBuf {
+        let directory = std::env::temp_dir().join(format!("kayoiji-neural-model-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("directory");
+        directory
+    }
+
+    #[test]
+    fn a_file_of_another_size_is_not_an_installed_model() {
+        // Arrange: 途中で切れたファイルが、モデルの名前で残っている。
+        let directory = directory("size");
+        let model = Model::new(&directory);
+        fs::write(directory.join(model::FILE), b"truncated").expect("written");
+
+        // Act / Assert
+        assert_eq!(model.installed(), None);
+        assert_eq!(model.status().model, ModelState::Missing);
+    }
+
+    #[test]
+    fn a_second_download_does_not_start_while_one_is_running() {
+        // Arrange
+        let model = Model::new(&directory("twice"));
+
+        // Act / Assert
+        assert!(model.begin());
+        assert!(!model.begin());
+        assert_eq!(model.status().model, ModelState::Downloading { bytes: 0 });
+        model.finish(Err(io::Error::other("offline")));
+        assert_eq!(
+            model.status().model,
+            ModelState::Failed {
+                message: "offline".to_string()
+            }
+        );
+        assert!(model.begin());
+    }
+
+    /// このマシンのファイルを取得元にしたモデル。`sha256` は、取得元の内容 `abc` のものか、違うもの。
+    fn local(name: &str, sha256: &'static str) -> Model {
+        let directory = directory(name);
+        let origin = directory.join("origin.gguf");
+        fs::write(&origin, b"abc").expect("written");
+        let source = Source {
+            url: format!("file://{}", origin.display()),
+            sha256,
+            bytes: 3,
+        };
+        Model::from_source(&directory.join("models"), source)
+    }
+
+    const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    #[test]
+    fn a_fetched_file_with_the_expected_hash_becomes_the_model() {
+        // Arrange
+        let model = local("fetch", ABC_SHA256);
+        assert!(model.begin());
+
+        // Act
+        let result = model.fetch(&|| {});
+        model.finish(result);
+
+        // Assert
+        assert_eq!(model.status().model, ModelState::Ready);
+        assert_eq!(fs::read(model.installed().expect("installed")).expect("read"), b"abc");
+        assert!(!model.part().exists());
+    }
+
+    #[test]
+    fn a_fetched_file_with_another_hash_is_removed() {
+        // Arrange
+        let model = local("mismatch", "0000000000000000000000000000000000000000000000000000000000000000");
+        assert!(model.begin());
+
+        // Act
+        let result = model.fetch(&|| {});
+        let kind = result.as_ref().expect_err("rejected").kind();
+        model.finish(result);
+
+        // Assert
+        assert_eq!(kind, io::ErrorKind::InvalidData);
+        assert_eq!(model.installed(), None);
+        assert!(!model.part().exists());
+        assert!(matches!(model.status().model, ModelState::Failed { .. }));
+    }
+
+    #[test]
+    fn a_source_that_cannot_be_fetched_is_reported() {
+        // Arrange
+        let directory = directory("unreachable");
+        let source = Source {
+            url: format!("file://{}/nothing.gguf", directory.display()),
+            sha256: ABC_SHA256,
+            bytes: 3,
+        };
+        let model = Model::from_source(&directory.join("models"), source);
+
+        // Act
+        let error = model.fetch(&|| {}).expect_err("no such file");
+
+        // Assert
+        assert!(error.to_string().starts_with("the download failed"), "{error}");
+        assert_eq!(model.installed(), None);
+    }
+
+    #[test]
+    fn the_hash_is_written_in_lowercase_hex() {
+        // Arrange
+        let path = directory("hash").join("abc");
+        fs::write(&path, b"abc").expect("written");
+
+        // Act / Assert
+        assert_eq!(sha256(&path).expect("read"), ABC_SHA256);
+    }
+}

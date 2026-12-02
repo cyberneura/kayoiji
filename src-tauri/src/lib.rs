@@ -4,6 +4,7 @@ mod imk;
 mod input_source;
 #[cfg(target_os = "macos")]
 mod keys;
+mod neural;
 mod overlay;
 #[cfg(target_os = "macos")]
 mod textpad;
@@ -23,7 +24,7 @@ use kayoiji_core::settings::Settings;
 use kayoiji_core::shortcut::Shortcut;
 use overlay::Overlay;
 
-const SETTINGS_WINDOW: &str = "settings";
+pub(crate) const SETTINGS_WINDOW: &str = "settings";
 const ABOUT_WINDOW: &str = "about";
 /// 設定が変わったことを、開いている設定画面に知らせるイベント。
 const SETTINGS_EVENT: &str = "settings-changed";
@@ -31,8 +32,10 @@ const SETTINGS_EVENT: &str = "settings-changed";
 /// 辞書があるディレクトリを差し替える環境変数。開発時に使う。
 const DATA_DIR_VARIABLE: &str = "KAYOIJI_DATA_DIR";
 
-struct AppState {
+pub(crate) struct AppState {
     engine: Arc<Mutex<Engine>>,
+    /// 変換の先頭の候補を選び直す言語モデルのファイル。
+    pub(crate) neural: neural::Model,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
     rules_path: PathBuf,
@@ -51,6 +54,7 @@ struct AppStatus {
     built_at: u64,
     rules_path: String,
     warnings: Vec<String>,
+    neural: neural::Status,
 }
 
 /// ビルドした時刻 (UNIX 時間の秒)。`build.rs` が埋め込む。
@@ -69,7 +73,34 @@ fn app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
         built_at: built_at(),
         rules_path: state.rules_path.display().to_string(),
         warnings: state.startup_warnings.clone(),
+        neural: state.neural.status(),
     }
+}
+
+/// 言語モデルのダウンロードを始める。進み具合と結果は、設定画面に知らせる。
+#[tauri::command]
+fn download_neural_model(app: AppHandle) {
+    neural::download(&app, sync_neural);
+}
+
+/// 言語モデルの補助プロセスを、設定とモデルの有無に合わせて起動する、または止める。
+/// 補助プロセスの答えは入力先に反映するので、メインスレッドで扱う。
+#[cfg(target_os = "macos")]
+fn sync_neural(app: &AppHandle) {
+    if let Err(error) = app.run_on_main_thread(imk::sync_chooser) {
+        eprintln!("kayoiji: could not apply the settings: {error}");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn sync_neural(_app: &AppHandle) {}
+
+/// 変換の先頭の候補を言語モデルで選び直す設定が有効で、モデルがあれば、そのファイル。
+#[cfg(target_os = "macos")]
+pub(crate) fn neural_model(app: &AppHandle) -> Option<PathBuf> {
+    let state = app.state::<AppState>();
+    let enabled = state.settings.lock().expect("settings lock").neural_conversion;
+    state.neural.installed().filter(|_| enabled).map(PathBuf::from)
 }
 
 #[tauri::command]
@@ -85,6 +116,7 @@ fn store_settings(app: &AppHandle, settings: Settings) -> Result<(), String> {
     let config = settings.engine_config();
     *state.settings.lock().expect("settings lock") = settings;
     apply_engine_config(app, Arc::clone(&state.engine), config);
+    sync_neural(app);
     // 入力メニューから変えた設定を、開いている設定画面に反映する。設定は保存できているので、
     // 知らせるのに失敗しても、保存の失敗にはしない。
     if let Err(error) = app.emit_to(SETTINGS_WINDOW, SETTINGS_EVENT, ()) {
@@ -168,7 +200,8 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let config_dir = app.path().app_config_dir()?;
     let settings_path = config_dir.join("settings.toml");
     let rules_path = config_dir.join("rules.toml");
-    let learning_path = app.path().app_data_dir()?.join("learning.json");
+    let data_directory = app.path().app_data_dir()?;
+    let learning_path = data_directory.join("learning.json");
 
     // 利用者のファイルが読めなくても、入力メソッドは起動させる。起動しないと、選んでも何も打てなくなる。
     // 読めなかったファイルは既定の内容で代用して、設定画面に理由を出す。
@@ -199,6 +232,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
 
     app.manage(AppState {
         engine,
+        neural: neural::Model::new(&data_directory.join("models")),
         settings: Mutex::new(settings),
         settings_path,
         rules_path,
@@ -206,7 +240,9 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         startup_warnings,
     });
     // 入力メソッドとして起動されていない時 (開発時など) は、設定画面を開く。
-    if !input_method_running {
+    if input_method_running {
+        sync_neural(app.handle());
+    } else {
         show_settings_window(app.handle())?;
     }
     Ok(())
@@ -218,6 +254,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_status,
             update_settings,
+            download_neural_model,
             overlay::current_view,
             overlay::overlay_resize
         ])
@@ -237,10 +274,12 @@ mod tests {
 
     /// 配布物に入るクレートの `Cargo.toml` (アプリと、そのワークスペース内の依存)。
     /// テキストパッドの補助プロセスも、Kayoiji.app に入れて配る。
-    const SHIPPED_MANIFESTS: [&str; 4] = [
+    const SHIPPED_MANIFESTS: [&str; 6] = [
         "Cargo.toml",
         "../crates/kayoiji-core/Cargo.toml",
         "../crates/kayoiji-check/Cargo.toml",
+        "../crates/kayoiji-neural/Cargo.toml",
+        "../crates/kayoiji-zenz/Cargo.toml",
         "../textpad/src-tauri/Cargo.toml",
     ];
 

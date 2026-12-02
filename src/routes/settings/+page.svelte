@@ -263,6 +263,23 @@
         </div>
       </div>
 
+      <label class="flex items-start gap-2">
+        <input
+          data-annotate="input-secure-input-notice"
+          type="checkbox"
+          class="mt-0.5"
+          bind:checked={status.settings.secure_input_notice}
+          onchange={save}
+        />
+        <span class="flex flex-col gap-1">
+          <span>日本語入力に切り替えられない間、画面に知らせる</span>
+          <span class="text-xs text-gray-500 dark:text-gray-400">
+            パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、macOS
+            のセキュア入力がオンのままになり、「かな」を押しても日本語入力になりません。その間、画面の右上に、そのアプリの名前を出します。
+          </span>
+        </span>
+      </label>
+
       {#if error}
         <p class="text-red-600">{error}</p>
       {/if}

@@ -4,6 +4,7 @@
   "description": "どのウインドウも、イベントの受信とアプリのコマンド呼び出しだけを行う",
   "windows": [
     "overlay",
+    "notice",
     "settings",
     "about"
   ],

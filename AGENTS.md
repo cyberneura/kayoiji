@@ -17,7 +17,8 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 - `crates/kayoiji-windows`: Windows 版。TSF のテキストサービスの DLL。入力先のプロセスに読み込まれ、
   スレッドごとにエンジンを持つ。候補ウインドウは Win32 と GDI で描く (`tsf/window.rs`)。OS に依存しない
   キーの読み替え (`keys.rs`) と候補ウインドウの内容 (`panel.rs`) はどの OS でもテストする
-- `src-tauri`: Tauri アプリ。`imk.rs` が InputMethodKit との接続、`overlay.rs` が候補ウインドウ
+- `src-tauri`: Tauri アプリ。`imk.rs` が InputMethodKit との接続、`overlay.rs` が候補ウインドウ、
+  `secure_input.rs` がセキュア入力で日本語入力に切り替えられない間の知らせ
 - `pad/src-tauri`: KayoijiPad。エンジンを入力メソッドとして入れずに試すための、テキストエリアだけのアプリ
 - `textpad/src-tauri`: テキストパッドの補助アプリ。入力中に開くエディター (CodeMirror、`src/routes/textpad`) で、
   書いた文章を入力先へ流し込む。`Kayoiji.app/Contents/Helpers` に入れて配り (`tauri.conf.json` の
@@ -205,4 +206,10 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 絵文字モード (`Engine::emoji_search`、`emoji_search.rs`) の検索語は、未確定文字列にせず候補ウインドウにだけ出す。
   未確定文字列にすると、入力先の切り替えなどで検索語が確定されてしまう
 - コードコメントは日本語で、コードから読み取れない理由だけを書く
+- 「かな」が効かず、アイコンが英字のままになる時は、Kayoiji を疑う前にセキュア入力を見る (`ioreg -l -w 0 | grep SecureInput`)。
+  オンの間、OS は入力メソッドに切り替えさせず、打鍵も入力メソッドに届かない。入力メソッドからは解除できないので、
+  持ち主が前面に無い間、知らせを出すだけにしている (`secure_input.rs`)。OS が報告する pid (`kCGSSessionSecureInputPID`) は、
+  オンにしたプロセスではなく、オンになった時に前面にあったアプリ。IORegistry の値はそのまま残り、
+  `CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。確かめる時は
+  `cargo test -p kayoiji -- --ignored secure_input` (一瞬、実際にオンにする)
 - `cargo fmt` を掛けない。既存のソースは rustfmt の整形に合わせていない (1 行は 120 文字まで) ので、掛けると関係の無い行が大きく変わる

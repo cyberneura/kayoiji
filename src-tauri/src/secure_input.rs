@@ -30,14 +30,12 @@ const NOTICE_EVENT: &str = "secure-input";
 const INTERVAL: Duration = Duration::from_secs(1);
 /// 知らせを出すまでに、同じ状態が続く回数。アプリを切り替えた直後の、一時的な食い違いでは出さない。
 const SETTLED: u32 = 2;
-/// 知らせのウインドウの大きさと、画面の右上の角からの間隔 (論理ピクセル)。
+/// 知らせのウインドウの大きさと、使える領域の下端からの間隔 (論理ピクセル)。
 const WIDTH: f64 = 420.0;
 const HEIGHT: f64 = 84.0;
 const MARGIN: f64 = 12.0;
 /// 知らせの角の丸み (論理ピクセル)。画面 (`src/routes/notice`) の枠の丸みと合わせる。
 const RADIUS: f64 = 12.0;
-/// メニューバーの下に置くための、画面の上端からの距離。
-const TOP: f64 = 40.0;
 
 type Ref = *const c_void;
 
@@ -276,16 +274,26 @@ fn round(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 主な画面の右上に置く。
+/// 主な画面の、下の中央に置く。右上は、OS の通知のバナーが重なる。
 fn place(window: &WebviewWindow) -> tauri::Result<()> {
     let Some(monitor) = window.primary_monitor()? else {
         return Ok(());
     };
+    // Dock とメニューバーを除いた領域。Dock は知らせのウインドウより上に描かれるので、画面の下端に置くと隠れる。
+    let area = monitor.work_area();
     let scale = monitor.scale_factor();
-    let left = monitor.position().x as f64 / scale;
-    let top = monitor.position().y as f64 / scale;
-    let width = monitor.size().width as f64 / scale;
-    window.set_position(LogicalPosition::new(left + width - WIDTH - MARGIN, top + TOP))
+    let (left, top) = spot(
+        area.position.x as f64 / scale,
+        area.position.y as f64 / scale,
+        area.size.width as f64 / scale,
+        area.size.height as f64 / scale,
+    );
+    window.set_position(LogicalPosition::new(left, top))
+}
+
+/// 使える領域 (左上の角と大きさ。論理ピクセル) の下の中央に置く時の、ウインドウの左上の角。
+fn spot(left: f64, top: f64, width: f64, height: f64) -> (f64, f64) {
+    (left + (width - WIDTH) / 2.0, top + height - HEIGHT - MARGIN)
 }
 
 /// 知らせのウインドウの画面が、内容を受け取れるようになった。出したい内容があれば、画面に送る。
@@ -326,6 +334,27 @@ mod tests {
         // 利用者は、そのアプリのパスワード欄にいる。
         assert_eq!(left_on(Some(100), Some(100)), None);
         assert_eq!(left_on(None, Some(200)), None);
+    }
+
+    #[test]
+    fn the_notice_sits_at_the_bottom_centre_of_the_usable_area() {
+        // Arrange: メニューバー (25) と Dock (70) を除いた、1440x900 の画面の領域。
+        let (left, top, width, height) = (0.0, 25.0, 1440.0, 805.0);
+
+        // Act
+        let (x, y) = spot(left, top, width, height);
+
+        // Assert: 左右の余白が同じで、下端は Dock の上から MARGIN だけ離れる。
+        assert_eq!(x, (1440.0 - WIDTH) / 2.0);
+        assert_eq!(y + HEIGHT + MARGIN, 830.0);
+    }
+
+    #[test]
+    fn the_notice_follows_a_main_screen_that_does_not_start_at_the_origin() {
+        let (x, y) = spot(-1920.0, 0.0, 1920.0, 1080.0);
+
+        assert_eq!(x, -1920.0 + (1920.0 - WIDTH) / 2.0);
+        assert_eq!(y, 1080.0 - HEIGHT - MARGIN);
     }
 
     #[test]

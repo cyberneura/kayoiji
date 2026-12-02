@@ -2006,7 +2006,7 @@ version = "0.11.1"
 dependencies = [
  "clap",
  "kayoiji-core",
- "llama-cpp-2",
+ "kayoiji-zenz",
  "serde",
  "serde_json",
 ]
@@ -2021,6 +2021,15 @@ dependencies = [
  "serde",
  "serde_json",
  "toml 0.8.23",
+]
+
+[[package]]
+name = "kayoiji-neural"
+version = "0.11.1"
+dependencies = [
+ "kayoiji-core",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2058,6 +2067,17 @@ dependencies = [
  "toml 0.8.23",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "kayoiji-zenz"
+version = "0.11.1"
+dependencies = [
+ "kayoiji-core",
+ "kayoiji-neural",
+ "llama-cpp-2",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

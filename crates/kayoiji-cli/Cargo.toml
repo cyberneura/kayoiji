@@ -12,14 +12,11 @@ path = "src/main.rs"
 
 [features]
 # ニューラルかな漢字変換のモデル (zenz) を試す `zenz` コマンド。llama.cpp を C++ のソースからビルドするので、既定では入れない。
-zenz = ["dep:llama-cpp-2", "dep:serde", "dep:serde_json"]
+zenz = ["dep:kayoiji-zenz", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 kayoiji-core.workspace = true
 clap = { version = "4", features = ["derive"] }
-llama-cpp-2 = { version = "0.1.161", optional = true, default-features = false }
+kayoiji-zenz = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-llama-cpp-2 = { version = "0.1.161", optional = true, default-features = false, features = ["metal"] }

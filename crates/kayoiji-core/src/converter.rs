@@ -645,6 +645,26 @@ impl Converter {
             .collect()
     }
 
+    /// 読み全体の変換を `surface` にした時の文節。`surface` は `convert` が返した表記で、
+    /// 変換の上位 `limit` 件に無ければ `None`。
+    pub fn segments_of(&self, reading: &str, surface: &str, limit: usize) -> Option<Vec<Segment>> {
+        if reading.is_empty() {
+            return None;
+        }
+        let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), reading, false);
+        let (_, path) = lattice
+            .nbest(limit)
+            .into_iter()
+            .find(|(_, path)| lattice.path_surface(path) == surface)?;
+        Some(
+            lattice
+                .bunsetsu(&path)
+                .into_iter()
+                .map(|(reading, surface)| self.segment(&reading, Some(&surface)))
+                .collect(),
+        )
+    }
+
     /// 1 つの文節の候補を作る。`preferred` は、文全体の変換でこの文節に当たった表記。
     ///
     /// 並びは、`preferred`、読みを変換した上位の結果、記号や日付の上位、変換の残り、
@@ -1078,6 +1098,24 @@ pub(crate) mod tests {
         assert_eq!(readings, ["きょうは", "はれです"]);
         assert_eq!(segments[0].candidates[0].surface, "今日は");
         assert_eq!(segments[1].candidates[0].surface, "晴れです");
+    }
+
+    #[test]
+    fn segments_follow_the_conversion_that_was_asked_for() {
+        // Arrange
+        let converter = sample_converter();
+
+        // Act
+        let segments = converter.segments_of("きょうははれ", "京は腫れ", 10).expect("listed");
+        let unlisted = converter.segments_of("きょうははれ", "今日歯晴れ", 1);
+
+        // Assert
+        let first: Vec<(&str, &str)> = segments
+            .iter()
+            .map(|segment| (segment.reading.as_str(), segment.candidates[0].surface.as_str()))
+            .collect();
+        assert_eq!(first, [("きょうは", "京は"), ("はれ", "腫れ")]);
+        assert!(unlisted.is_none());
     }
 
     #[test]

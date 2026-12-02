@@ -1,0 +1,21 @@
+[package]
+name = "kayoiji-zenz"
+description = "ニューラルかな漢字変換のモデル (zenz) で、辞書の変換から 1 つを選ぶ補助プロセス"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "kayoiji-zenz"
+path = "src/main.rs"
+
+[dependencies]
+kayoiji-core.workspace = true
+kayoiji-neural.workspace = true
+llama-cpp-2 = { version = "0.1.161", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "0.1.161", default-features = false, features = ["metal"] }

@@ -1,65 +1,23 @@
-//! ニューラルかな漢字変換のモデル (zenz) を、辞書だけの変換と比べる。
-//!
-//! モデルの使い方は azooKey の Zenzai に合わせてある。辞書で作った変換 (下書き) をモデルに読ませ、
-//! モデルが別の文字を選ぶ所があれば、そこまでの表記を制約にして下書きを選び直す。モデルに文を
-//! 作らせないので、読みと合わない表記は出ない。
-//!
-//! 制約に合う下書きは、辞書の変換の上位 (`--candidates`) から探す。ラティス全体からは探さないので、
-//! 直す所が 2 つ以上ある長い文では、Zenzai より下書きが見つかりにくい。
+//! ニューラルかな漢字変換のモデル (zenz) を、辞書だけの変換と比べる。モデルの使い方は `kayoiji-zenz` にある。
 
-use std::ffi::{c_char, CStr};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use kayoiji_core::converter::{Conversion, Converter};
 use kayoiji_core::dict::Dictionary;
-use kayoiji_core::kana::{to_hiragana, to_katakana};
+use kayoiji_core::kana::to_hiragana;
 use kayoiji_core::resources::DICTIONARY_FILE;
-use llama_cpp_2::context::params::LlamaContextParams;
-use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::params::kv_overrides::ParamOverrideValue;
-use llama_cpp_2::model::params::LlamaModelParams;
-use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::token::LlamaToken;
+use kayoiji_zenz::{backend, choose, load_model, refine, End, Prompt, Session, MAX_COST_GAP};
 use serde::Deserialize;
 
-/// zenz-v3 の入力の書式。`<左文脈の印><左文脈><読みの印><カタカナの読み><出力の印><表記>`。
-const INPUT_TAG: char = '\u{EE00}';
-const OUTPUT_TAG: char = '\u{EE01}';
-const CONTEXT_TAG: char = '\u{EE02}';
-/// 表記の終わりにモデルが出すトークン。ファイルのメタデータは別のトークン (`<s>`) を終端としているので、
-/// llama.cpp が返す終端のトークンは使えない。
-const END: &str = "</s>";
-/// 左文脈としてモデルに渡す文字数 (末尾から)。Zenzai の既定。
-const CONTEXT_CHARS: usize = 40;
-/// zenz のファイルは、前処理の種類に azooKey の llama.cpp だけが知っている名前 (`gpt2-small-japanese-char`) を
-/// 書いている。本家の llama.cpp はその名前では読み込めない。azooKey の側の処理は本家の `gpt-2` と同じなので、読み替える。
-const TOKENIZER_KEY: &CStr = c"tokenizer.ggml.pre";
-const TOKENIZER: [c_char; 128] = {
-    let name = b"gpt-2";
-    let mut value = [0; 128];
-    let mut index = 0;
-    while index < name.len() {
-        value[index] = name[index] as c_char;
-        index += 1;
-    }
-    value
-};
 /// 辞書のコストとモデルの対数確率を足し合わせる時の、コストの単位。重み 1 は、コスト 500 を対数確率 1 と同じに扱う。
 const COST_UNIT: f64 = 500.0;
 /// 足し合わせの重みと、モデルに許すコストの増加。どの値が良いかを見るために、まとめて試す。
 const WEIGHTS: [f64; 7] = [0.0, 0.05, 0.1, 0.2, 0.3, 0.5, 1.0];
 const COST_GAPS: [i32; 6] = [500, 1000, 2000, 3000, 5000, i32::MAX];
-/// モデルが扱える長さ。これより長くなる文は、評価から外す。
-const CONTEXT_TOKENS: u32 = 1024;
-
 pub struct Options {
     pub raw: PathBuf,
     pub model: PathBuf,
@@ -86,10 +44,7 @@ pub fn run(data: &Path, options: &Options, reading: Option<&str>, context: &str)
     }
     let converter = Converter::new(Arc::new(Dictionary::open(&data.join(DICTIONARY_FILE))?));
 
-    let mut backend = LlamaBackend::init().map_err(io::Error::other)?;
-    if !options.verbose {
-        backend.void_logs();
-    }
+    let backend = backend(options.verbose)?;
     let started = Instant::now();
     let model = load_model(&backend, &options.model, options.gpu_layers)?;
     let mut session = Session::new(&backend, &model, options.threads)?;
@@ -120,299 +75,10 @@ pub fn run(data: &Path, options: &Options, reading: Option<&str>, context: &str)
     )
 }
 
-fn load_model(backend: &LlamaBackend, path: &Path, gpu_layers: u32) -> io::Result<LlamaModel> {
-    if !path.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "{}: no such model (run scripts/fetch-zenz.sh)",
-                path.display()
-            ),
-        ));
-    }
-    let mut params = pin!(LlamaModelParams::default().with_n_gpu_layers(gpu_layers));
-    params
-        .as_mut()
-        .append_kv_override(TOKENIZER_KEY, ParamOverrideValue::Str(TOKENIZER));
-    LlamaModel::load_from_file(backend, path, &params).map_err(io::Error::other)
-}
-
-struct Session<'a> {
-    model: &'a LlamaModel,
-    context: LlamaContext<'a>,
-    /// モデルに入っているトークン。次の計算と共通する先頭の部分は、計算し直さない。
-    cached: Vec<LlamaToken>,
-    end: LlamaToken,
-}
-
-/// 下書きをモデルに読ませた結果。
-enum Review {
-    /// どの位置でも、モデルが最も確からしいとした文字が下書きと同じだった。
-    Pass,
-    /// モデルは `constraint` で始まる表記を選んだ。`exact` なら、表記は `constraint` で終わる。
-    /// `agreed` は、下書きとモデルが一致した先頭のトークン。
-    Fix {
-        agreed: Vec<LlamaToken>,
-        constraint: Vec<u8>,
-        exact: bool,
-    },
-}
-
-impl<'a> Session<'a> {
-    fn new(backend: &LlamaBackend, model: &'a LlamaModel, threads: i32) -> io::Result<Self> {
-        let params = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(CONTEXT_TOKENS))
-            .with_n_batch(CONTEXT_TOKENS)
-            .with_n_threads(threads)
-            .with_n_threads_batch(threads);
-        let [end] = model.vocab().tokenize(END.as_bytes(), false, true)[..] else {
-            return Err(io::Error::other(
-                "the model has no token for the end of the output",
-            ));
-        };
-        Ok(Self {
-            model,
-            context: model
-                .new_context(backend, params)
-                .map_err(io::Error::other)?,
-            cached: Vec::new(),
-            end,
-        })
-    }
-
-    fn tokenize(&self, text: &str, add_special: bool) -> Vec<LlamaToken> {
-        self.model
-            .vocab()
-            .tokenize(normalize(text).as_bytes(), add_special, false)
-    }
-
-    fn prompt(&self, context: &str, reading: &str) -> Vec<LlamaToken> {
-        let mut text = String::new();
-        if !context.is_empty() {
-            let skipped = context.chars().count().saturating_sub(CONTEXT_CHARS);
-            text.push(CONTEXT_TAG);
-            text.extend(context.chars().skip(skipped));
-        }
-        text.push(INPUT_TAG);
-        text.push_str(&to_katakana(reading));
-        text.push(OUTPUT_TAG);
-        self.tokenize(&text, true)
-    }
-
-    fn piece(&self, token: LlamaToken) -> Vec<u8> {
-        self.model.vocab().token_to_piece(token, false, None)
-    }
-
-    fn bytes(&self, tokens: &[LlamaToken]) -> Vec<u8> {
-        tokens.iter().flat_map(|&token| self.piece(token)).collect()
-    }
-
-    /// `tokens` を計算して、`logits_from` 番目以降のトークンの出力を読めるようにする。
-    /// 戻り値は、計算し直さなかった先頭のトークンの数。`i` 番目の出力は `logits(i - 戻り値)` で読む。
-    fn decode(&mut self, tokens: &[LlamaToken], logits_from: usize) -> io::Result<usize> {
-        if tokens.len() > CONTEXT_TOKENS as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the input is longer than the model's context",
-            ));
-        }
-        let common = self
-            .cached
-            .iter()
-            .zip(tokens)
-            .take_while(|(a, b)| a == b)
-            .count();
-        // 出力は計算した時にしか得られないので、出力が要る位置からは計算し直す。
-        let keep = common.min(logits_from);
-        self.context
-            .kv_cache_seq_rm(0, Some(keep as u32), None)
-            .map_err(io::Error::other)?;
-        let mut batch = LlamaBatch::new(tokens.len() - keep, 1);
-        for (index, &token) in tokens.iter().enumerate().skip(keep) {
-            batch
-                .add(token, index as i32, &[0], index >= logits_from)
-                .map_err(io::Error::other)?;
-        }
-        self.context.decode(&mut batch).map_err(io::Error::other)?;
-        self.cached = tokens.to_vec();
-        Ok(keep)
-    }
-
-    fn best_token(&self, batch_index: usize) -> LlamaToken {
-        let logits = self.context.get_logits_ith(batch_index as i32);
-        let (best, _) = logits
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .expect("the vocabulary is not empty");
-        LlamaToken::new(best as i32)
-    }
-
-    /// 下書きの各トークンを、その直前までを読んだモデルが最も確からしいとするトークンと比べる。
-    /// `agreed` は、前の下書きでモデルと一致した先頭のトークン。今度の下書きも同じトークンで始まるなら、
-    /// その部分は比べ直さない。
-    fn review(
-        &mut self,
-        prompt: &[LlamaToken],
-        draft: &str,
-        agreed: &[LlamaToken],
-    ) -> io::Result<Review> {
-        let draft_tokens = self.tokenize(draft, false);
-        if draft_tokens.is_empty() {
-            return Ok(Review::Pass);
-        }
-        let skip = if draft_tokens.starts_with(agreed) {
-            agreed.len()
-        } else {
-            0
-        };
-        let first = prompt.len();
-        let tokens = [prompt, &draft_tokens].concat();
-        // i 番目のトークンは i - 1 番目の出力と比べるので、最後のトークンは計算しなくてよい。
-        let logits_from = first + skip - 1;
-        if logits_from >= tokens.len() - 1 {
-            return Ok(Review::Pass);
-        }
-        let keep = self.decode(&tokens[..tokens.len() - 1], logits_from)?;
-        for index in first + skip..tokens.len() {
-            let best = self.best_token(index - 1 - keep);
-            if best == tokens[index] {
-                continue;
-            }
-            let agreed = tokens[first..index].to_vec();
-            let mut constraint = self.bytes(&agreed);
-            let exact = best == self.end;
-            if !exact {
-                constraint.extend(self.piece(best));
-            }
-            return Ok(Review::Fix {
-                agreed,
-                constraint,
-                exact,
-            });
-        }
-        Ok(Review::Pass)
-    }
-
-    /// モデルだけで表記を作る。辞書を通さないので、読みと合わない表記が出ることがある。
-    fn generate(&mut self, prompt: &[LlamaToken], max_tokens: usize) -> io::Result<String> {
-        let mut tokens = prompt.to_vec();
-        while tokens.len() - prompt.len() < max_tokens {
-            let last = tokens.len() - 1;
-            let keep = self.decode(&tokens, last)?;
-            let best = self.best_token(last - keep);
-            if best == self.end {
-                break;
-            }
-            tokens.push(best);
-        }
-        Ok(String::from_utf8_lossy(&self.bytes(&tokens[prompt.len()..])).into_owned())
-    }
-
-    /// 読みに対する表記の対数確率。表記がそこで終わる確率も含める。
-    fn score(&mut self, prompt: &[LlamaToken], surface: &str) -> io::Result<f64> {
-        let first = prompt.len();
-        let tokens = [prompt, &self.tokenize(surface, false)].concat();
-        let keep = self.decode(&tokens, first - 1)?;
-        let mut total = 0.0;
-        for index in first..=tokens.len() {
-            let target = tokens.get(index).copied().unwrap_or(self.end);
-            let logits = self.context.get_logits_ith((index - 1 - keep) as i32);
-            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-            let sum: f64 = logits.iter().map(|&logit| (logit as f64 - max).exp()).sum();
-            total += logits[target.0 as usize] as f64 - max - sum.ln();
-        }
-        Ok(total)
-    }
-}
-
-/// zenz の語彙には半角の空白が無い。Zenzai と同じく、全角の空白に読み替える。
-fn normalize(text: &str) -> String {
-    text.replace(' ', "\u{3000}").replace('\n', "")
-}
-
-/// 下書きを直していった経過。
-struct Trace {
-    /// モデルに読ませた回数ごとの、その時点の変換。先頭は、辞書だけの変換。
-    steps: Vec<(String, Duration)>,
-    end: End,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum End {
-    /// モデルが下書きを認めた。
-    Passed,
-    /// 回数の上限まで直した。最後の下書きは、モデルに読ませていない。
-    Limit,
-    /// 制約に合う変換が、辞書の変換の上位に無かった。
-    NoDraft,
-}
-
-impl Trace {
-    /// モデルに読ませる回数を `limit` に抑えた時の変換と、かかった時間。
-    fn at(&self, limit: usize) -> &(String, Duration) {
-        &self.steps[limit.min(self.steps.len() - 1)]
-    }
-}
-
-fn refine(
-    session: &mut Session,
-    prompt: &[LlamaToken],
-    conversions: &[Conversion],
-    limit: usize,
-) -> io::Result<Trace> {
-    let started = Instant::now();
-    let mut draft = conversions[0].surface.clone();
-    let mut steps = vec![(draft.clone(), Duration::ZERO)];
-    let mut agreed = Vec::new();
-    let mut end = End::Limit;
-    for _ in 0..limit {
-        let (constraint, exact) = match session.review(prompt, &draft, &agreed)? {
-            Review::Pass => {
-                end = End::Passed;
-                steps.push((draft.clone(), started.elapsed()));
-                break;
-            }
-            Review::Fix {
-                agreed: tokens,
-                constraint,
-                exact,
-            } => {
-                agreed = tokens;
-                (constraint, exact)
-            }
-        };
-        let Some(conversion) = satisfying(conversions, &constraint, exact) else {
-            end = End::NoDraft;
-            steps.push((draft.clone(), started.elapsed()));
-            break;
-        };
-        draft = conversion.surface.clone();
-        steps.push((draft.clone(), started.elapsed()));
-    }
-    Ok(Trace { steps, end })
-}
-
-/// コストの小さい順に並んだ変換から、表記が `constraint` で始まる (`exact` なら一致する) 最初のもの。
-fn satisfying<'a>(
-    conversions: &'a [Conversion],
-    constraint: &[u8],
-    exact: bool,
-) -> Option<&'a Conversion> {
-    conversions.iter().find(|conversion| {
-        let surface = normalize(&conversion.surface);
-        if exact {
-            surface.as_bytes() == constraint
-        } else {
-            surface.as_bytes().starts_with(constraint)
-        }
-    })
-}
-
 /// 辞書の変換それぞれの、モデルの対数確率。
 fn scores(
     session: &mut Session,
-    prompt: &[LlamaToken],
+    prompt: &Prompt,
     conversions: &[Conversion],
 ) -> io::Result<Vec<f64>> {
     conversions
@@ -455,7 +121,7 @@ fn show(
         milliseconds(dictionary_time)
     );
     let prompt = session.prompt(context, &reading);
-    session.cached.clear();
+    session.forget();
     let trace = refine(session, &prompt, &conversions, options.limit)?;
     for (index, (surface, elapsed)) in trace.steps.iter().enumerate().skip(1) {
         println!(
@@ -471,7 +137,11 @@ fn show(
             End::NoDraft => "no dictionary candidate satisfies the model's choice",
         }
     );
-    session.cached.clear();
+    println!(
+        "input method      {}  (reviews, but a choice that costs more than +{MAX_COST_GAP} is not used)",
+        choose(session, context, &reading, &conversions)?.surface
+    );
+    session.forget();
     let started = Instant::now();
     let top = &conversions[..options.rerank.min(conversions.len())];
     let scores = scores(session, &prompt, top)?;
@@ -485,7 +155,7 @@ fn show(
         top[best_scored(top, &scores, options.weight)].surface,
         options.weight
     );
-    session.cached.clear();
+    session.forget();
     let started = Instant::now();
     let generated = session.generate(&prompt, reading.chars().count() + 8)?;
     println!(
@@ -636,13 +306,13 @@ fn evaluate(
         let top = &conversions[..options.rerank.min(conversions.len())];
         // 文ごとに、前の文の計算が残っていない状態から測る。
         let measured = (|| -> io::Result<_> {
-            session.cached.clear();
+            session.forget();
             let trace = refine(session, &prompt, &conversions, options.limit)?;
-            session.cached.clear();
+            session.forget();
             let started = Instant::now();
             let scores = scores(session, &prompt, top)?;
             let rerank_time = started.elapsed();
-            session.cached.clear();
+            session.forget();
             let started = Instant::now();
             let generated = session.generate(&prompt, item.reading.chars().count() + 8)?;
             Ok((trace, scores, rerank_time, generated, started.elapsed()))
@@ -750,8 +420,13 @@ fn evaluate(
         } else {
             format!("+{limit}")
         };
+        let used = if limit == MAX_COST_GAP {
+            " (the input method uses this)"
+        } else {
+            ""
+        };
         println!(
-            "    {label:>6}: {correct} ({:.1}%), {worsened} right -> wrong",
+            "    {label:>6}: {correct} ({:.1}%), {worsened} right -> wrong{used}",
             100.0 * correct as f64 / total as f64
         );
     }
@@ -834,31 +509,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cheapest_conversion_that_starts_with_the_constraint_is_the_next_draft() {
-        // Arrange
-        let conversions = [
-            conversion("公園で公園を聞く", 1000),
-            conversion("公演で公園を聞く", 2000),
-            conversion("公演で公演を聞く", 3000),
-        ];
-
-        // Act
-        let prefixed = satisfying(&conversions, "公演".as_bytes(), false);
-        let whole = satisfying(&conversions, "公演で公演を聞く".as_bytes(), true);
-        let part_as_whole = satisfying(&conversions, "公演".as_bytes(), true);
-        let missing = satisfying(&conversions, "講演".as_bytes(), false);
-
-        // Assert
-        assert_eq!(
-            prefixed.map(|c| c.surface.as_str()),
-            Some("公演で公園を聞く")
-        );
-        assert_eq!(whole.map(|c| c.surface.as_str()), Some("公演で公演を聞く"));
-        assert_eq!(part_as_whole, None);
-        assert_eq!(missing, None);
-    }
-
-    #[test]
     fn width_of_letters_and_digits_does_not_count_as_a_mistake() {
         // Arrange
         let item = Item {
@@ -900,34 +550,5 @@ mod tests {
             pairs,
             [("おわりをむかえた", "終わりを迎えた"), ("たな", "棚")]
         );
-    }
-
-    /// 実際のモデルを通す。`KAYOIJI_ZENZ_MODEL` に gguf のファイルを絶対パスで渡す。
-    /// 本家の llama.cpp で読み込むための読み替え (`TOKENIZER`) と、終端のトークン (`END`) を確かめる。
-    #[test]
-    #[ignore]
-    fn the_model_converts_and_stops_at_the_end_of_the_reading() {
-        // Arrange
-        let path = std::env::var("KAYOIJI_ZENZ_MODEL").expect("KAYOIJI_ZENZ_MODEL is set");
-        let mut backend = LlamaBackend::init().unwrap();
-        backend.void_logs();
-        let model = load_model(&backend, Path::new(&path), 0).unwrap();
-        let mut session = Session::new(&backend, &model, 4).unwrap();
-        let prompt = session.prompt("", "はしをわたる");
-
-        // Act
-        let generated = session.generate(&prompt, 32).unwrap();
-        let review = session.review(&prompt, "箸を渡る", &[]).unwrap();
-
-        // Assert
-        assert_eq!(generated, "橋を渡る");
-        let Review::Fix {
-            constraint, exact, ..
-        } = review
-        else {
-            panic!("the model accepted a wrong draft");
-        };
-        assert_eq!(String::from_utf8(constraint).unwrap(), "橋");
-        assert!(!exact);
     }
 }

@@ -23,6 +23,8 @@ pub struct Settings {
     pub textpad_shortcut: String,
     /// 変換の先頭の候補を、言語モデル (zenz) で選び直す。モデルは、利用者が別にダウンロードする。
     pub neural_conversion: bool,
+    /// ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。
+    pub secure_input_notice: bool,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             leave_japanese_for_english: false,
             textpad_shortcut: "cmd+space".to_string(),
             neural_conversion: false,
+            secure_input_notice: true,
         }
     }
 }
@@ -113,6 +116,7 @@ mod tests {
             leave_japanese_for_english: true,
             textpad_shortcut: "cmd+shift+e".to_string(),
             neural_conversion: true,
+            secure_input_notice: false,
         };
 
         // Act
@@ -156,6 +160,7 @@ mod tests {
         assert!(!settings.engine_config().auto_switch);
         assert!(!settings.engine_config().leave_japanese_for_english);
         assert!(!settings.neural_conversion);
+        assert!(settings.secure_input_notice);
     }
 
     #[test]

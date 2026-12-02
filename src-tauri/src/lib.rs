@@ -7,6 +7,8 @@ mod keys;
 mod neural;
 mod overlay;
 #[cfg(target_os = "macos")]
+mod secure_input;
+#[cfg(target_os = "macos")]
 mod textpad;
 
 use std::error::Error;
@@ -148,6 +150,12 @@ pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
         .ok()
 }
 
+/// セキュア入力で日本語入力に切り替えられない間、画面に知らせる設定かどうか。
+#[cfg(target_os = "macos")]
+pub(crate) fn secure_input_notice_enabled(app: &AppHandle) -> bool {
+    app.state::<AppState>().settings.lock().expect("settings lock").secure_input_notice
+}
+
 pub(crate) fn auto_switch_enabled(app: &AppHandle) -> bool {
     app.state::<AppState>().settings.lock().expect("settings lock").auto_switch
 }
@@ -224,6 +232,8 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     let engine = Arc::new(Mutex::new(engine));
 
     app.manage(Overlay::new(view));
+    #[cfg(target_os = "macos")]
+    app.manage(secure_input::Notice::default());
     overlay::create(app.handle())?;
 
     #[cfg(target_os = "macos")]
@@ -243,6 +253,8 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
     // 入力メソッドとして起動されていない時 (開発時など) は、設定画面を開く。
     if input_method_running {
         sync_neural(app.handle());
+        #[cfg(target_os = "macos")]
+        secure_input::watch(app.handle().clone());
     } else {
         show_settings_window(app.handle())?;
     }
@@ -256,6 +268,10 @@ pub fn run() {
             app_status,
             update_settings,
             download_neural_model,
+            #[cfg(target_os = "macos")]
+            secure_input::secure_input_notice_ready,
+            #[cfg(target_os = "macos")]
+            secure_input::secure_input_notice_drawn,
             overlay::current_view,
             overlay::overlay_resize
         ])

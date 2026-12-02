@@ -92,6 +92,8 @@ export interface Settings {
   textpad_shortcut: string;
   /** 変換の先頭の候補を、言語モデルで選び直す。モデルは、利用者が別にダウンロードする。 */
   neural_conversion: boolean;
+  /** ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。 */
+  secure_input_notice: boolean;
 }
 
 /** 変換の先頭の候補を選び直す言語モデルのファイルの状態。 */

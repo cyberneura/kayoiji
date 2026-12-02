@@ -113,11 +113,13 @@ impl Model {
     }
 
     pub fn status(&self) -> Status {
+        // ファイルを調べるのは、ロックを取る前。ロックは、状態を読むメインスレッドも取る。
+        let installed = self.installed().is_some();
         let model = match &*self.download.lock().expect("download lock") {
             Download::Running => ModelState::Downloading {
                 bytes: self.received.load(Ordering::Relaxed),
             },
-            _ if self.installed().is_some() => ModelState::Ready,
+            _ if installed => ModelState::Ready,
             Download::Failed(message) => ModelState::Failed {
                 message: message.clone(),
             },
@@ -147,8 +149,12 @@ impl Model {
         let Some(entries) = self.path.parent().and_then(|directory| fs::read_dir(directory).ok()) else {
             return;
         };
+        let prefix = format!("{}.", model::FILE);
         for entry in entries.flatten() {
-            let is_part = entry.file_name().to_string_lossy().ends_with(PART);
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // 同じディレクトリに利用者が置いたファイルには、手を付けない。
+            let is_part = name.starts_with(&prefix) && name.ends_with(PART);
             let age = entry
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -363,17 +369,22 @@ mod tests {
         fs::create_dir_all(&models).expect("directory");
         let stale = models.join(format!("{}.1{PART}", model::FILE));
         let recent = models.join(format!("{}.2{PART}", model::FILE));
+        let other = models.join(format!("another-model.gguf{PART}"));
         fs::write(&stale, b"left").expect("written");
         fs::write(&recent, b"running").expect("written");
+        fs::write(&other, b"not ours").expect("written");
         let old = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
-        File::options().write(true).open(&stale).expect("open").set_modified(old).expect("modified");
+        for path in [&stale, &other] {
+            File::options().write(true).open(path).expect("open").set_modified(old).expect("modified");
+        }
 
         // Act
         model.fetch(&|| {}).expect("fetched");
 
-        // Assert
+        // Assert: 利用者が置いたほかのファイルは、古くても消さない。
         assert!(!stale.exists());
         assert!(recent.exists());
+        assert!(other.exists());
     }
 
     #[test]

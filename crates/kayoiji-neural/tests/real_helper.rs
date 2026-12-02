@@ -49,7 +49,7 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
     let mut last = None;
     for c in "karehakikannnishozokushiteiru".chars() {
         simulator.press(Key::Char(c));
-        if let Some(ask) = suggestions.after_key(&mut simulator.engine, "", 0).ask {
+        if let Some(ask) = suggestions.after_key(&mut simulator.engine, "", 0, 0).ask {
             chooser.request(ask.id, &ask.reading, &ask.context, &ask.conversions);
             last = Some(ask.id);
         }
@@ -66,7 +66,7 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
     let while_typing = suggestions.answered(&mut simulator.engine, id, &surface, 0);
     simulator.press(Key::Space);
     let converting = suggestions.replace_at_start(&mut simulator.engine, "");
-    let after = suggestions.after_key(&mut simulator.engine, "", 0);
+    let after = suggestions.after_key(&mut simulator.engine, "", 0, 0);
 
     // Assert
     assert_eq!(dictionary, "彼は期間に所属している");

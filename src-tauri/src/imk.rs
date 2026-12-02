@@ -495,29 +495,33 @@ fn chooser_event(generation: u64, event: chooser::Event) {
 }
 
 /// 打鍵を入力先に反映した後に呼ぶ。かなを入力している間は、読みを言語モデルに渡しておく。
-/// 変換を始めた時に答えが届いていなければ、届くのを待つ (`chooser_event`)。
-fn suggest(client: &AnyObject) {
+/// 変換を始めた時に答えが届いていなければ、届くのを待つ (`chooser_event`)。`pressed_at` は、打鍵を受け取った時刻。
+fn suggest(client: &AnyObject, pressed_at: u64) {
     // 入力先を呼び出している間は RUNTIME を借用しない。
-    let needs_context = RUNTIME.with(|runtime| {
+    let state = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
         let runtime = runtime.as_ref()?;
         let available = runtime.chooser.as_ref().is_some_and(|(_, chooser)| chooser.is_available());
-        (available && runtime.has_preedit).then_some(runtime.context.is_none())
+        (available && runtime.has_preedit).then_some((runtime.context.is_none(), runtime.commit_count))
     });
-    let Some(needs_context) = needs_context else {
+    let Some((needs_context, commit_count)) = state else {
         return;
     };
     let context = needs_context.then(|| context_before_preedit(client));
     let replaced = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
+        // 入力先が、文章を返す間に `commitComposition:` を呼び返した。読んだ文章は、確定する前のもの。
+        if runtime.commit_count != commit_count {
+            return None;
+        }
         if let Some(context) = context {
             runtime.context = Some(context);
         }
         let now = runtime.started.elapsed().as_millis() as u64;
         let mut engine = runtime.engine.lock().expect("engine lock");
         let context = runtime.context.as_deref().unwrap_or_default();
-        let advice = runtime.suggestions.after_key(&mut engine, context, now);
+        let advice = runtime.suggestions.after_key(&mut engine, context, pressed_at, now);
         if let (Some(ask), Some((_, chooser))) = (&advice.ask, &runtime.chooser) {
             chooser.request(ask.id, &ask.reading, &ask.context, &ask.conversions);
         }
@@ -719,7 +723,9 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     // このコントローラーへ戻ってくることがある。
     let prepared = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
-        let engine = runtime.as_ref()?.engine.lock().expect("engine lock");
+        let mut engine = runtime.as_ref()?.engine.lock().expect("engine lock");
+        // この先には、エンジンに渡さずに戻る打鍵がある。どの打鍵でも、言語モデルの答えで変換を置き換えられる時間を終わらせる。
+        engine.touch();
         let key = translate(press, engine.view().mode);
         let reread = if key == Key::ForceJapanese {
             engine.reread_target()
@@ -783,15 +789,15 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
         // 直接入力のまま押した「英数」でも選び直す。前に英字のキーボード配列を選べなかった時のやり直しになる。
         let left_for_direct =
             engine.input_mode() == InputMode::Direct && (mode_before != InputMode::Direct || key == Key::Muhenkan);
-        Some((output, engine.view(), deadline, left_for_direct))
+        Some((output, engine.view(), deadline, left_for_direct, now))
     });
-    let Some((output, view, deadline, left_for_direct)) = handled else {
+    let Some((output, view, deadline, left_for_direct, pressed_at)) = handled else {
         return false;
     };
     let consumed = output.consumed;
     apply(client, output);
     refresh_overlay(client, view);
-    suggest(client);
+    suggest(client, pressed_at);
     if let Some(delay) = deadline {
         schedule_timeout(Duration::from_millis(delay + 1));
     }

@@ -101,14 +101,17 @@ impl Suggestions {
     }
 
     /// 打鍵を入力先に反映した後に呼ぶ。`context` は、読みの直前にある文章 (分からなければ空)。
-    pub fn after_key(&mut self, engine: &mut Engine, context: &str, now_ms: u64) -> Advice {
+    /// `key_ms` は打鍵の時刻、`now_ms` は今の時刻。入力先への反映に時間がかかると、2 つは離れる。
+    pub fn after_key(&mut self, engine: &mut Engine, context: &str, key_ms: u64, now_ms: u64) -> Advice {
         self.follow(engine);
         let Some((reading, converting)) = engine.conversion_reading() else {
             self.waiting = None;
             return Advice::default();
         };
         if let Some(surface) = self.answer(&reading, context) {
-            let output = converting.then(|| engine.prefer_conversion(&reading, surface, CHOICES)).flatten();
+            // ふつうは `replace_at_start` が先に置き換えている。ここに来るのは、直前の文章をこの打鍵の後で読んだ時。
+            let in_time = converting && now_ms.saturating_sub(key_ms) <= LATE_ANSWER_MS;
+            let output = in_time.then(|| engine.prefer_conversion(&reading, surface, CHOICES)).flatten();
             self.waiting = None;
             return Advice { ask: None, output };
         }
@@ -118,7 +121,7 @@ impl Suggestions {
         } else if self.waiting.as_ref().is_none_or(|waiting| waiting.reading != reading) {
             self.waiting = Some(Waiting {
                 reading: reading.clone(),
-                since: now_ms,
+                since: key_ms,
             });
         }
         let asked = self.asked.as_ref().is_some_and(|asked| asked.reading == reading && asked.context == context);
@@ -167,7 +170,7 @@ impl Suggestions {
         engine.prefer_conversion(&asked.reading, surface, CHOICES)
     }
 
-    /// 覚えている答えと、待っている依頼を捨てる。言語モデルを止めた時と、入力先が替わった時に呼ぶ。
+    /// 覚えている答えと、待っている依頼を捨てる。言語モデルを止めた時に呼ぶ。
     pub fn clear(&mut self) {
         *self = Self {
             last_id: self.last_id,
@@ -190,11 +193,11 @@ mod tests {
         simulator.run("kyouhahare");
 
         // Act
-        let typing = suggestions.after_key(&mut simulator.engine, "", 1000);
+        let typing = suggestions.after_key(&mut simulator.engine, "", 1000, 1000);
         let ask = typing.ask.expect("asked while typing");
         let answered = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1020);
         simulator.run(" ");
-        let converting = suggestions.after_key(&mut simulator.engine, "", 1100);
+        let converting = suggestions.after_key(&mut simulator.engine, "", 1100, 1100);
 
         // Assert
         assert_eq!(ask.reading, "きょうははれ");
@@ -211,11 +214,11 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         simulator.run(" ");
 
         // Act
-        let converting = suggestions.after_key(&mut simulator.engine, "", 1100);
+        let converting = suggestions.after_key(&mut simulator.engine, "", 1100, 1100);
         let answered = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1100 + LATE_ANSWER_MS);
 
         // Assert: 同じ読みは頼み直さない。
@@ -229,16 +232,16 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         simulator.run(" ");
-        suggestions.after_key(&mut simulator.engine, "", 1100);
+        suggestions.after_key(&mut simulator.engine, "", 1100, 1100);
 
         // Act
         let late = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1101 + LATE_ANSWER_MS);
         let shown = simulator.text.clone();
         // かなに戻して、変換し直す。
         simulator.run("{bs} ");
-        let next = suggestions.after_key(&mut simulator.engine, "", 5000);
+        let next = suggestions.after_key(&mut simulator.engine, "", 5000, 5000);
 
         // Assert
         assert_eq!(late, None);
@@ -253,9 +256,9 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare ");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked at the conversion");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked at the conversion");
         simulator.run("{right}");
-        suggestions.after_key(&mut simulator.engine, "", 1050);
+        suggestions.after_key(&mut simulator.engine, "", 1050, 1050);
 
         // Act
         let answered = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1060);
@@ -271,11 +274,11 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouha");
-        let earlier = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let earlier = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         simulator.run("hare");
-        let later = suggestions.after_key(&mut simulator.engine, "", 1100).ask.expect("asked again");
+        let later = suggestions.after_key(&mut simulator.engine, "", 1100, 1100).ask.expect("asked again");
         simulator.run(" ");
-        suggestions.after_key(&mut simulator.engine, "", 1200);
+        suggestions.after_key(&mut simulator.engine, "", 1200, 1200);
 
         // Act
         let answered = suggestions.answered(&mut simulator.engine, earlier.id, "京は", 1210);
@@ -292,11 +295,11 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let first = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let first = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         suggestions.answered(&mut simulator.engine, first.id, "京は腫れ", 1010);
 
         // Act
-        let again = suggestions.after_key(&mut simulator.engine, "あしたは雨。", 1100);
+        let again = suggestions.after_key(&mut simulator.engine, "あしたは雨。", 1100, 1100);
 
         // Assert
         let ask = again.ask.expect("asked with the new context");
@@ -311,11 +314,11 @@ mod tests {
         let mut suggestions = Suggestions::default();
 
         // Act / Assert: 何も入力していない。
-        assert_eq!(suggestions.after_key(&mut simulator.engine, "", 0), Advice::default());
+        assert_eq!(suggestions.after_key(&mut simulator.engine, "", 0, 0), Advice::default());
         // 「ゆび」の変換は「指」しか無い。
         simulator.run("yubi");
         assert_eq!(simulator.engine.conversions("ゆび", CHOICES).len(), 1);
-        assert_eq!(suggestions.after_key(&mut simulator.engine, "", 10), Advice::default());
+        assert_eq!(suggestions.after_key(&mut simulator.engine, "", 10, 10), Advice::default());
     }
 
     #[test]
@@ -324,14 +327,14 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1010);
 
         // Act: かなを入力している間は置き換えない。変換を始めた打鍵の直後に置き換える。
         let typing = suggestions.replace_at_start(&mut simulator.engine, "");
         simulator.run(" ");
         let converting = suggestions.replace_at_start(&mut simulator.engine, "");
-        let after = suggestions.after_key(&mut simulator.engine, "", 1100);
+        let after = suggestions.after_key(&mut simulator.engine, "", 1100, 1100);
 
         // Assert
         assert_eq!(typing, None);
@@ -345,14 +348,14 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare ");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked at the conversion");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked at the conversion");
 
         // Act
         simulator.run("{henkan}");
-        let after_henkan = suggestions.after_key(&mut simulator.engine, "", 1050);
+        let after_henkan = suggestions.after_key(&mut simulator.engine, "", 1050, 1050);
         let answered = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1060);
         simulator.run("{henkan}");
-        let later = suggestions.after_key(&mut simulator.engine, "", 9000);
+        let later = suggestions.after_key(&mut simulator.engine, "", 9000, 9000);
 
         // Assert: 答えが届いた後に「かな」を押しても、置き換わらない。
         assert_eq!(after_henkan, Advice::default());
@@ -367,14 +370,14 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let ask = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1010);
         simulator.run("{esc}ame  {enter}");
         assert_eq!(simulator.committed, "飴");
 
         // Act
         simulator.run("kyouhahare ");
-        let converting = suggestions.after_key(&mut simulator.engine, "", 5000);
+        let converting = suggestions.after_key(&mut simulator.engine, "", 5000, 5000);
 
         // Assert: 前の答えは使わず、頼み直す。
         assert_eq!(converting.output, None);
@@ -388,15 +391,50 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run(&"kyouha".repeat(LONGEST_READING / 4));
-        let within = suggestions.after_key(&mut simulator.engine, "", 0);
+        let within = suggestions.after_key(&mut simulator.engine, "", 0, 0);
 
         // Act
         simulator.run("kyouha");
-        let beyond = suggestions.after_key(&mut simulator.engine, "", 10);
+        let beyond = suggestions.after_key(&mut simulator.engine, "", 10, 10);
 
         // Assert
         assert_eq!(within.ask.expect("asked").reading.chars().count(), LONGEST_READING);
         assert_eq!(beyond, Advice::default());
+    }
+
+    #[test]
+    fn the_time_to_replace_is_counted_from_the_key_not_from_when_it_was_shown() {
+        // Arrange: 変換を始めた打鍵を入力先に反映するのに、時間がかかった。
+        let mut simulator = simulator_with(false);
+        let mut suggestions = Suggestions::default();
+        simulator.run("kyouhahare ");
+        let shown = 1000 + LATE_ANSWER_MS - 10;
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, shown).ask.expect("asked");
+
+        // Act: 反映してから 20 ミリ秒後に答えが届く。打鍵からは、置き換えてよい時間を過ぎている。
+        let answered = suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", shown + 20);
+
+        // Assert
+        assert_eq!(answered, None);
+        assert_eq!(simulator.text, "今日は晴れ");
+    }
+
+    #[test]
+    fn an_answer_found_after_a_slow_key_does_not_replace_the_conversion() {
+        // Arrange: 答えは届いているが、直前の文章を読むのが変換を始めた後になり、その間に時間が過ぎた。
+        let mut simulator = simulator_with(false);
+        let mut suggestions = Suggestions::default();
+        simulator.run("kyouhahare");
+        let ask = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
+        suggestions.answered(&mut simulator.engine, ask.id, "京は腫れ", 1010);
+        simulator.run(" ");
+
+        // Act
+        let late = suggestions.after_key(&mut simulator.engine, "", 2000, 2001 + LATE_ANSWER_MS);
+
+        // Assert
+        assert_eq!(late, Advice::default());
+        assert_eq!(simulator.text, "今日は晴れ");
     }
 
     #[test]
@@ -405,12 +443,12 @@ mod tests {
         let mut simulator = simulator_with(false);
         let mut suggestions = Suggestions::default();
         simulator.run("kyouhahare");
-        let first = suggestions.after_key(&mut simulator.engine, "", 1000).ask.expect("asked");
+        let first = suggestions.after_key(&mut simulator.engine, "", 1000, 1000).ask.expect("asked");
         suggestions.answered(&mut simulator.engine, first.id, "京は腫れ", 1010);
 
         // Act
         suggestions.clear();
-        let again = suggestions.after_key(&mut simulator.engine, "", 1100).ask.expect("asked again");
+        let again = suggestions.after_key(&mut simulator.engine, "", 1100, 1100).ask.expect("asked again");
 
         // Assert: 前の依頼への答えが遅れて届いても、番号が違うので捨てられる。
         assert_ne!(again.id, first.id);

@@ -33,7 +33,7 @@ enum Process {
     Stopped,
 }
 
-/// 補助プロセス。破棄すると、プロセスを終わらせる。
+/// 補助プロセス。破棄すると、プロセスを終わらせる (終わるのは待たない)。
 pub struct Chooser {
     process: Arc<Mutex<Process>>,
     requests: Mutex<Sender<Request>>,
@@ -90,8 +90,11 @@ impl Drop for Chooser {
     fn drop(&mut self) {
         let process = std::mem::replace(&mut *self.process.lock().expect("process lock"), Process::Stopped);
         if let Process::Running(mut child) = process {
-            let _ = child.kill();
-            let _ = child.wait();
+            // 破棄するのは入力メソッドのメインスレッド。プロセスが終わるのを、そこでは待たない。
+            thread::spawn(move || {
+                let _ = child.kill();
+                let _ = child.wait();
+            });
         }
     }
 }

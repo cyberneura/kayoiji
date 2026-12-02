@@ -118,8 +118,16 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   エンジンは材料を返し (`Engine::conversion_choices`)、選んだ結果を受け取る (`Engine::prefer_conversion`) だけ。
   いつ頼み、いつ置き換えるかは `kayoiji-core` の `suggest.rs`、補助プロセスとのやり取りは `imk.rs` の `suggest` と `chooser_event`
   - 変換を置き換えるのは、変換を始めてから打鍵が無い間だけ (`Converting::untouched`)。利用者が候補を選んだり
-    区切り直したりした後の変換と、読んでいる途中の変換 (`LATE_ANSWER_MS` より後) は変えない
-  - 文節ごとの学習 (`Engine::learned`) は、モデルが選んだ変換にも掛ける。利用者が選んだ表記を、モデルに上書きさせない
+    区切り直したりした後の変換と、読んでいる途中の変換 (`LATE_ANSWER_MS` より後) は変えない。変換を変えずに戻るキー
+    (日本語入力の「かな」) も打鍵に数えるので、`untouched` は `Engine::handle` の先頭で落とす
+  - 答えが変換を始める前に届いていれば、入力先に出す前に置き換える (`Suggestions::replace_at_start`、`imk.rs` の `handle_key`)。
+    辞書だけの変換を 1 度出してから置き換えない
+  - 利用者が選んだ表記を、モデルに上書きさせない。`prefer_conversion` は、選んだ表記 (`Engine::chosen`) を文節の先頭に置き、
+    その文節の区切りや、区切り直して覚えた語を変える変換を使わない。出たままの表記を確定した時にも学習に記録するので、
+    覚えている表記が 1 つだけで辞書の先頭と同じなら、選んだものとは扱わない
+  - モデルを使っている間 (`Engine::set_advised`) は、候補を選び直した文節と区切り直した文節だけを覚える (`commit`)。
+    出たままの表記まで覚えると、モデルが文に合わせて選んだ表記が、その読みに固定される
+  - 覚えている答えは、学習が変わったら捨てる (`Engine::learning_revision`)。学習が変わると、同じ読みでも辞書の変換が変わる
   - llama.cpp は補助プロセス (`kayoiji-zenz`) にだけリンクする。入力メソッドのプロセスには入れない。落ちると何も打てなくなる
   - モデルはアプリに同梱しない。通信するのは、利用者が設定画面でダウンロードを頼んだ時だけ (`src-tauri/src/neural.rs`)。
     モデルを替える時は、`kayoiji-neural` の `model.rs` (URL、SHA-256、大きさ) と `scripts/fetch-zenz.sh` を合わせる

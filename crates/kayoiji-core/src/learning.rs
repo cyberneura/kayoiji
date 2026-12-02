@@ -125,6 +125,11 @@ impl Learning {
         self.phrases.iter().map(|phrase| phrase.words.as_slice())
     }
 
+    /// 覚えた語を `(読み, 表記)` の組で返す。
+    pub fn phrase_surfaces(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.phrases.iter().map(|phrase| (phrase.reading.as_str(), phrase.surface.as_str()))
+    }
+
     /// `reading` を読みとする覚えた語の表記。
     pub fn phrase(&self, reading: &str) -> Option<&str> {
         self.phrases

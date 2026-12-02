@@ -6,10 +6,10 @@ use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use kayoiji_neural::model;
 use serde::Serialize;
@@ -22,6 +22,11 @@ const MODEL_EVENT: &str = "neural-model";
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(300);
 /// ダウンロードに使う、OS に付属のコマンド。
 const CURL: &str = "/usr/bin/curl";
+/// 受け取っている途中のファイルの名前の終わり。
+const PART: &str = ".part";
+/// これより前から残っている、受け取っている途中のファイルは消す。ダウンロードの途中でアプリが終わると残る。
+/// ダウンロードは 1 時間で打ち切るので、それより長くする。
+const STALE_PART: Duration = Duration::from_secs(2 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -68,6 +73,9 @@ pub struct Model {
     path: PathBuf,
     source: Source,
     download: Mutex<Download>,
+    /// ダウンロードで受け取ったバイト数。ダウンロードするスレッドが書く。状態を読む側 (メインスレッドのこともある) が、
+    /// ファイルを調べるスレッドを待たずに済むようにする。
+    received: AtomicU64,
     running: AtomicBool,
 }
 
@@ -87,6 +95,7 @@ impl Model {
             path: directory.join(model::FILE),
             source,
             download: Mutex::new(Download::Idle),
+            received: AtomicU64::new(0),
             running: AtomicBool::new(false),
         }
     }
@@ -106,7 +115,7 @@ impl Model {
     pub fn status(&self) -> Status {
         let model = match &*self.download.lock().expect("download lock") {
             Download::Running => ModelState::Downloading {
-                bytes: fs::metadata(self.part()).map_or(0, |metadata| metadata.len()),
+                bytes: self.received.load(Ordering::Relaxed),
             },
             _ if self.installed().is_some() => ModelState::Ready,
             Download::Failed(message) => ModelState::Failed {
@@ -125,9 +134,30 @@ impl Model {
         }
     }
 
-    /// 受け取っている途中のファイル。
+    /// 受け取っている途中のファイル。同じ場所を使うプロセスが同時にダウンロードしても取り合わないように、
+    /// プロセスごとに別の名前にする (入力メソッドと、開発中に起動した設定画面)。
     fn part(&self) -> PathBuf {
-        self.path.with_extension("gguf.part")
+        let mut name = self.path.clone().into_os_string();
+        name.push(format!(".{}{PART}", std::process::id()));
+        PathBuf::from(name)
+    }
+
+    /// 前のダウンロードが残した、受け取っている途中のファイルを消す。
+    fn remove_stale_parts(&self) {
+        let Some(entries) = self.path.parent().and_then(|directory| fs::read_dir(directory).ok()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let is_part = entry.file_name().to_string_lossy().ends_with(PART);
+            let age = entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .ok()
+                .and_then(|modified| SystemTime::now().duration_since(modified).ok());
+            if is_part && age.is_some_and(|age| age > STALE_PART) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
     }
 
     /// ダウンロードを始める印を付ける。すでに始まっていれば false。
@@ -136,6 +166,7 @@ impl Model {
         if matches!(*download, Download::Running) {
             return false;
         }
+        self.received.store(0, Ordering::Relaxed);
         *download = Download::Running;
         true
     }
@@ -153,6 +184,7 @@ impl Model {
         if let Some(parent) = part.parent() {
             fs::create_dir_all(parent)?;
         }
+        self.remove_stale_parts();
         // 転送が止まったまま待ち続けないように、30 秒間 1KB/秒を下回ったら打ち切る。
         let mut child = Command::new(CURL)
             .args(["--fail", "--silent", "--show-error", "--location"])
@@ -169,6 +201,7 @@ impl Model {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
+            self.received.store(fs::metadata(&part).map_or(0, |metadata| metadata.len()), Ordering::Relaxed);
             on_progress();
             thread::sleep(PROGRESS_INTERVAL);
         };
@@ -320,6 +353,27 @@ mod tests {
         assert_eq!(model.installed(), None);
         assert!(!model.part().exists());
         assert!(matches!(model.status().model, ModelState::Failed { .. }));
+    }
+
+    #[test]
+    fn a_part_left_by_an_earlier_download_is_removed_but_a_recent_one_is_kept() {
+        // Arrange: 3 時間前から残っているファイルと、ほかのプロセスが受け取っている途中のファイル。
+        let model = local("stale", ABC_SHA256);
+        let models = model.path.parent().expect("has parent").to_path_buf();
+        fs::create_dir_all(&models).expect("directory");
+        let stale = models.join(format!("{}.1{PART}", model::FILE));
+        let recent = models.join(format!("{}.2{PART}", model::FILE));
+        fs::write(&stale, b"left").expect("written");
+        fs::write(&recent, b"running").expect("written");
+        let old = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
+        File::options().write(true).open(&stale).expect("open").set_modified(old).expect("modified");
+
+        // Act
+        model.fetch(&|| {}).expect("fetched");
+
+        // Assert
+        assert!(!stale.exists());
+        assert!(recent.exists());
     }
 
     #[test]

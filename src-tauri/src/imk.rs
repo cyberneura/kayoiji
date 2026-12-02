@@ -128,6 +128,15 @@ struct Runtime {
     _server: Retained<IMKServer>,
 }
 
+impl Runtime {
+    /// 変換の先頭の候補を選び直すのをやめる。補助プロセスは、破棄すると終わる。
+    fn stop_chooser(&mut self) {
+        self.chooser = None;
+        self.suggestions.clear();
+        self.engine.lock().expect("engine lock").set_advised(false);
+    }
+}
+
 struct TextpadTarget {
     /// 開くたびに変わる番号。前に開いた時の返事やタイマーが、今の流し込みを横取りしないようにする。
     session: u64,
@@ -422,8 +431,7 @@ pub fn sync_chooser() {
                 None
             }
             (None, true) => {
-                runtime.chooser = None;
-                runtime.suggestions.clear();
+                runtime.stop_chooser();
                 Some(())
             }
             _ => None,
@@ -447,7 +455,14 @@ fn chooser_event(generation: u64, event: chooser::Event) {
         return;
     }
     match event {
-        chooser::Event::Ready => crate::neural::set_running(&app, true),
+        chooser::Event::Ready => {
+            RUNTIME.with(|runtime| {
+                if let Some(runtime) = runtime.borrow().as_ref() {
+                    runtime.engine.lock().expect("engine lock").set_advised(true);
+                }
+            });
+            crate::neural::set_running(&app, true);
+        }
         chooser::Event::Chosen { id, surface } => {
             let replaced = RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
@@ -467,8 +482,7 @@ fn chooser_event(generation: u64, event: chooser::Event) {
             let restarts = RUNTIME.with(|runtime| {
                 let mut runtime = runtime.borrow_mut();
                 let runtime = runtime.as_mut()?;
-                runtime.chooser = None;
-                runtime.suggestions.clear();
+                runtime.stop_chooser();
                 runtime.chooser_restarts += 1;
                 Some(runtime.chooser_restarts)
             });
@@ -480,21 +494,15 @@ fn chooser_event(generation: u64, event: chooser::Event) {
     }
 }
 
-/// 打鍵を入力先に反映した後に呼ぶ。かなを入力している間は、読みを言語モデルに渡しておく。変換を始めた時に
-/// 答えが届いていれば、先頭の候補を置き換える。`committed` は、この打鍵で文字列を確定したかどうか。
-fn suggest(client: &AnyObject, committed: bool) {
+/// 打鍵を入力先に反映した後に呼ぶ。かなを入力している間は、読みを言語モデルに渡しておく。
+/// 変換を始めた時に答えが届いていなければ、届くのを待つ (`chooser_event`)。
+fn suggest(client: &AnyObject) {
     // 入力先を呼び出している間は RUNTIME を借用しない。
     let needs_context = RUNTIME.with(|runtime| {
-        let mut runtime = runtime.borrow_mut();
-        let runtime = runtime.as_mut()?;
-        if !runtime.chooser.as_ref().is_some_and(|(_, chooser)| chooser.is_available()) {
-            return None;
-        }
-        // 確定すると、読みの直前にある文章が変わる。
-        if committed || !runtime.has_preedit {
-            runtime.context = None;
-        }
-        runtime.has_preedit.then_some(runtime.context.is_none())
+        let runtime = runtime.borrow();
+        let runtime = runtime.as_ref()?;
+        let available = runtime.chooser.as_ref().is_some_and(|(_, chooser)| chooser.is_available());
+        (available && runtime.has_preedit).then_some(runtime.context.is_none())
     });
     let Some(needs_context) = needs_context else {
         return;
@@ -534,7 +542,18 @@ fn context_before_preedit(client: &AnyObject) -> String {
     // SAFETY: `attributedSubstringFromRange:` は IMKTextInput のメソッドで、NSAttributedString か nil を返す。
     let before: Option<Retained<NSAttributedString>> =
         unsafe { msg_send![client, attributedSubstringFromRange: NSRange::new(start - length, length)] };
-    before.map(|before| last_line(&before.string().to_string()).to_string()).unwrap_or_default()
+    let Some(before) = before else {
+        return String::new();
+    };
+    // 範囲は UTF-16 の単位で切るので、絵文字などの途中から始まることがある。その文字列は UTF-8 にできないので、
+    // UTF-16 のまま受け取って、半端な単位を置き換える。
+    let text = before.string();
+    let mut units = vec![0u16; text.length()];
+    if !units.is_empty() {
+        // SAFETY: `getCharacters:range:` は、範囲の長さだけの UTF-16 の単位をバッファに書く。バッファの長さは文字列と同じ。
+        let _: () = unsafe { msg_send![&*text, getCharacters: units.as_mut_ptr(), range: NSRange::new(0, units.len())] };
+    }
+    last_line(&String::from_utf16_lossy(&units)).to_string()
 }
 
 /// 文章の最後の行。範囲の先頭で文字が途中から切れていれば、その文字を除く。
@@ -742,10 +761,21 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
         let correction = (key == Key::Tab && checking)
             .then(|| runtime.check.suggestion())
             .flatten();
-        let output = match correction {
+        let mut output = match correction {
             Some(text) => engine.replace_english(&text),
             None => engine.handle(key, now),
         };
+        // この打鍵で変換を始めていて、言語モデルの答えがもう届いていれば、入力先に出す前に置き換える。
+        if let (Some(_), Some(context)) = (&runtime.chooser, &runtime.context) {
+            if let Some(replaced) = runtime.suggestions.replace_at_start(&mut engine, context) {
+                output = Output {
+                    preedit: replaced.preedit,
+                    focus: replaced.focus,
+                    clauses: replaced.clauses,
+                    ..output
+                };
+            }
+        }
         if let Some(error) = engine.take_error() {
             eprintln!("kayoiji: could not save what was learned: {error}");
         }
@@ -759,10 +789,9 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
         return false;
     };
     let consumed = output.consumed;
-    let committed = !output.commit.is_empty();
     apply(client, output);
     refresh_overlay(client, view);
-    suggest(client, committed);
+    suggest(client);
     if let Some(delay) = deadline {
         schedule_timeout(Duration::from_millis(delay + 1));
     }
@@ -1294,6 +1323,10 @@ fn apply(client: &AnyObject, output: Output) {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
         let had_preedit = std::mem::replace(&mut runtime.has_preedit, !output.preedit.is_empty());
+        // 確定すると、読みの直前にある文章が変わる。未確定文字列が無くなった後は、キャレットが動いているかもしれない。
+        if !output.commit.is_empty() || output.preedit.is_empty() {
+            runtime.context = None;
+        }
         Some((had_preedit, runtime.commit_count))
     });
     let Some((had_preedit, commit_count)) = state else {
@@ -1451,6 +1484,8 @@ fn commit_all(client: Option<&AnyObject>) {
             return None;
         }
         runtime.client = None;
+        // 入力先が替わる。前の入力先の文章を、次の入力先の読みの直前にある文章として使わない。
+        runtime.context = None;
         runtime.commit_count += 1;
         // 確定した英文に対する訂正案を残さない。残すと、次の Tab がその訂正案に使われて消える。
         runtime.check = EnglishCheck {

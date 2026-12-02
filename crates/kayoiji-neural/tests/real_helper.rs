@@ -54,7 +54,8 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
             last = Some(ask.id);
         }
     }
-    let dictionary = simulator.engine.conversion_choices(1).expect("typing kana").conversions.remove(0).surface;
+    let (reading, _) = simulator.engine.conversion_reading().expect("typing kana");
+    let dictionary = simulator.engine.conversions(&reading, 1).remove(0).surface;
     let (id, surface) = loop {
         match events.recv_timeout(Duration::from_secs(30)).expect("an answer") {
             Event::Chosen { id, surface } if Some(id) == last => break (id, surface),
@@ -64,11 +65,13 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
     };
     let while_typing = suggestions.answered(&mut simulator.engine, id, &surface, 0);
     simulator.press(Key::Space);
-    let converting = suggestions.after_key(&mut simulator.engine, "", 0);
+    let converting = suggestions.replace_at_start(&mut simulator.engine, "");
+    let after = suggestions.after_key(&mut simulator.engine, "", 0);
 
     // Assert
     assert_eq!(dictionary, "彼は期間に所属している");
     assert_eq!(while_typing, None);
-    assert_eq!(converting.ask, None);
-    assert_eq!(converting.output.expect("replaced").preedit, "彼は機関に所属している");
+    assert_eq!(converting.expect("replaced").preedit, "彼は機関に所属している");
+    assert_eq!(after.ask, None);
+    assert_eq!(after.output, None);
 }

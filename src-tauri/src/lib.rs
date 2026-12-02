@@ -100,7 +100,8 @@ fn sync_neural(_app: &AppHandle) {}
 pub(crate) fn neural_model(app: &AppHandle) -> Option<PathBuf> {
     let state = app.state::<AppState>();
     let enabled = state.settings.lock().expect("settings lock").neural_conversion;
-    state.neural.installed().filter(|_| enabled).map(PathBuf::from)
+    // 設定が無効なら、ファイルも調べない。
+    enabled.then(|| state.neural.installed()).flatten().map(PathBuf::from)
 }
 
 #[tauri::command]

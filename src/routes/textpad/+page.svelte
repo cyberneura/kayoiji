@@ -42,7 +42,7 @@
     { tag: tags.strikethrough, textDecoration: 'line-through' },
     { tag: tags.link, color: 'var(--textpad-link)' },
     { tag: tags.url, color: 'var(--textpad-link)', textDecoration: 'underline' },
-    { tag: tags.monospace, color: 'var(--textpad-code)', fontFamily: 'ui-monospace, monospace' },
+    { tag: tags.monospace, color: 'var(--textpad-code)' },
     { tag: tags.quote, color: 'var(--textpad-quote)' },
     { tag: [tags.labelName, tags.string], color: 'var(--textpad-label)' },
     { tag: tags.comment, color: 'var(--textpad-quote)' }
@@ -298,13 +298,25 @@
   onMount(() => {
     const theme = EditorView.theme({
       '&': { height: '100%', backgroundColor: 'transparent', color: 'inherit' },
-      '.cm-content': { fontFamily: 'inherit', caretColor: 'var(--textpad-caret)', padding: '12px 0' },
+      // 文字の幅を前後の文字に左右させない。一致した文字を囲む span で字詰め (カーニング、約物の詰め、
+      // 和欧間の空き) が切れると、その後ろの文字が動いて見える。
+      '.cm-scroller': {
+        fontFamily: "'Textpad Half Width', 'Hiragino Sans', monospace",
+        fontSize: '14px',
+        lineHeight: '1.7',
+        fontKerning: 'none',
+        fontVariantLigatures: 'none',
+        textSpacingTrim: 'space-all',
+        textAutospace: 'no-autospace',
+        // WebKit は空白の幅を hwid を効かせずに 0.333em で取る。半角の 0.5em に足りない分。
+        wordSpacing: '0.167em'
+      },
+      '.cm-content': { caretColor: 'var(--textpad-caret)', padding: '12px 0' },
       // drawSelection はキャレットを自分で描くので、caretColor ではなくこちらの色が効く。
       '.cm-cursor, .cm-dropCursor': { borderLeft: '2px solid var(--textpad-caret)' },
       '.cm-placeholder': { color: 'var(--textpad-quote)' },
       '.cm-selectionMatch': { backgroundColor: 'var(--textpad-match)' },
       '.cm-line': { padding: '0 16px' },
-      '.cm-scroller': { lineHeight: '1.7' },
       '&.cm-focused': { outline: 'none' },
       '.cm-activeLine': { backgroundColor: 'var(--textpad-active-line)' },
       '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
@@ -464,6 +476,24 @@
 </main>
 
 <style>
+  /* 英数字を、ヒラギノの半角の字形 (hwid) で全角のちょうど半分の幅にする。hwid はかなや約物も半角にするので、
+     英数字の範囲だけに効かせ、ほかの文字はそのままのヒラギノ (全角) で描く */
+  @font-face {
+    font-family: 'Textpad Half Width';
+    src: local('HiraginoSans-W3');
+    unicode-range: U+0020-007E, U+00A0;
+    font-feature-settings: 'hwid';
+    font-weight: 400;
+  }
+
+  @font-face {
+    font-family: 'Textpad Half Width';
+    src: local('HiraginoSans-W6');
+    unicode-range: U+0020-007E, U+00A0;
+    font-feature-settings: 'hwid';
+    font-weight: 700;
+  }
+
   main {
     --textpad-caret: #111827;
     --textpad-mark: #6366f1;

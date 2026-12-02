@@ -17,7 +17,10 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2::msg_send;
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2_app_kit::{NSColor, NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSString;
 use tauri::{AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
@@ -31,6 +34,8 @@ const SETTLED: u32 = 2;
 const WIDTH: f64 = 420.0;
 const HEIGHT: f64 = 84.0;
 const MARGIN: f64 = 12.0;
+/// 知らせの角の丸み (論理ピクセル)。画面 (`src/routes/notice`) の枠の丸みと合わせる。
+const RADIUS: f64 = 12.0;
 /// メニューバーの下に置くための、画面の上端からの距離。
 const TOP: f64 = 40.0;
 
@@ -243,7 +248,32 @@ fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .build()?;
     // クリックを下のウインドウへ通す。知らせは、読むだけのもの。
     window.set_ignore_cursor_events(true)?;
+    round(&window)?;
     Ok(window)
+}
+
+/// ウインドウの角を丸める。Tauri の透明なウインドウは非公開の API (`macos-private-api`) が要るので、使わない。
+/// ウインドウを不透明でなくして、中身のビューのレイヤーで WebView ごと切り抜く。
+fn round(window: &WebviewWindow) -> tauri::Result<()> {
+    let ns_window = window.ns_window()?.cast::<AnyObject>();
+    let clear = NSColor::clearColor();
+    // SAFETY: Tauri が作った生きている NSWindow で、ウインドウの作成と同じメインスレッドから呼ばれる。
+    // 呼ぶのは NSWindow、NSView、CALayer の公開のメソッドで、引数と戻り値の型は宣言のとおり。
+    unsafe {
+        let _: () = msg_send![ns_window, setOpaque: false];
+        let _: () = msg_send![ns_window, setBackgroundColor: &*clear];
+        let view: Option<Retained<AnyObject>> = msg_send![ns_window, contentView];
+        let Some(view) = view else {
+            return Ok(());
+        };
+        let _: () = msg_send![&*view, setWantsLayer: true];
+        let layer: Option<Retained<AnyObject>> = msg_send![&*view, layer];
+        if let Some(layer) = layer {
+            let _: () = msg_send![&*layer, setCornerRadius: RADIUS];
+            let _: () = msg_send![&*layer, setMasksToBounds: true];
+        }
+    }
+    Ok(())
 }
 
 /// 主な画面の右上に置く。

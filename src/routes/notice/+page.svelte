@@ -22,11 +22,17 @@
   });
 </script>
 
-<main
-  data-annotate="secure-input-notice"
-  class="flex h-screen flex-col justify-center gap-1 border border-amber-400 bg-amber-50 px-3 text-xs text-gray-900 dark:border-amber-600 dark:bg-amber-950 dark:text-gray-100"
->
-  <p class="truncate font-medium">セキュア入力がオンで、日本語入力に切り替えられません</p>
-  <p class="truncate">オンになった時に前面にあったアプリ: {app}</p>
-  <p class="truncate">そのアプリのパスワード欄から出ると、戻ることがあります</p>
-</main>
+<!--
+  ウインドウの角は、Rust の側 (`secure_input.rs` の `RADIUS`) が同じ丸みで切り抜く。枠の外に残る角の境目に
+  WebView の背景の色が出ないように、外側を枠と同じ色にしておく。
+-->
+<div class="h-screen bg-amber-400 dark:bg-amber-600">
+  <main
+    data-annotate="secure-input-notice"
+    class="flex h-full flex-col justify-center gap-1 rounded-xl border border-amber-400 bg-amber-50 px-3 text-xs text-gray-900 dark:border-amber-600 dark:bg-amber-950 dark:text-gray-100"
+  >
+    <p class="truncate font-medium">セキュア入力がオンで、日本語入力に切り替えられません</p>
+    <p class="truncate">オンになった時に前面にあったアプリ: {app}</p>
+    <p class="truncate">そのアプリのパスワード欄から出ると、戻ることがあります</p>
+  </main>
+</div>

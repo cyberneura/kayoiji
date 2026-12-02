@@ -1,6 +1,8 @@
 //! 辞書のビルドと、ターミナルからのエンジンの動作確認。
 
 mod evaluate;
+#[cfg(feature = "zenz")]
+mod zenz;
 
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader};
@@ -68,6 +70,43 @@ enum Command {
         #[arg(long, default_value_t = 40)]
         examples: usize,
     },
+    /// ニューラルかな漢字変換のモデル (zenz) を、辞書だけの変換と比べる。読みを渡すと、その読みだけを変換する。
+    /// モデルと評価データは `scripts/fetch-zenz.sh` で取得する。
+    #[cfg(feature = "zenz")]
+    Zenz {
+        reading: Option<String>,
+        /// 読みの直前にある文章。
+        #[arg(long, default_value = "")]
+        context: String,
+        #[arg(long, default_value = "data/raw")]
+        raw: PathBuf,
+        #[arg(long, default_value = "data/raw/zenz/zenz-v3.2-small.gguf")]
+        model: PathBuf,
+        /// GPU に載せる層の数。0 なら CPU だけで計算する。
+        #[arg(long, default_value_t = 99)]
+        gpu_layers: u32,
+        #[arg(long, default_value_t = 4)]
+        threads: i32,
+        /// モデルに下書きを読ませる回数の上限。
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// 下書きを探す、辞書の変換の上位の数。
+        #[arg(long, default_value_t = 100)]
+        candidates: usize,
+        /// モデルの点数で並べ替える、辞書の変換の上位の数。
+        #[arg(long, default_value_t = 10)]
+        rerank: usize,
+        /// 読みを渡した時の並べ替えで、辞書のコストに掛ける重み。0 なら、モデルの点数だけで並べ替える。
+        /// 評価では、いくつかの重みをまとめて試す。
+        #[arg(long, default_value_t = 0.2)]
+        weight: f64,
+        /// 辞書だけの変換と食い違った文を、種類ごとに表示する数。
+        #[arg(long, default_value_t = 10)]
+        examples: usize,
+        /// llama.cpp のログを表示する。
+        #[arg(long)]
+        verbose: bool,
+    },
 }
 
 fn main() -> io::Result<()> {
@@ -100,6 +139,37 @@ fn main() -> io::Result<()> {
             Ok(())
         }
         Command::Evaluate { raw, words, examples } => evaluate::run(&cli.data, &raw, words, examples),
+        #[cfg(feature = "zenz")]
+        Command::Zenz {
+            reading,
+            context,
+            raw,
+            model,
+            gpu_layers,
+            threads,
+            limit,
+            candidates,
+            rerank,
+            weight,
+            examples,
+            verbose,
+        } => zenz::run(
+            &cli.data,
+            &zenz::Options {
+                raw,
+                model,
+                gpu_layers,
+                threads,
+                limit,
+                candidates,
+                rerank,
+                weight,
+                examples,
+                verbose,
+            },
+            reading.as_deref(),
+            &context,
+        ),
     }
 }
 

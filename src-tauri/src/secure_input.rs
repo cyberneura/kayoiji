@@ -7,6 +7,9 @@
 //!
 //! OS が報告するのは、セキュア入力がオンになった時に前面にあったアプリ。パスワード欄を持つアプリが自分でオンにした時は、
 //! そのアプリになる。そのアプリが今も前面なら、利用者はパスワードを打っている最中なので、知らせない。
+//! 画面に出ないプロセスがオンにした時は、オンにしたプロセスではないアプリの名前になる。知らせの文は、言い切らない。
+//!
+//! 状態を読むのも、ウインドウを触るのも、メインスレッドだけで行う。`IsSecureEventInputEnabled` はスレッドセーフではない。
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +19,7 @@ use std::time::Duration;
 
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSString;
-use tauri::{AppHandle, Emitter, LogicalPosition, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 
 pub const LABEL: &str = "notice";
 const NOTICE_EVENT: &str = "secure-input";
@@ -26,7 +29,7 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const SETTLED: u32 = 2;
 /// 知らせのウインドウの大きさと、画面の右上の角からの間隔 (論理ピクセル)。
 const WIDTH: f64 = 420.0;
-const HEIGHT: f64 = 64.0;
+const HEIGHT: f64 = 84.0;
 const MARGIN: f64 = 12.0;
 /// メニューバーの下に置くための、画面の上端からの距離。
 const TOP: f64 = 40.0;
@@ -58,19 +61,37 @@ extern "C" {
     fn CFNumberGetValue(number: Ref, number_type: isize, value: *mut c_void) -> u8;
 }
 
+extern "C" {
+    fn getuid() -> u32;
+}
+
 /// `CFNumberGetValue` に渡す、32 ビットの整数の種類 (`kCFNumberSInt32Type`)。
 const SINT32: isize = 3;
 
-/// セキュア入力がオンになった時に前面にあったアプリの pid。オフなら `None`。
+/// 辞書の `key` の値を、32 ビットの整数として読む。
 ///
-/// ログイン中の利用者ごとの記録 (IORegistry のルートの `IOConsoleUsers`) にある。同じ名前の値は
-/// `CGSessionCopyCurrentDictionary` にもあるが、そちらは今の前面のアプリに変わっていくので、使わない。
+/// # Safety
+/// `dictionary` は、生きている CFDictionary。
+unsafe fn number(dictionary: Ref, key: &NSString) -> Option<i32> {
+    let value = CFDictionaryGetValue(dictionary, (key as *const NSString).cast());
+    if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
+        return None;
+    }
+    let mut number = 0i32;
+    (CFNumberGetValue(value, SINT32, (&mut number as *mut i32).cast()) != 0).then_some(number)
+}
+
+/// セキュア入力がオンになった時に前面にあったアプリの pid。オフなら `None`。メインスレッドで呼ぶ。
+///
+/// ログイン中の利用者ごとの記録 (IORegistry のルートの `IOConsoleUsers`) のうち、この利用者のものを読む。
+/// 同じ名前の値は `CGSessionCopyCurrentDictionary` にもあるが、そちらは今の前面のアプリに変わっていくので、使わない。
 fn holder() -> Option<i32> {
     // SAFETY: 引数を取らない C の関数。
     if unsafe { IsSecureEventInputEnabled() } == 0 {
         return None;
     }
     let users_key = NSString::from_str("IOConsoleUsers");
+    let user_key = NSString::from_str("kCGSSessionUserIDKey");
     let pid_key = NSString::from_str("kCGSSessionSecureInputPID");
     // SAFETY: ルートの項目と、作った値は、使った後に解放する。値の種類は、読む前に確かめる。
     // NSString は CFString として渡せる。
@@ -88,13 +109,9 @@ fn holder() -> Option<i32> {
                 if user.is_null() || CFGetTypeID(user) != CFDictionaryGetTypeID() {
                     continue;
                 }
-                let number = CFDictionaryGetValue(user, (&*pid_key as *const NSString).cast());
-                if number.is_null() || CFGetTypeID(number) != CFNumberGetTypeID() {
-                    continue;
-                }
-                let mut pid = 0i32;
-                if CFNumberGetValue(number, SINT32, (&mut pid as *mut i32).cast()) != 0 {
-                    found = Some(pid);
+                // 利用者を切り替えて使っていると、ほかの利用者の記録も並ぶ。
+                if number(user, &user_key) == Some(getuid() as i32) {
+                    found = number(user, &pid_key).or(found);
                 }
             }
         }
@@ -131,11 +148,13 @@ impl Settling {
 #[derive(Default)]
 pub struct Notice {
     settling: Mutex<Settling>,
-    /// 知らせに出しているアプリの名前。出していなければ `None`。
-    shown: Mutex<Option<String>>,
+    /// 知らせに出したいアプリの名前。出さない時は `None`。
+    wanted: Mutex<Option<String>>,
+    /// ウインドウに出せているアプリの名前。隠れていれば `None`。`wanted` と違う間は、反映をやり直す。
+    applied: Mutex<Option<String>>,
     /// 知らせのウインドウの画面が、内容を受け取れるようになったかどうか。
     ready: AtomicBool,
-    /// 状態を見ている最中かどうか。メインスレッドが忙しい間に、確認を溜めない。
+    /// 確認をメインスレッドに頼んでいて、まだ済んでいない。メインスレッドが忙しい間に、確認を溜めない。
     checking: AtomicBool,
 }
 
@@ -144,18 +163,9 @@ pub fn watch(app: AppHandle) {
     thread::spawn(move || loop {
         thread::sleep(INTERVAL);
         let notice = app.state::<Notice>();
-        // SAFETY: 引数を取らない C の関数。
-        let secure = unsafe { IsSecureEventInputEnabled() } != 0;
-        let shown = notice.shown.lock().expect("notice lock").is_some();
-        // オフで、知らせも出していなければ、することが無い。メインスレッドを起こさない。
-        if !secure && !shown {
-            *notice.settling.lock().expect("notice lock") = Settling::default();
-            continue;
-        }
         if notice.checking.swap(true, Ordering::Relaxed) {
             continue;
         }
-        // 前面のアプリを調べるのと、ウインドウを出すのは、メインスレッドで行う。
         let handle = app.clone();
         if app.run_on_main_thread(move || check(&handle)).is_err() {
             notice.checking.store(false, Ordering::Relaxed);
@@ -163,52 +173,59 @@ pub fn watch(app: AppHandle) {
     });
 }
 
+/// 今、知らせるべきアプリの pid。設定で止めていれば `None`。メインスレッドで呼ぶ。
+fn stuck(app: &AppHandle) -> Option<i32> {
+    if !crate::secure_input_notice_enabled(app) {
+        return None;
+    }
+    // オフの間 (ほとんどの時間) は、前面のアプリを調べない。
+    let holder = holder()?;
+    let front = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .map(|application| application.processIdentifier());
+    left_on(Some(holder), front)
+}
+
 /// 状態を読んで、知らせを出す、または消す。メインスレッドで呼ぶ。
 fn check(app: &AppHandle) {
     let notice = app.state::<Notice>();
     notice.checking.store(false, Ordering::Relaxed);
-    let enabled = crate::secure_input_notice_enabled(app);
-    let front = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|application| application.processIdentifier());
-    let pid = left_on(holder(), front).filter(|_| enabled);
-    let pid = notice.settling.lock().expect("notice lock").observe(pid);
+    let pid = notice.settling.lock().expect("notice lock").observe(stuck(app));
     let name = pid.map(|pid| {
         NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
             .and_then(|application| application.localizedName())
             .map_or_else(|| format!("pid {pid}"), |name| name.to_string())
     });
-    {
-        let mut shown = notice.shown.lock().expect("notice lock");
-        if *shown == name {
-            return;
-        }
-        *shown = name.clone();
-    }
-    if let Err(error) = show(app, name) {
+    *notice.wanted.lock().expect("notice lock") = name;
+    if let Err(error) = reflect(app) {
         eprintln!("kayoiji: secure input notice: {error}");
     }
 }
 
-fn show(app: &AppHandle, name: Option<String>) -> tauri::Result<()> {
-    let Some(name) = name else {
+/// 出したい内容を、ウインドウに反映する。失敗した時は `applied` を変えないので、次の確認でやり直す。
+fn reflect(app: &AppHandle) -> tauri::Result<()> {
+    let notice = app.state::<Notice>();
+    let wanted = notice.wanted.lock().expect("notice lock").clone();
+    if wanted == *notice.applied.lock().expect("notice lock") {
+        return Ok(());
+    }
+    let Some(name) = wanted else {
         if let Some(window) = app.get_webview_window(LABEL) {
             window.hide()?;
         }
+        *notice.applied.lock().expect("notice lock") = None;
         return Ok(());
     };
-    // ウインドウは、初めて知らせる時に作る。作った直後は画面が内容を受け取れないので、
-    // 画面の側が `secure_input_notice` で今の内容を取りに来て、その時に表示する。
-    let window = match app.get_webview_window(LABEL) {
-        Some(window) => window,
-        None => return create(app).map(|_| ()),
-    };
-    if !app.state::<Notice>().ready.load(Ordering::Relaxed) {
-        return Ok(());
+    // ウインドウは、初めて知らせる時に作る。画面が内容を受け取れるようになったら、`secure_input_notice_ready` が
+    // ここをもう一度呼ぶ。
+    if app.get_webview_window(LABEL).is_none() {
+        create(app)?;
     }
-    place(&window)?;
-    app.emit_to(LABEL, NOTICE_EVENT, name)?;
-    window.show()
+    if notice.ready.load(Ordering::Relaxed) {
+        // 画面は、名前を描き終えてから `secure_input_notice_drawn` を呼ぶ。ウインドウは、その時に表示する。
+        app.emit_to(LABEL, NOTICE_EVENT, name)?;
+    }
+    Ok(())
 }
 
 fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -241,18 +258,27 @@ fn place(window: &WebviewWindow) -> tauri::Result<()> {
     window.set_position(LogicalPosition::new(left + width - WIDTH - MARGIN, top + TOP))
 }
 
-/// 知らせのウインドウの画面が、内容を取りに来る。出しているアプリの名前を返して、ウインドウを表示する。
+/// 知らせのウインドウの画面が、内容を受け取れるようになった。出したい内容があれば、画面に送る。
 #[tauri::command]
-pub fn secure_input_notice(app: AppHandle, window: WebviewWindow) -> Option<String> {
-    let notice = app.state::<Notice>();
+pub fn secure_input_notice_ready(app: AppHandle, notice: State<'_, Notice>) {
     notice.ready.store(true, Ordering::Relaxed);
-    let name = notice.shown.lock().expect("notice lock").clone();
-    if name.is_some() {
-        if let Err(error) = place(&window).and_then(|()| window.show()) {
-            eprintln!("kayoiji: secure input notice: {error}");
-        }
+    if let Err(error) = reflect(&app) {
+        eprintln!("kayoiji: secure input notice: {error}");
     }
-    name
+}
+
+/// 知らせのウインドウの画面が、`name` を描き終えた。今も知らせるべき状態なら、ウインドウを表示する。
+/// 描いている間に、状態や設定が変わっていることがある。
+#[tauri::command]
+pub fn secure_input_notice_drawn(app: AppHandle, window: WebviewWindow, notice: State<'_, Notice>, name: String) {
+    let wanted = *notice.wanted.lock().expect("notice lock") == Some(name.clone());
+    if !wanted || stuck(&app).is_none() {
+        return;
+    }
+    match place(&window).and_then(|()| window.show()) {
+        Ok(()) => *notice.applied.lock().expect("notice lock") = Some(name),
+        Err(error) => eprintln!("kayoiji: secure input notice: {error}"),
+    }
 }
 
 #[cfg(test)]

@@ -208,8 +208,9 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - コードコメントは日本語で、コードから読み取れない理由だけを書く
 - 「かな」が効かず、アイコンが英字のままになる時は、Kayoiji を疑う前にセキュア入力を見る (`ioreg -l -w 0 | grep SecureInput`)。
   オンの間、OS は入力メソッドに切り替えさせず、打鍵も入力メソッドに届かない。入力メソッドからは解除できないので、
-  持ち主が前面に無い間、知らせを出すだけにしている (`secure_input.rs`)。OS が報告する pid (`kCGSSessionSecureInputPID`) は、
+  知らせを出すだけにしている (`secure_input.rs`)。OS が報告する pid (`kCGSSessionSecureInputPID`) は、
   オンにしたプロセスではなく、オンになった時に前面にあったアプリ。IORegistry の値はそのまま残り、
-  `CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。確かめる時は
+  `CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。知らせるのは、その pid が今の前面のアプリと違う間。
+  `IsSecureEventInputEnabled` はスレッドセーフではないので、メインスレッドでだけ呼ぶ。確かめる時は
   `cargo test -p kayoiji -- --ignored secure_input` (一瞬、実際にオンにする)
 - `cargo fmt` を掛けない。既存のソースは rustfmt の整形に合わせていない (1 行は 120 文字まで) ので、掛けると関係の無い行が大きく変わる

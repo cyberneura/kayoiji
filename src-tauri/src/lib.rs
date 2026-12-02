@@ -269,7 +269,9 @@ pub fn run() {
             update_settings,
             download_neural_model,
             #[cfg(target_os = "macos")]
-            secure_input::secure_input_notice,
+            secure_input::secure_input_notice_ready,
+            #[cfg(target_os = "macos")]
+            secure_input::secure_input_notice_drawn,
             overlay::current_view,
             overlay::overlay_resize
         ])

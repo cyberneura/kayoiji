@@ -35,7 +35,7 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 
 ```sh
 pnpm data                    # 辞書の元データを取得して data/build に辞書を作る
-pnpm helper                  # 英文チェックと言語モデルの補助プロセスを data/build にビルドする。無いとアプリのクレートをビルドできない
+pnpm helper                  # 英文チェックと言語モデルの補助プロセスを data/build にビルドする (CMake が要る)。無いとアプリのクレートをビルドできない
 cargo test --workspace
 cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
@@ -205,3 +205,4 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 絵文字モード (`Engine::emoji_search`、`emoji_search.rs`) の検索語は、未確定文字列にせず候補ウインドウにだけ出す。
   未確定文字列にすると、入力先の切り替えなどで検索語が確定されてしまう
 - コードコメントは日本語で、コードから読み取れない理由だけを書く
+- `cargo fmt` を掛けない。既存のソースは rustfmt の整形に合わせていない (1 行は 120 文字まで) ので、掛けると関係の無い行が大きく変わる

@@ -110,6 +110,12 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   構造化出力 (`@Generable`) で 1 度に受け取ると、生成が止まらずに 10 秒以上かかることがあった
 - メインスレッドは補助プロセスを待たない。起動・依頼の書き込み・答えの読み取りは `Reviewer` の中のスレッドが行う。
   綴りの訂正候補を作る処理 (1 語あたり数十ミリ秒) も打鍵のたびには行わず、打鍵が止まってから行う (`Guesses::Lookup`)
+- ニューラルかな漢字変換のモデル (zenz) は、`kayoiji-cli` の feature `zenz` で試せる。`pnpm data` で辞書を作り、
+  `scripts/fetch-zenz.sh` でモデルと評価データを取得してから、
+  `cargo run --release -p kayoiji-cli --features zenz -- zenz` を実行する。エンジンには入っていない。
+  llama.cpp をソースからビルドするので、feature は既定で無効。`llama-cpp-2` を上げたら、
+  `KAYOIJI_ZENZ_MODEL=<gguf の絶対パス> cargo test -p kayoiji-cli --features zenz -- --ignored` で、本家の llama.cpp で
+  zenz を読み込むための読み替え (`zenz.rs` の `TOKENIZER` と `END`) がまだ効くことを確かめる
 - 辞書の形式 (`dict.rs` の `MAGIC`) を変えたら、`pnpm data` で `data/build` を作り直す
 - 辞書の元データ (`data/raw`) とビルドした辞書 (`data/build`) はコミットしない
 - Windows 版 (`crates/kayoiji-windows/src/tsf`) は、macOS でも `cargo check -p kayoiji-windows --target x86_64-pc-windows-msvc`

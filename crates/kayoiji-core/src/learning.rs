@@ -272,6 +272,9 @@ impl Learning {
                 let changed = known.len() != count;
                 if known.is_empty() {
                     self.conversions.remove(reading);
+                }
+                // 忘れた表記が、選び直したものかもしれない。残った表記を、選び直したものとして扱わない。
+                if changed {
                     self.picked.remove(reading);
                 }
                 changed
@@ -292,11 +295,14 @@ impl Learning {
                 let phrase = self.phrases.remove(index);
                 for (known, surfaces) in &mut self.conversions {
                     if known != reading && known.contains(reading.as_str()) {
+                        let count = surfaces.len();
                         surfaces.retain(|surface| !surface.contains(&phrase.surface));
+                        if surfaces.len() != count {
+                            self.picked.remove(known);
+                        }
                     }
                 }
                 self.conversions.retain(|_, surfaces| !surfaces.is_empty());
-                self.picked.retain(|reading| self.conversions.contains_key(reading));
                 true
             }
             Change::Language { word, language, in_flow } => match language {
@@ -635,6 +641,22 @@ mod tests {
         // Assert
         assert!(learning.conversions("あめ").is_empty());
         assert!(!learning.is_picked("あめ"));
+    }
+
+    #[test]
+    fn surfaces_left_after_a_picked_one_is_forgotten_are_not_picked() {
+        // Arrange: 「かよいじを」で「通い路を」を選び直した後に、出たままの「通地を」を確定している。
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("recorded");
+        learning.record_pick("かよいじを", "通い路を").expect("recorded");
+        learning.record_conversion("かよいじを", "通地を").expect("recorded");
+
+        // Act: 覚えた語を忘れると、その語を使った表記も忘れる。
+        learning.forget_phrase("かよいじ").expect("recorded");
+
+        // Assert
+        assert_eq!(learning.conversions("かよいじを"), ["通地を"]);
+        assert!(!learning.is_picked("かよいじを"));
     }
 
     #[test]

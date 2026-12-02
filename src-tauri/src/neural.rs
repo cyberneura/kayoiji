@@ -153,8 +153,11 @@ impl Model {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
-            // 同じディレクトリに利用者が置いたファイルには、手を付けない。
-            let is_part = name.starts_with(&prefix) && name.ends_with(PART);
+            // 同じディレクトリに利用者が置いたファイルには、手を付けない。`part` が作る名前 (間がプロセスの番号) だけを消す。
+            let is_part = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(PART))
+                .is_some_and(|process| !process.is_empty() && process.bytes().all(|byte| byte.is_ascii_digit()));
             let age = entry
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -370,11 +373,13 @@ mod tests {
         let stale = models.join(format!("{}.1{PART}", model::FILE));
         let recent = models.join(format!("{}.2{PART}", model::FILE));
         let other = models.join(format!("another-model.gguf{PART}"));
+        let backup = models.join(format!("{}.backup{PART}", model::FILE));
         fs::write(&stale, b"left").expect("written");
         fs::write(&recent, b"running").expect("written");
         fs::write(&other, b"not ours").expect("written");
+        fs::write(&backup, b"not ours").expect("written");
         let old = SystemTime::now() - Duration::from_secs(3 * 60 * 60);
-        for path in [&stale, &other] {
+        for path in [&stale, &other, &backup] {
             File::options().write(true).open(path).expect("open").set_modified(old).expect("modified");
         }
 
@@ -385,6 +390,7 @@ mod tests {
         assert!(!stale.exists());
         assert!(recent.exists());
         assert!(other.exists());
+        assert!(backup.exists());
     }
 
     #[test]

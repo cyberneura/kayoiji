@@ -150,7 +150,7 @@ jobs:
 
       # アプリのクレートは、ビルドした辞書 (tauri.conf.json の resources) と補助プロセス (externalBin) が
       # 無いとビルドできない。
-      - name: Build dictionaries and the English check helper
+      - name: Build dictionaries and the helper processes
         run: |
           pnpm data
           pnpm helper
@@ -269,7 +269,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build dictionaries and the English check helper
+      - name: Build dictionaries and the helper processes
         run: |
           pnpm data
           pnpm helper

@@ -1,12 +1,12 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { onMount } from 'svelte';
-  import { formatJst } from '$lib/time';
+  import { builtLine } from '$lib/built';
   import type { AppStatus } from '$lib/types';
 
   let status = $state<AppStatus>();
 
-  const builtAt = $derived(status ? formatJst(status.built_at) : '');
+  const builtAt = $derived(status ? builtLine(new Date(status.built_at * 1000), status.built_zone) : '');
 
   onMount(async () => {
     status = await invoke<AppStatus>('app_status');
@@ -22,15 +22,10 @@
   </header>
 
   {#if status}
-    <dl class="flex flex-col gap-1">
-      <div class="flex gap-3">
-        <dt class="w-24 shrink-0 text-gray-500 dark:text-gray-400">バージョン</dt>
-        <dd>{status.version}</dd>
-      </div>
-      <div class="flex gap-3">
-        <dt class="w-24 shrink-0 text-gray-500 dark:text-gray-400">ビルド日時</dt>
-        <dd>{builtAt}</dd>
-      </div>
-    </dl>
+    <!-- バージョンとビルド日時は、間に何も挟まずに 2 行で出す (全デスクトップアプリ共通の書式)。 -->
+    <div class="flex flex-col items-center select-text">
+      <div>Version {status.version}</div>
+      <div class="text-gray-500 dark:text-gray-400">{builtAt}</div>
+    </div>
   {/if}
 </main>

@@ -122,6 +122,8 @@ export interface AppStatus {
   version: string;
   /** ビルドした時刻 (UNIX 時間の秒)。 */
   built_at: number;
+  /** その時刻でのこのマシンのタイムゾーンの略称 (`JST`)。OS が持っていなければ null。 */
+  built_zone: string | null;
   rules_path: string;
   /** 起動時に読めなかった利用者のファイルと、その理由。 */
   warnings: string[];

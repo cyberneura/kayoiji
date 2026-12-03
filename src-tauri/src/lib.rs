@@ -52,8 +52,10 @@ struct AppStatus {
     settings: Settings,
     input_method_running: bool,
     version: String,
-    /// ビルドした時刻 (UNIX 時間の秒)。
+    /// ビルドした時刻 (UNIX 時間の秒)。画面が表示するマシンのタイムゾーンで出す。
     built_at: u64,
+    /// その時刻でのこのマシンのタイムゾーンの略称 (`JST`)。OS が持っていなければ `None`。
+    built_zone: Option<String>,
     rules_path: String,
     warnings: Vec<String>,
     neural: neural::Status,
@@ -66,6 +68,30 @@ fn built_at() -> u64 {
         .expect("build.rs writes the time as a number")
 }
 
+/// `epoch` の時点での、このマシンのタイムゾーンの略称 (`JST`、夏時間なら `PDT`。文字の略称が無い地域は `+04`)。
+///
+/// WebView の `Intl` ではなく C ライブラリの tzdata に尋ねる。`Intl` は表示言語が使う略称しか持たず、
+/// 英語表示の Mac (Asia/Tokyo) では `GMT+9` になる。
+#[cfg(unix)]
+fn zone_abbreviation(epoch: u64) -> Option<String> {
+    let time = libc::time_t::try_from(epoch).ok()?;
+    // SAFETY: `tm` はすべて 0 でも正しい値になる素のデータで、`localtime_r` はそこへ書くだけ。
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: どちらのポインタも呼び出しの間有効。
+    if unsafe { libc::localtime_r(&time, &mut tm) }.is_null() || tm.tm_zone.is_null() {
+        return None;
+    }
+    // SAFETY: `localtime_r` は `tm_zone` に、C ライブラリが持ち続ける NUL 終端の名前を指させる。ここですぐ写す。
+    let name = unsafe { std::ffi::CStr::from_ptr(tm.tm_zone) }.to_str().ok()?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// Windows のタイムゾーンには略称が無い。画面が WebView の名前で補う。
+#[cfg(not(unix))]
+fn zone_abbreviation(_epoch: u64) -> Option<String> {
+    None
+}
+
 #[tauri::command]
 fn app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
     AppStatus {
@@ -73,6 +99,7 @@ fn app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
         input_method_running: state.input_method_running,
         version: app.package_info().version.to_string(),
         built_at: built_at(),
+        built_zone: zone_abbreviation(built_at()),
         rules_path: state.rules_path.display().to_string(),
         warnings: state.startup_warnings.clone(),
         neural: state.neural.status(),
@@ -350,5 +377,16 @@ mod tests {
         let built_at = built_at();
 
         assert!((earliest..=now).contains(&built_at), "built_at = {built_at}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_time_zone_has_a_short_name_without_spaces() {
+        // Act
+        let zone = zone_abbreviation(1_800_000_000);
+
+        // Assert: どの略称かはマシンによるが、長い名前 ("Japan Standard Time") ではないこと。
+        let zone = zone.expect("the C library names the local time zone");
+        assert!(!zone.is_empty() && !zone.contains(char::is_whitespace), "{zone}");
     }
 }

@@ -8,7 +8,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 
-use chrono::{Local, NaiveDate};
+use chrono::{Local, NaiveDateTime};
 
 use crate::dates::date_candidates;
 use crate::dict::Dictionary;
@@ -391,7 +391,7 @@ pub struct Converter {
     symbols: Option<Arc<Dictionary>>,
     emoji: Option<Arc<Emoji>>,
     phrases: Phrases,
-    today: Box<dyn Fn() -> NaiveDate + Send + Sync>,
+    now: Box<dyn Fn() -> NaiveDateTime + Send + Sync>,
 }
 
 impl Converter {
@@ -401,7 +401,7 @@ impl Converter {
             symbols: None,
             emoji: None,
             phrases: Phrases::default(),
-            today: Box::new(|| Local::now().date_naive()),
+            now: Box::new(|| Local::now().naive_local()),
         }
     }
 
@@ -589,9 +589,9 @@ impl Converter {
         self.emoji.as_ref()
     }
 
-    /// 日付の候補の基準になる日を差し替える。
-    pub fn with_today(mut self, today: impl Fn() -> NaiveDate + Send + Sync + 'static) -> Self {
-        self.today = Box::new(today);
+    /// 日付と時刻の候補の基準になる日時を差し替える。
+    pub fn with_now(mut self, now: impl Fn() -> NaiveDateTime + Send + Sync + 'static) -> Self {
+        self.now = Box::new(now);
         self
     }
 
@@ -720,9 +720,9 @@ impl Converter {
         }
     }
 
-    /// かな漢字変換では出ない候補。日付と、読みに一致する記号・顔文字。
+    /// かな漢字変換では出ない候補。日付・時刻と、読みに一致する記号・顔文字。
     fn supplements(&self, reading: &str) -> Vec<Candidate> {
-        let mut candidates: Vec<Candidate> = date_candidates(reading, (self.today)())
+        let mut candidates: Vec<Candidate> = date_candidates(reading, (self.now)())
             .into_iter()
             .map(|surface| Candidate {
                 surface,
@@ -806,6 +806,7 @@ pub(crate) mod tests {
             ("ぽ", 1, 1, 4700, "歩"),
             ("ぽめ", 1, 1, 4000, "穂芽"),
             ("ゆび", 1, 1, 4200, "指"),
+            ("いま", 1, 1, 3500, "今"),
         ] {
             builder.add(reading, lid, rid, cost, surface);
         }
@@ -835,7 +836,11 @@ pub(crate) mod tests {
         Converter::new(sample_dictionary())
             .with_symbols(sample_symbols())
             .with_emoji(Arc::new(crate::emoji::tests::sample_emoji()))
-            .with_today(|| NaiveDate::from_ymd_opt(2026, 11, 25).expect("valid date"))
+            .with_now(|| {
+                chrono::NaiveDate::from_ymd_opt(2026, 11, 25)
+                    .and_then(|date| date.and_hms_opt(9, 5, 0))
+                    .expect("valid date and time")
+            })
     }
 
     fn surfaces(segment: &Segment) -> Vec<&str> {
@@ -1163,6 +1168,22 @@ pub(crate) mod tests {
         let date = segment.candidates.iter().find(|c| c.surface == "2026-11-25").expect("date");
         assert!(!date.learnable);
         assert!(segment.candidates[0].learnable);
+    }
+
+    #[test]
+    fn the_time_and_the_date_with_the_time_are_offered() {
+        // Arrange
+        let converter = sample_converter();
+
+        // Act
+        let (now, clock, datetime) =
+            (converter.segment("いま", None), converter.segment("じこく", None), converter.segment("にちじ", None));
+
+        // Assert
+        let (now, clock, datetime) = (surfaces(&now), surfaces(&clock), surfaces(&datetime));
+        assert!(now.contains(&"09:05"), "{now:?}");
+        assert!(clock.contains(&"09:05"), "{clock:?}");
+        assert!(datetime.contains(&"2026-11-25 09:05"), "{datetime:?}");
     }
 
     #[test]

@@ -2148,8 +2148,8 @@ fn select_katakana(segment: &mut ConvertingSegment) {
 }
 
 /// 日本語入力で打つと、続けて英語を打つと分かる記号 ("@"、"#")。
-/// ローマ字の表で日本語の記号になるもの (句読点、かぎ括弧、長音記号、波ダッシュ)、
-/// ローマ字の一部として打つ "'"、日本語の文末に付ける "!" と "?"、日本語の文の中でも打つ "/" は含めない。
+/// ローマ字の表で日本語の記号になるもの (句読点、中黒、かぎ括弧、長音記号、波ダッシュ)、
+/// ローマ字の一部として打つ "'"、日本語の文末に付ける "!" と "?" は含めない。
 fn leads_english(c: char) -> bool {
     c.is_ascii_punctuation() && !matches!(c, ',' | '.' | '[' | ']' | '-' | '~' | '\'' | '!' | '?' | '/')
 }
@@ -3442,6 +3442,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_time_is_offered_but_not_remembered() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+
+        // Act
+        simulator.run("ima ");
+        let candidates = simulator.engine.view().candidates;
+        simulator.run("3");
+
+        // Assert
+        assert_eq!(candidates[..3], ["今", "09:05", "2026-11-25 09:05"], "{candidates:?}");
+        assert_eq!(simulator.text, "2026-11-25 09:05");
+
+        // 時刻は分ごとに変わるので、次回の先頭にはしない。
+        simulator.run("ima ");
+        assert_eq!(simulator.engine.view().candidates[0], "今");
+    }
+
+    #[test]
     fn symbols_are_offered_for_their_readings() {
         assert_eq!(typed("migi "), "右");
         assert_eq!(typed("migi  "), "→");
@@ -4391,8 +4410,20 @@ pub(crate) mod tests {
         simulator.run("/");
 
         // Assert
-        assert_eq!(simulator.engine.preedit(), "/");
+        assert_eq!(simulator.engine.preedit(), "・");
         assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
+    }
+
+    #[test]
+    fn a_slash_in_japanese_input_is_a_middle_dot() {
+        // Arrange
+        let mut simulator = simulator_with(false);
+
+        // Act
+        simulator.run("neko/inu\n");
+
+        // Assert
+        assert_eq!(simulator.text, "ねこ・いぬ");
     }
 
     #[test]

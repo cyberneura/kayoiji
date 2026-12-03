@@ -1,14 +1,18 @@
-//! 「きょう」「ことし」のような読みに対する、日付の候補。
+//! 「きょう」「ことし」「いま」のような読みに対する、日付と時刻の候補。
 
-use chrono::{Datelike, Duration, Months, NaiveDate};
+use chrono::{Datelike, Duration, Months, NaiveDate, NaiveDateTime, Timelike};
 
 /// 令和元年の前の年。西暦からこれを引くと令和の年になる。
 const REIWA_OFFSET: i32 = 2018;
 
-/// `reading` が日付を表す語なら、`today` を基準にした日付の表記を返す。
-pub fn date_candidates(reading: &str, today: NaiveDate) -> Vec<String> {
+/// `reading` が日付か時刻を表す語なら、`now` を基準にした表記を返す。
+pub fn date_candidates(reading: &str, now: NaiveDateTime) -> Vec<String> {
+    let today = now.date();
     let day = |offset: i64| today + Duration::days(offset);
     match reading {
+        "いま" => vec![time_format(now), datetime_format(now)],
+        "じこく" => vec![time_format(now)],
+        "にちじ" => vec![datetime_format(now)],
         "きょう" => day_formats(day(0)),
         "きのう" => day_formats(day(-1)),
         "おととい" => day_formats(day(-2)),
@@ -27,12 +31,24 @@ pub fn date_candidates(reading: &str, today: NaiveDate) -> Vec<String> {
 fn day_formats(date: NaiveDate) -> Vec<String> {
     let (year, month, day) = (date.year(), date.month(), date.day());
     vec![
-        format!("{year}-{month:02}-{day:02}"),
+        iso_date(date),
         format!("{year}{month:02}{day:02}"),
         format!("{year}/{month:02}/{day:02}"),
         format!("{year}年{month}月{day}日"),
         format!("{month}月{day}日"),
     ]
+}
+
+fn iso_date(date: NaiveDate) -> String {
+    format!("{}-{:02}-{:02}", date.year(), date.month(), date.day())
+}
+
+fn time_format(now: NaiveDateTime) -> String {
+    format!("{:02}:{:02}", now.hour(), now.minute())
+}
+
+fn datetime_format(now: NaiveDateTime) -> String {
+    format!("{} {}", iso_date(now.date()), time_format(now))
 }
 
 fn month_formats(date: NaiveDate) -> Vec<String> {
@@ -58,8 +74,14 @@ fn year_formats(year: i32) -> Vec<String> {
 mod tests {
     use super::*;
 
-    fn date(year: i32, month: u32, day: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(year, month, day).expect("valid date")
+    fn date(year: i32, month: u32, day: u32) -> NaiveDateTime {
+        at(year, month, day, 12, 0)
+    }
+
+    fn at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> NaiveDateTime {
+        NaiveDate::from_ymd_opt(year, month, day)
+            .and_then(|date| date.and_hms_opt(hour, minute, 30))
+            .expect("valid date and time")
     }
 
     #[test]
@@ -91,6 +113,14 @@ mod tests {
         assert_eq!(date_candidates("ことし", date(2026, 11, 25)), ["2026", "2026年", "令和8年"]);
         assert_eq!(date_candidates("きょねん", date(2019, 5, 1)), ["2018", "2018年"]);
         assert_eq!(date_candidates("らいねん", date(2026, 11, 25))[2], "令和9年");
+    }
+
+    #[test]
+    fn now_and_datetime_are_zero_padded() {
+        let now = at(2026, 3, 4, 9, 5);
+        assert_eq!(date_candidates("いま", now), ["09:05", "2026-03-04 09:05"]);
+        assert_eq!(date_candidates("じこく", now), ["09:05"]);
+        assert_eq!(date_candidates("にちじ", now), ["2026-03-04 09:05"]);
     }
 
     #[test]

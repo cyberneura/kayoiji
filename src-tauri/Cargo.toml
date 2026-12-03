@@ -24,6 +24,10 @@ serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# About のビルド日時に添えるタイムゾーンの略称を、C ライブラリ (`localtime_r`) に尋ねる。
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-app-kit = "0.3"

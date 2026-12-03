@@ -1974,11 +1974,12 @@ dependencies = [
 
 [[package]]
 name = "kayoiji"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-check",
  "kayoiji-core",
  "kayoiji-neural",
+ "libc",
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
@@ -1993,7 +1994,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-check"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "objc2",
  "objc2-app-kit",
@@ -2004,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-cli"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "clap",
  "kayoiji-core",
@@ -2015,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-core"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "chrono",
  "fst",
@@ -2027,7 +2028,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-neural"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-core",
  "serde",
@@ -2036,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-pad"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-check",
  "kayoiji-core",
@@ -2048,7 +2049,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-textpad"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-core",
  "libc",
@@ -2063,7 +2064,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-windows"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-core",
  "toml 0.8.23",
@@ -2073,7 +2074,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-zenz"
-version = "0.13.3"
+version = "0.14.0"
 dependencies = [
  "kayoiji-core",
  "kayoiji-neural",

@@ -213,4 +213,14 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   `CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。知らせるのは、その pid が今の前面のアプリと違う間。
   `IsSecureEventInputEnabled` はスレッドセーフではないので、メインスレッドでだけ呼ぶ。確かめる時は
   `cargo test -p kayoiji -- --ignored secure_input` (一瞬、実際にオンにする)
+  - セキュア入力の間、OS が打鍵を渡すのは、非公開の一覧 (HIToolbox の `TISCreateSecureKeyboardInputSourceList`) にある
+    入力ソースだけ。macOS 27 の 1 台で読んだ時は `ABC` だけで、有効にしてある Apple の日本語入力も入っていなかった。
+    ほかのプロセスのセキュア入力を外から解除する API は無い (`DisableSecureEventInput` は、自分のプロセスの分しか戻さない)
+  - Chromium 156 から 158 までを使うアプリは、パスワード欄にフォーカスを置いたまま裏に回ると、握ったままにする。
+    ウインドウがキーでなくなる時の解除が飛ばされる不具合で、159 で直っている。
+    `--disable-features=RWHVMacHasFocusReturnsFalseForNonKeyWindow` を付けて起動すると起きないが、この機能は自動入力の候補が
+    前面のウインドウに重なる問題への対策でもあり、切るとその対策も無くなる
+  - Playwright の `chrome-headless-shell` は、ページのパスワード欄にフォーカスがある間、オンにする。159 の修正とは別の道で、
+    修正の入った版でも起きる (ウインドウが無いので、キーでなくなる時が来ない)。Google Chrome の `--headless=new` では、
+    オンにならなかった (理由は切り分けていない)。この時に OS が報告する pid は前面のアプリで、headless のプロセスではない
 - `cargo fmt` を掛けない。既存のソースは rustfmt の整形に合わせていない (1 行は 120 文字まで) ので、掛けると関係の無い行が大きく変わる

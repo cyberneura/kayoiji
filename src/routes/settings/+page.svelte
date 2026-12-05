@@ -113,7 +113,7 @@
       >
         <p class="font-medium">入力メソッドとして起動されていません</p>
         <p>
-          Kayoiji.app を「~/Library/Input Methods」に置き、「システム設定 → キーボード → 入力ソース → 編集 →
+          Kayoiji.app を「/Library/Input Methods」に置き、「システム設定 → キーボード → 入力ソース → 編集 →
           +」の「日本語」から Kayoiji を追加してください。
         </p>
       </section>
@@ -274,8 +274,9 @@
         <span class="flex flex-col gap-1">
           <span>日本語入力に切り替えられない間、画面に知らせる</span>
           <span class="text-xs text-gray-500 dark:text-gray-400">
-            パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、macOS
-            のセキュア入力がオンのままになり、「かな」を押しても日本語入力になりません。その間、画面の下の中央に、オンになった時に前面にあったアプリの名前を出します。
+            Kayoiji が「/Library/Input Methods」以外の場所 (「~/Library/Input Methods」など) に入っている時だけ働きます。その場所では、パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、macOS
+            のセキュア入力がオンのままになり、その間に入力欄を移ると、「かな」を押しても日本語入力になりません。オンのままになっている間、画面の下の中央に、オンになった時に前面にあったアプリの名前を出します。「/Library/Input
+            Methods」に入れ直すと、セキュア入力がオンの間も日本語入力に切り替えられます。
           </span>
         </span>
       </label>

@@ -331,7 +331,7 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: pnpm exec tauri build --bundles app
 
-      # 入力メソッドは ~/Library/Input Methods に .app のまま入れるので、dmg ではなく zip で配る。
+      # 入力メソッドは /Library/Input Methods に .app のまま入れるので、dmg ではなく zip で配る。
       # zip を公証し、.app に公証の結果を staple してから、配る zip を作り直す。
       - name: Notarize and package (zip)
         id: package

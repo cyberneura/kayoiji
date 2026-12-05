@@ -42,7 +42,7 @@ cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
 pnpm check
 pnpm pad                     # KayoijiPad を開発モードで起動する
-./scripts/install-macos.sh   # ビルドして入力メソッドとしてインストールする。インストール済みなら置き換える (j-menu の「Install locally」)
+./scripts/install-macos.sh   # ビルドして /Library/Input Methods にインストールする (管理者のパスワードを聞く)。インストール済みなら置き換える (j-menu の「Install locally」)
 ```
 
 ## 開発の決まり
@@ -104,8 +104,10 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   利用者のファイル (`rules.toml`、`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
 - 入力先の確定済みの文字列を書き換える処理 (Ctrl+J の読み直し) は、書き換える前に入力先の内容と照合する。
   クリックでのキャレットの移動は、入力メソッドに通知されない
-- `scripts/install-macos.sh` の入れ替えの部分を変えたら、インストール先を変数で差し替えて
-  スクラッチのディレクトリで実行し、失敗や中断の後に使える版が残ることを確かめる
+- `scripts/install-macos.sh` の入れ替えの部分を変えたら、`scripts/test-install-macos.sh` で、失敗や中断の後に使える版が
+  残ることを確かめる (`pnpm tauri build --bundles app` の後に実行する)。スクラッチのディレクトリと偽の道具で動かすので、
+  入っている Kayoiji にも OS の入力ソースにも触らない。場面を足す時も、本物の `~/Library` や OS への登録に触らせない。
+  管理者の権限で置く道 (`sudo`) は通らないので、そこは実際にインストールして確かめる
 - 英文チェック (`InputMode::English`) は、エンジンが英文を受け取るだけで、綴りの検査 (`kayoiji-check` の
   `spelling`、OS のスペルチェッカー) と訂正文・訳 (`review`、補助プロセス `helper/english-check.swift`) は
   アプリ側 (`imk.rs`、KayoijiPad) がエンジンの外で作る。補助プロセスを変えたら、`pnpm helper` の後に
@@ -206,21 +208,32 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 絵文字モード (`Engine::emoji_search`、`emoji_search.rs`) の検索語は、未確定文字列にせず候補ウインドウにだけ出す。
   未確定文字列にすると、入力先の切り替えなどで検索語が確定されてしまう
 - コードコメントは日本語で、コードから読み取れない理由だけを書く
-- 「かな」が効かず、アイコンが英字のままになる時は、Kayoiji を疑う前にセキュア入力を見る (`ioreg -l -w 0 | grep SecureInput`)。
-  オンの間、OS は入力メソッドに切り替えさせず、打鍵も入力メソッドに届かない。入力メソッドからは解除できないので、
-  知らせを出すだけにしている (`secure_input.rs`)。OS が報告する pid (`kCGSSessionSecureInputPID`) は、
-  オンにしたプロセスではなく、オンになった時に前面にあったアプリ。IORegistry の値はそのまま残り、
-  `CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。知らせるのは、その pid が今の前面のアプリと違う間。
-  `IsSecureEventInputEnabled` はスレッドセーフではないので、メインスレッドでだけ呼ぶ。確かめる時は
-  `cargo test -p kayoiji -- --ignored secure_input` (一瞬、実際にオンにする)
-  - セキュア入力の間、OS が打鍵を渡すのは、非公開の一覧 (HIToolbox の `TISCreateSecureKeyboardInputSourceList`) にある
-    入力ソースだけ。macOS 27 の 1 台で読んだ時は `ABC` だけで、有効にしてある Apple の日本語入力も入っていなかった。
-    ほかのプロセスのセキュア入力を外から解除する API は無い (`DisableSecureEventInput` は、自分のプロセスの分しか戻さない)
-  - Chromium 156 から 158 までを使うアプリは、パスワード欄にフォーカスを置いたまま裏に回ると、握ったままにする。
-    ウインドウがキーでなくなる時の解除が飛ばされる不具合で、159 で直っている。
-    `--disable-features=RWHVMacHasFocusReturnsFalseForNonKeyWindow` を付けて起動すると起きないが、この機能は自動入力の候補が
-    前面のウインドウに重なる問題への対策でもあり、切るとその対策も無くなる
-  - Playwright の `chrome-headless-shell` は、ページのパスワード欄にフォーカスがある間、オンにする。159 の修正とは別の道で、
-    修正の入った版でも起きる (ウインドウが無いので、キーでなくなる時が来ない)。Google Chrome の `--headless=new` では、
-    オンにならなかった (理由は切り分けていない)。この時に OS が報告する pid は前面のアプリで、headless のプロセスではない
+- OS は、`/Library/Input Methods` にある入力メソッドだけを、セキュア入力 (Secure Event Input) の間も使える入力ソースとして扱う。
+  HIToolbox の `islGetInputSourceIsSecureCandidate` が、OS に付属の入力ソースでなければ、バンドルのパスが
+  `/Library/Input Methods/` で始まるかを見る (macOS 27 を逆アセンブルして確認)。使える入力ソースの一覧は、非公開の
+  `TISCreateSecureKeyboardInputSourceList` で読める。インストールのスクリプトも Homebrew の Cask も、この場所に入れる
+  - ユーザーごとの `~/Library/Input Methods` に入れると、ほかのプロセスがセキュア入力をオンにしている間 (パスワード欄に
+    フォーカスを残して裏に回ったアプリ、認可のダイアログ) にフォーカスが入った入力欄から外されて、セキュア入力の間も使える
+    ほかの入力ソース (ほかに無ければ英字のキーボード配列) になる。「かな」を押すと入力ソースは Kayoiji になるが、打鍵は
+    入力メソッドに届かない。オフに戻っても、その入力欄にフォーカスを入れ直すまで続く。
+    知らせ (`secure_input.rs`) は、`/Library/Input Methods` の外で動いている時にだけ出す
+  - 置き場所を移した後も、移す前から動いているアプリは、起動し直すまで前の置き場所の扱いを続ける (セキュア入力がオンの間に
+    前面にすると、英字のキーボード配列になる。Finder・システム設定・Electron のアプリで確認。移した後に起動したアプリでは
+    Kayoiji のままで、英字になった後に「かな」を押せば打鍵が届く)。移す前から動いているアプリの中で打鍵が届くかは、
+    確かめていない。ログインし直すと全部のアプリが起動し直す
+  - 入力モードを ASCII を打てる扱いにしない (`Info.plist` の `tsInputModeCharacterRepertoireKey` に `Latn` を入れない)。
+    パスワード欄は入力ソースを ASCII を打てるものに絞るので、Apple・Google・azooKey の日本語入力と同じ形にそろえてある。
+    この形で、パスワード欄では OS が英字に切り替えて、出た時に戻すことを確かめた。日本語の入力メソッドを 2 つ有効に
+    している間は、パスワード欄から出ても戻らないことがある (Google 日本語入力と並べた時に確認。理由は調べていない)
+  - 確かめる時は、打鍵を CGEventPost で流して、入力欄が未確定文字列を持つかを見る。入力ソースの表示 (TIS) だけでは分からない。
+    セキュア入力がオンでも、フォーカスが動くまでは打鍵が届く。`cargo test -p kayoiji -- --ignored secure_input` は、
+    OS の記録の読み方だけを確かめる (一瞬、実際にオンにする)
+  - 知らせに出す pid (`kCGSSessionSecureInputPID`) は、オンにしたプロセスではなく、オンになった時に前面にあったアプリ。
+    IORegistry の値はそのまま残り、`CGSessionCopyCurrentDictionary` の値は今の前面のアプリに変わっていく。知らせるのは、
+    その pid が今の前面のアプリと違う間。`IsSecureEventInputEnabled` はスレッドセーフではないので、メインスレッドでだけ呼ぶ
+  - セキュア入力がオンのままになる原因: Chromium 156 から 158 までを使うアプリは、パスワード欄にフォーカスを置いたまま
+    裏に回ると解除しない (159 で修正。`--disable-features=RWHVMacHasFocusReturnsFalseForNonKeyWindow` で起きなくなるが、
+    自動入力の候補が前面のウインドウに重なる問題への対策も切れる)。Playwright の `chrome-headless-shell` は、ページの
+    パスワード欄にフォーカスがある間、オンにする (159 でも起きた。Google Chrome の `--headless=new` では起きなかった)。
+    ほかのプロセスのセキュア入力を外から解除する API は無い
 - `cargo fmt` を掛けない。既存のソースは rustfmt の整形に合わせていない (1 行は 120 文字まで) ので、掛けると関係の無い行が大きく変わる

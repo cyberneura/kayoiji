@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# install-macos.sh の入れ替えの部分を、スクラッチのディレクトリと偽の道具で確かめる。
+#
+# ビルド (pnpm、cargo)、OS への登録 (swiftc が作る input-source)、プロセスの停止 (pkill)、sudo を偽物に差し替えるので、
+# 入っている Kayoiji にも OS の入力ソースにも触らない。管理者の権限で置く道 (sudo) は、ここでは通らない。
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+
+app="target/release/bundle/macos/Kayoiji.app"
+if [[ ! -d "$app" ]]; then
+  echo "$app が無い。先に pnpm tauri build --bundles app でビルドする。" >&2
+  exit 1
+fi
+
+work="$(mktemp -d)"
+trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
+mkdir "$work/bin"
+
+cat > "$work/bin/pnpm" <<'STUB'
+#!/bin/sh
+exit "${FAKE_BUILD_STATUS:-0}"
+STUB
+cat > "$work/bin/cargo" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+cat > "$work/bin/pkill" <<'STUB'
+#!/bin/sh
+exit 0
+STUB
+cat > "$work/bin/sudo" <<'STUB'
+#!/bin/sh
+echo "sudo $*" >> "$FAKE_LOG"
+exit 1
+STUB
+cat > "$work/bin/ditto" <<'STUB'
+#!/bin/sh
+[ "${FAKE_DITTO_FAILS:-0}" = 1 ] && exit 1
+exec /usr/bin/ditto "$@"
+STUB
+# swiftc の代わりに、偽の input-source を出力先に置く。
+cat > "$work/bin/swiftc" <<'STUB'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-o" ]; then out="$2"; fi
+  shift
+done
+cat > "$out" <<'TOOL'
+#!/bin/sh
+echo "tool $*" >> "$FAKE_LOG"
+case "$1" in
+  state)
+    [ "${FAKE_ENABLED:-1}" = 1 ] && echo enabled
+    exit 0
+    ;;
+  register)
+    # 入れ替えの登録を 1 度だけ中断する。元に戻す時の登録では、中断しない。
+    if [ "${FAKE_REGISTER_INTERRUPTS:-0}" = 1 ] && [ ! -e "$FAKE_LOG.interrupted" ]; then
+      : > "$FAKE_LOG.interrupted"
+      kill -INT "$PPID"
+      exit 1
+    fi
+    [ "${FAKE_REGISTER_FAILS:-0}" = 1 ] && [ ! -e "$FAKE_LOG.failed" ] && { : > "$FAKE_LOG.failed"; exit 1; }
+    exit 0
+    ;;
+  enable) exit "${FAKE_ENABLE_STATUS:-0}" ;;
+esac
+TOOL
+chmod +x "$out"
+STUB
+chmod +x "$work/bin/"*
+
+failures=0
+system=""
+user=""
+
+# 場面の名前と、インストール先・ユーザーごとの場所に初めに置くもの (none、app、backup) を受け取って、スクリプトを動かす。
+run() {
+  local name="$1" system_state="$2" user_state="$3"
+  local root="$work/$name"
+  system="$root/Library/Input Methods"
+  user="$root/home/Library/Input Methods"
+  mkdir -p "$system" "$user"
+  place "$system" "$system_state" OLD-SYSTEM
+  place "$user" "$user_state" OLD-USER
+  export FAKE_LOG="$root/log"
+  : > "$FAKE_LOG"
+  status=0
+  KAYOIJI_INSTALL_ROOT="$root" PATH="$work/bin:$PATH" bash scripts/install-macos.sh > "$root/output" 2>&1 || status=$?
+  current="$name"
+}
+
+place() {
+  local directory="$1" state="$2" mark="$3" target=""
+  case "$state" in
+    app) target="$directory/Kayoiji.app" ;;
+    backup) target="$directory/Kayoiji.app.old" ;;
+    none) return ;;
+  esac
+  mkdir -p "$target/Contents"
+  echo "$mark" > "$target/MARK"
+}
+
+# その場所にある版: NEW (今回入れた版)、OLD-SYSTEM、OLD-USER、none。
+version() {
+  if [[ -f "$1/Kayoiji.app/MARK" ]]; then
+    cat "$1/Kayoiji.app/MARK"
+  elif [[ -f "$1/Kayoiji.app/Contents/Info.plist" ]]; then
+    echo NEW
+  else
+    echo none
+  fi
+}
+
+expect() {
+  local what="$1" actual="$2" wanted="$3"
+  if [[ "$actual" != "$wanted" ]]; then
+    echo "FAIL $current: $what is $actual, expected $wanted" >&2
+    failures=$((failures + 1))
+  fi
+}
+
+# 終了コード、インストール先の版、ユーザーごとの場所の版を確かめる。退避や作りかけの残りと、sudo の呼び出しが無いことも確かめる。
+expect_result() {
+  expect "exit status" "$status" "$1"
+  expect "the system location" "$(version "$system")" "$2"
+  expect "the user location" "$(version "$user")" "$3"
+  expect "leftovers" "$(cd "$work/$current" && find . -name 'Kayoiji.app.*' | sort | tr '\n' ' ')" ""
+  expect "sudo calls" "$(grep -c '^sudo' "$FAKE_LOG" || true)" 0
+}
+
+FAKE_ENABLED=0 run first-install none none
+expect_result 0 NEW none
+
+run replace app none
+expect_result 0 NEW none
+
+run from-user-location none app
+expect_result 0 NEW none
+
+run both-locations app app
+expect_result 0 NEW none
+
+FAKE_REGISTER_FAILS=1 run register-fails app app
+expect_result 1 OLD-SYSTEM OLD-USER
+
+FAKE_REGISTER_FAILS=1 run register-fails-on-first-install none none
+expect_result 1 none none
+
+FAKE_ENABLE_STATUS=1 run enable-fails app app
+expect_result 1 OLD-SYSTEM OLD-USER
+
+FAKE_ENABLE_STATUS=2 run enable-needs-login app app
+expect_result 2 NEW none
+
+FAKE_REGISTER_INTERRUPTS=1 run interrupted app app
+expect_result 130 OLD-SYSTEM OLD-USER
+
+# 前の実行が退避の後で止まった状態から始めて、今回はコピーで失敗する。退避した版が、元の場所に戻っている。
+FAKE_DITTO_FAILS=1 run copy-fails-after-an-interrupted-run backup backup
+expect_result 1 OLD-SYSTEM OLD-USER
+
+# ビルドが通らない時にも、退避した版が元の場所に戻っている。
+FAKE_BUILD_STATUS=1 run build-fails-after-an-interrupted-run backup backup
+expect_result 1 OLD-SYSTEM OLD-USER
+
+run resumes-after-an-interrupted-run backup backup
+expect_result 0 NEW none
+
+# ユーザーごとの場所の版を退避できない。先に退避したインストール先の版が、元に戻っている。
+mkdir -p "$work/user-location-is-read-only/home/Library/Input Methods/Kayoiji.app/Contents"
+chmod a-w "$work/user-location-is-read-only/home/Library/Input Methods"
+run user-location-is-read-only app none
+chmod u+w "$user"
+expect "exit status" "$status" 1
+expect "the system location" "$(version "$system")" OLD-SYSTEM
+expect "leftovers in the system location" "$(find "$system" -name 'Kayoiji.app.*' | tr '\n' ' ')" ""
+
+if [[ "$failures" -gt 0 ]]; then
+  echo "$failures check(s) failed. Outputs are kept in $work" >&2
+  trap - EXIT
+  exit 1
+fi
+echo "ok"

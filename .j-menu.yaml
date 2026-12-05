@@ -1,4 +1,4 @@
 menu:
-  - title: Install locally (~/Library/Input Methods)
+  - title: Install locally (/Library/Input Methods)
     shell: ./scripts/install-macos.sh
-    help: Build Kayoiji and install it as this user's input method. An installed one is replaced and restarted.
+    help: Build Kayoiji and install it as an input method (asks for the administrator password). An installed one is replaced and restarted.

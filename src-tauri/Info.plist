@@ -42,7 +42,6 @@
 					<string>Hira</string>
 					<string>Kana</string>
 					<string>Hani</string>
-					<string>Latn</string>
 				</array>
 				<key>tsInputModeMenuIconFileKey</key>
 				<string>menu-icon-japanese.pdf</string>
@@ -72,7 +71,6 @@
 					<string>Hira</string>
 					<string>Kana</string>
 					<string>Hani</string>
-					<string>Latn</string>
 				</array>
 				<key>tsInputModeMenuIconFileKey</key>
 				<string>menu-icon.pdf</string>

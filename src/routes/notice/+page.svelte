@@ -34,5 +34,6 @@
     <p class="truncate font-medium">セキュア入力がオンで、日本語入力に切り替えられません</p>
     <p class="truncate">オンになった時に前面にあったアプリ: {app}</p>
     <p class="truncate">そのアプリでパスワード欄の外をクリックすると、戻ることがあります</p>
+    <p class="truncate">Kayoiji を /Library/Input Methods に入れ直してください</p>
   </main>
 </div>

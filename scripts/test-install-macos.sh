@@ -159,6 +159,8 @@ printf '#!/bin/sh\nwhile :; do sleep 0.2; done\n' > "${old_process}kayoiji"
 chmod +x "${old_process}kayoiji"
 "${old_process}kayoiji" 2> /dev/null &
 old_pid=$!
+# 止められた時の知らせを、テストの出力に出さない。
+disown "$old_pid"
 FAKE_OLD_PROCESS="$old_process" run from-user-location none app
 expect "the old process" "$(kill -0 "$old_pid" 2>/dev/null && echo running || echo gone)" gone
 kill "$old_pid" 2>/dev/null || true

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install-macos.sh の入れ替えの部分を、スクラッチのディレクトリと偽の道具で確かめる。
 #
-# ビルド (pnpm、cargo)、OS への登録 (swiftc が作る input-source)、プロセスの停止 (pkill)、sudo を偽物に差し替えるので、
+# ビルド (pnpm、cargo)、OS への登録 (swiftc が作る input-source)、プロセスの停止と起動 (pkill、open)、sudo を偽物に差し替えるので、
 # 入っている Kayoiji にも OS の入力ソースにも触らない。管理者の権限で置く道 (sudo) は、ここでは通らない。
 set -euo pipefail
 
@@ -27,6 +27,11 @@ exit 0
 STUB
 cat > "$work/bin/pkill" <<'STUB'
 #!/bin/sh
+exit 0
+STUB
+cat > "$work/bin/open" <<'STUB'
+#!/bin/sh
+echo "open $*" >> "$FAKE_LOG"
 exit 0
 STUB
 cat > "$work/bin/sudo" <<'STUB'
@@ -130,11 +135,15 @@ expect_result() {
   expect "sudo calls" "$(grep -c '^sudo' "$FAKE_LOG" || true)" 0
 }
 
+# 入力ソースに追加していない間は、起動しない。
 FAKE_ENABLED=0 run first-install none none
 expect_result 0 NEW none
+expect "started versions" "$(grep -c '^open ' "$FAKE_LOG" || true)" 0
 
+# 入れ替えた版は、起動しておく。置き場所を移した後は、前から動いているアプリが起動できない。
 run replace app none
 expect_result 0 NEW none
+expect "started versions" "$(grep -c '^open ' "$FAKE_LOG" || true)" 1
 
 run from-user-location none app
 expect_result 0 NEW none

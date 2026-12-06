@@ -155,6 +155,16 @@ rm -rf "$legacy_backup"
 # 止めておけば、次に入力する時に OS が新しい版を起動する。
 pkill -f "$destination/Contents/MacOS/" || true
 pkill -f "$legacy/Contents/MacOS/" || true
+if [[ -n "$was_enabled" ]]; then
+  # 置き場所を移してからログインし直すまで、前から動いているアプリは、入力メソッドが前の場所にあると覚えている。
+  # そこにはもう無いので、止めた入力メソッドを起動できず、選んでも何も打てなくなる。起動しておけば、どのアプリもつながる。
+  # 止めたプロセスが残っている間に起動すると、OS は起動済みと見て何もしない。
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    pgrep -f "$destination/Contents/MacOS/" > /dev/null || break
+    sleep 0.5
+  done
+  open -g "$destination"
+fi
 
 if [[ -z "$was_enabled" ]]; then
   echo
@@ -172,6 +182,7 @@ echo "Updated: $destination"
 if [[ "$moved_from_legacy" == yes ]]; then
   # 動いているアプリは、起動し直すまで、ユーザーごとの場所にあった時の扱い (セキュア入力の間に入力欄から外す) を続ける。
   echo "ユーザーごとの場所 ($legacy) から移した。ログインし直すと、全部のアプリで有効になる。"
+  echo "ログインし直すまでは、Kayoiji が止まると、動いているアプリからは起動できない。その時は open \"$destination\" で起動する。"
 fi
 if [[ "$enable_status" -eq 2 ]]; then
   echo "入力モードはまだ有効になっていない。ログインし直してから、もう一度インストールする。" >&2

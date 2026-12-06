@@ -160,7 +160,7 @@ if [[ -n "$was_enabled" ]]; then
   # そこにはもう無いので、止めた入力メソッドを起動できず、選んでも何も打てなくなる。起動しておけば、どのアプリもつながる。
   # 止めたプロセスが残っている間に起動すると、OS は起動済みと見て何もしない。
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    pgrep -f "$destination/Contents/MacOS/" > /dev/null || break
+    pgrep -f "$destination/Contents/MacOS/" > /dev/null || pgrep -f "$legacy/Contents/MacOS/" > /dev/null || break
     sleep 0.5
   done
   open -g "$destination"

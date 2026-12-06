@@ -25,13 +25,20 @@ cat > "$work/bin/cargo" <<'STUB'
 #!/bin/sh
 exit 0
 STUB
+# 止める相手が偽の古いプロセスなら、1 秒遅れて止める (終了に時間が掛かるプロセスの代わり)。
 cat > "$work/bin/pkill" <<'STUB'
 #!/bin/sh
+if [ -n "${FAKE_OLD_PROCESS:-}" ] && [ "$2" = "$FAKE_OLD_PROCESS" ]; then
+  (sleep 1; /usr/bin/pkill -f "$FAKE_OLD_PROCESS") > /dev/null 2>&1 &
+fi
 exit 0
 STUB
 cat > "$work/bin/open" <<'STUB'
 #!/bin/sh
 echo "open $*" >> "$FAKE_LOG"
+if [ -n "${FAKE_OLD_PROCESS:-}" ] && pgrep -f "$FAKE_OLD_PROCESS" > /dev/null; then
+  echo "started while the old process was running" >> "$FAKE_LOG"
+fi
 exit 0
 STUB
 cat > "$work/bin/sudo" <<'STUB'
@@ -145,8 +152,18 @@ run replace app none
 expect_result 0 NEW none
 expect "started versions" "$(grep -c '^open ' "$FAKE_LOG" || true)" 1
 
-run from-user-location none app
+# 止めた古い版のプロセスが消えるまで、新しい版を起動しない。ユーザーごとの場所から起動したプロセスを、古い版の代わりにする。
+old_process="$work/from-user-location/home/Library/Input Methods/Kayoiji.app/Contents/MacOS/"
+mkdir -p "$old_process"
+printf '#!/bin/sh\nwhile :; do sleep 0.2; done\n' > "${old_process}kayoiji"
+chmod +x "${old_process}kayoiji"
+"${old_process}kayoiji" 2> /dev/null &
+old_pid=$!
+FAKE_OLD_PROCESS="$old_process" run from-user-location none app
+expect "the old process" "$(kill -0 "$old_pid" 2>/dev/null && echo running || echo gone)" gone
+kill "$old_pid" 2>/dev/null || true
 expect_result 0 NEW none
+expect "starts while the old process was running" "$(grep -c '^started while' "$FAKE_LOG" || true)" 0
 
 run both-locations app app
 expect_result 0 NEW none

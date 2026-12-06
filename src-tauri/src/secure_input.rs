@@ -1,9 +1,10 @@
 //! セキュア入力 (Secure Event Input) がオンのままになっていて、日本語入力に切り替えられない間、画面に知らせを出す。
 //!
-//! セキュア入力がオンの間、OS は入力ソースを英字のキーボード配列にして、入力メソッドに切り替えさせない。
-//! パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、前面のアプリで「かな」を押しても日本語入力にならない。
-//! その間、打鍵は前面のアプリにしか届かないので、入力メソッドは「かな」が押されたことを知れない。打鍵の時ではなく、
-//! その状態の間ずっと知らせを出す。
+//! OS は、`/Library/Input Methods` にある入力メソッドだけを、セキュア入力の間も使える入力ソースとして扱う。
+//! ユーザーごとの `~/Library/Input Methods` で動いている時は、パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、
+//! フォーカスが入った入力欄から外されて英字のキーボード配列になる。「かな」を押すと入力メニューは Kayoiji になるが、
+//! 打鍵は入力欄にそのまま入り、入力メソッドには届かない。入力メソッドは「かな」が押されたことを知れないので、
+//! 打鍵の時ではなく、その状態の間ずっと知らせを出す。`/Library/Input Methods` で動いている時は、入力欄から外されないので見張らない。
 //!
 //! OS が報告するのは、セキュア入力がオンになった時に前面にあったアプリ。パスワード欄を持つアプリが自分でオンにした時は、
 //! そのアプリになる。そのアプリが今も前面なら、利用者はパスワードを打っている最中なので、知らせない。
@@ -12,6 +13,7 @@
 //! 状態を読むのも、ウインドウを触るのも、メインスレッドだけで行う。`IsSecureEventInputEnabled` はスレッドセーフではない。
 
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::thread;
@@ -32,7 +34,7 @@ const INTERVAL: Duration = Duration::from_secs(1);
 const SETTLED: u32 = 2;
 /// 知らせのウインドウの大きさと、使える領域の下端からの間隔 (論理ピクセル)。
 const WIDTH: f64 = 420.0;
-const HEIGHT: f64 = 84.0;
+const HEIGHT: f64 = 104.0;
 const MARGIN: f64 = 12.0;
 /// 知らせの角の丸み (論理ピクセル)。画面 (`src/routes/notice`) の枠の丸みと合わせる。
 const RADIUS: f64 = 12.0;
@@ -161,8 +163,19 @@ pub struct Notice {
     checking: AtomicBool,
 }
 
+/// 管理者が入れる入力メソッドの置き場所。OS は、バンドルのパスがここで始まるかで、セキュア入力の間も使える入力ソースかを決める。
+const KEPT_DURING_SECURE_INPUT: &str = "/Library/Input Methods";
+
+/// この場所の実行ファイルで動く入力メソッドが、セキュア入力の間に入力欄から外されるか。
+fn dropped_during_secure_input(executable: &Path) -> bool {
+    !executable.starts_with(KEPT_DURING_SECURE_INPUT)
+}
+
 /// 状態を見張り始める。待たずに戻る。
 pub fn watch(app: AppHandle) {
+    if std::env::current_exe().is_ok_and(|executable| !dropped_during_secure_input(&executable)) {
+        return;
+    }
     thread::spawn(move || loop {
         thread::sleep(INTERVAL);
         let notice = app.state::<Notice>();
@@ -334,6 +347,20 @@ mod tests {
         // 利用者は、そのアプリのパスワード欄にいる。
         assert_eq!(left_on(Some(100), Some(100)), None);
         assert_eq!(left_on(None, Some(200)), None);
+    }
+
+    #[test]
+    fn a_location_under_the_system_input_methods_folder_is_not_watched() {
+        let executable = Path::new("/Library/Input Methods/Kayoiji.app/Contents/MacOS/kayoiji");
+        assert!(!dropped_during_secure_input(executable));
+    }
+
+    #[test]
+    fn any_other_location_is_watched() {
+        let executable = Path::new("/Users/someone/Library/Input Methods/Kayoiji.app/Contents/MacOS/kayoiji");
+        assert!(dropped_during_secure_input(executable));
+        // 開発時に、ビルドした場所から起動した時。
+        assert!(dropped_during_secure_input(Path::new("/Users/someone/kayoiji/target/release/kayoiji")));
     }
 
     #[test]

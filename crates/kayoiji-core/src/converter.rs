@@ -720,7 +720,7 @@ impl Converter {
         }
     }
 
-    /// かな漢字変換では出ない候補。日付・時刻と、読みに一致する記号・顔文字。
+    /// かな漢字変換では出ない候補。日付・時刻、丸付き数字と、読みに一致する記号・顔文字。
     fn supplements(&self, reading: &str) -> Vec<Candidate> {
         let mut candidates: Vec<Candidate> = date_candidates(reading, (self.now)())
             .into_iter()
@@ -729,6 +729,12 @@ impl Converter {
                 learnable: false,
             })
             .collect();
+        if let Some(number) = circled_number(reading) {
+            candidates.push(Candidate {
+                surface: number.to_string(),
+                learnable: true,
+            });
+        }
         if let Some(symbols) = &self.symbols {
             if let Some(range) = symbols.lookup(reading) {
                 candidates.extend(symbols.entries(range).map(|entry| Candidate {
@@ -739,6 +745,16 @@ impl Converter {
         }
         candidates
     }
+}
+
+fn circled_number(reading: &str) -> Option<char> {
+    const CIRCLED_NUMBERS: &str = "⓪①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳㉑㉒㉓㉔㉕㉖㉗㉘㉙㉚㉛㉜㉝㉞㉟㊱㊲㊳㊴㊵㊶㊷㊸㊹㊺㊻㊼㊽㊾㊿";
+    let number = match reading.as_bytes() {
+        [digit @ b'0'..=b'9'] => digit - b'0',
+        [tens @ b'1'..=b'5', ones @ b'0'..=b'9'] => (tens - b'0') * 10 + (ones - b'0'),
+        _ => return None,
+    };
+    CIRCLED_NUMBERS.chars().nth(usize::from(number))
 }
 
 fn is_kanji(c: char) -> bool {
@@ -823,6 +839,7 @@ pub(crate) mod tests {
             ("。", "．"),
             ("かお", "(^o^)"),
             ("かお", "(^^)"),
+            ("1", "⚀"),
         ]
         .into_iter()
         .enumerate()

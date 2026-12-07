@@ -4157,6 +4157,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn japanese_mode_offers_circled_numbers_before_other_symbols() {
+        let mut simulator = simulator_with(false);
+        simulator.run("1 ");
+        assert_eq!(&simulator.engine.view().candidates[..3], ["1", "①", "⚀"]);
+
+        simulator.run("2");
+        assert_eq!(simulator.committed, "①");
+    }
+
+    #[test]
+    fn japanese_mode_offers_circled_numbers_from_zero_to_fifty() {
+        for (digits, circled) in [("0", "⓪"), ("20", "⑳"), ("21", "㉑"), ("35", "㉟"), ("36", "㊱"), ("50", "㊿")] {
+            assert_eq!(typed_in_japanese_mode(&format!("{digits}  {{enter}}")), circled);
+        }
+        for digits in ["01", "51", "123"] {
+            let mut simulator = simulator_with(false);
+            simulator.run(&format!("{digits} "));
+            assert_eq!(simulator.engine.view().candidates, [digits]);
+        }
+    }
+
+    #[test]
     fn japanese_mode_passes_keys_through_when_nothing_is_typed() {
         // Arrange
         let mut simulator = simulator_with(false);

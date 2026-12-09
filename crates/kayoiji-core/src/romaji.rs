@@ -102,6 +102,11 @@ pub struct RomajiTable {
     max_len: usize,
 }
 
+/// 打鍵をかなにした読み。末尾の `n` は「ん」にする。
+pub(crate) fn kana_reading(raw: &str) -> String {
+    RomajiTable::global().parse(raw).finalize().iter().map(|segment| segment.out.as_str()).collect()
+}
+
 impl RomajiTable {
     pub fn global() -> &'static RomajiTable {
         static TABLE: OnceLock<RomajiTable> = OnceLock::new();

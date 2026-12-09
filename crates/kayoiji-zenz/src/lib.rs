@@ -14,7 +14,7 @@ use std::path::Path;
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use kayoiji_core::converter::Conversion;
+use kayoiji_core::converter::{is_kanji, Conversion};
 use kayoiji_core::kana::to_katakana;
 use llama_cpp_2::context::params::LlamaContextParams;
 use llama_cpp_2::context::LlamaContext;
@@ -58,6 +58,13 @@ pub const REVIEW_LIMIT: usize = 10;
 /// モデルは、辞書に 1 語で入っている珍しい語を、ありふれた文字で始まる別の区切りに直してしまうことがある
 /// (「二要素認証」を「に要素認証」)。そういう変換は、辞書のコストが大きく上がる。
 pub const MAX_COST_GAP: i32 = 3000;
+/// 短い読みの同音異義語を比べる。長い文は今の読みだけでも判断できることが多く、全文の採点も重い。
+const CONTEXT_RERANK_CHARS: usize = 16;
+const CONTEXT_RERANK_CHOICES: usize = 6;
+/// 文脈が増やした対数確率を足しても、文脈つきの点数が低すぎる候補には変えない。
+const CONTEXT_GAIN_WEIGHT: f64 = 2.5;
+const CONTEXT_SCORE_GAP: f64 = 1.0;
+const CONTEXT_CHANGE_MARGIN: f64 = 0.25;
 
 /// llama.cpp を使えるようにする。`verbose` でなければ、llama.cpp のログを捨てる。
 pub fn backend(verbose: bool) -> io::Result<LlamaBackend> {
@@ -333,8 +340,8 @@ fn satisfying<'a>(conversions: &'a [Conversion], constraint: &[u8], exact: bool)
     })
 }
 
-/// 入力メソッドで使う選び方。モデルで選び直した変換 (`refine`) の辞書のコストが、辞書だけの変換より
-/// `MAX_COST_GAP` を超えて高ければ、辞書だけの変換を返す。`conversions` はコストの小さい順で、1 つ以上。
+/// 入力メソッドで使う選び方。辞書とのコスト差を抑え、短い読みは直前の文が後押しする候補も比べる。
+/// `conversions` はコストの小さい順で、1 つ以上。
 pub fn choose<'a>(
     session: &mut Session,
     context: &str,
@@ -343,7 +350,55 @@ pub fn choose<'a>(
 ) -> io::Result<&'a Conversion> {
     let prompt = session.prompt(context, reading);
     let trace = refine(session, &prompt, conversions, REVIEW_LIMIT)?;
-    Ok(guarded(conversions, trace.surface()))
+    let draft = guarded(conversions, trace.surface());
+    if context.trim().is_empty() || reading.chars().count() > CONTEXT_RERANK_CHARS {
+        return Ok(draft);
+    }
+    let max_cost = conversions[0].cost + MAX_COST_GAP;
+    let mut choices: Vec<&Conversion> = conversions.iter()
+        .take_while(|candidate| candidate.cost <= max_cost)
+        // かな表記への変更は下書きの選び直しに任せる。ここでは同音の語を見分ける。
+        .filter(|candidate| candidate.surface.chars().any(is_kanji))
+        .take(CONTEXT_RERANK_CHOICES)
+        .collect();
+    if !choices.contains(&draft) {
+        choices.push(draft);
+    }
+    if choices.len() < 2 {
+        return Ok(draft);
+    }
+
+    let mut scores: Vec<_> = choices.into_iter()
+        .map(|choice| session.score(&prompt, &choice.surface).map(|score| (choice, score)))
+        .collect::<io::Result<_>>()?;
+    let best_context_score = scores.iter().map(|(_, score)| *score).fold(f64::NEG_INFINITY, f64::max);
+    let minimum = best_context_score - CONTEXT_SCORE_GAP;
+    scores.retain(|&(choice, score)| choice == draft || score >= minimum);
+    if scores.len() < 2 {
+        return Ok(draft);
+    }
+
+    let neutral = session.prompt("", reading);
+    let mut best = draft;
+    let mut best_score = f64::NEG_INFINITY;
+    let mut draft_score = f64::NEG_INFINITY;
+    for (choice, context_score) in scores {
+        let neutral_score = session.score(&neutral, &choice.surface)?;
+        let score = contextual_score(context_score, neutral_score, choice.cost);
+        if choice == draft {
+            draft_score = score;
+        }
+        if context_score >= minimum && context_score > neutral_score && score > best_score {
+            best = choice;
+            best_score = score;
+        }
+    }
+    Ok(if best_score > draft_score + CONTEXT_CHANGE_MARGIN { best } else { draft })
+}
+
+fn contextual_score(context: f64, neutral: f64, cost: i32) -> f64 {
+    // もともと出やすい表記に埋もれないよう、直前の文で増えた対数確率も足す。
+    context + CONTEXT_GAIN_WEIGHT * (context - neutral) - f64::from(cost) / 5000.0
 }
 
 /// `surface` の変換を返す。辞書だけの変換 (先頭) よりコストが `MAX_COST_GAP` を超えて高ければ、先頭を返す。

@@ -26,7 +26,7 @@ use crate::detector::{Context, Detector, DetectorConfig, Verdict};
 use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
 use crate::learning::{Learning, Retain};
-use crate::romaji::RomajiTable;
+use crate::romaji::{kana_reading, RomajiTable};
 use crate::rules::Language;
 
 /// 訂正として覚える英単語の長さの上限。長い文を取り消した時に、文全体を単語として覚えない。
@@ -1483,7 +1483,9 @@ impl Engine {
             select_katakana(&mut segment);
             vec![segment]
         } else {
-            let converted = self.detector.converter().segments(&reading);
+            let converter = self.detector.converter();
+            let reading = converter.correct_reading(&raw, reading, |reading| !self.chosen(reading).is_empty());
+            let converted = converter.segments(&reading);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
         let converted_ends = if katakana { Vec::new() } else { segment_ends(&segments) };
@@ -2097,16 +2099,6 @@ fn continues_romaji(raw: &str, c: char) -> bool {
         '\'' => raw.ends_with('n'),
         _ => false,
     }
-}
-
-/// 打鍵をかなにした読み。末尾の `n` は「ん」にする。
-fn kana_reading(raw: &str) -> String {
-    RomajiTable::global()
-        .parse(raw)
-        .finalize()
-        .iter()
-        .map(|segment| segment.out.as_str())
-        .collect()
 }
 
 /// 文節の終わりの位置 (読みの先頭からの文字数)。
@@ -4154,6 +4146,85 @@ pub(crate) mod tests {
         assert_eq!(typed_in_japanese_mode("kyou{enter}."), "きょう。");
         assert_eq!(typed_in_japanese_mode("123"), "123");
         assert_eq!(typed_in_japanese_mode("-"), "ー");
+    }
+
+    #[test]
+    fn japanese_conversion_corrects_extra_keys() {
+        for (raw, expected) in [
+            ("yapppari", "やっぱり"),
+            ("やっっぱり", "やっぱり"),
+            ("yappaaari", "やっぱり"),
+            ("ukkkari", "うっかり"),
+            ("ikkkai", "一回"),
+            ("koooori", "氷"),
+            ("kooooriwotaberu", "氷を食べる"),
+            ("kooooriwotaberu,kooooriwotaberu", "氷を食べる、氷を食べる"),
+            ("akaai", "赤い"),
+            ("hiraqgana", "ひらがな"),
+            ("hiraqgana,korehaqdesu", "ひらがな、これはqです"),
+            ("hiraqgana,korehaqdesu,hiraqgana", "ひらがな、これはqです、ひらがな"),
+            ("yapppari,korehaqdesu", "やっぱり、これはqです"),
+        ] {
+            assert_eq!(typed_in_japanese_mode(&format!("{raw} {{enter}}")), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn japanese_conversion_keeps_known_readings_and_literal_text() {
+        assert_eq!(typed_in_japanese_mode("kiite {enter}"), "聞いて");
+        assert_eq!(typed_in_japanese_mode("toriiru {enter}"), "鳥いる");
+        assert_eq!(typed_in_japanese_mode("korenee {enter}"), "これねえ");
+        assert_eq!(typed_in_japanese_mode("korehaqdesu {enter}"), "これはqです");
+        assert_eq!(typed_in_japanese_mode("kyouhaAaa {enter}"), "今日はAaa");
+        assert_eq!(typed_in_japanese_mode("あっっ {enter}"), "あっっ");
+        assert_eq!(typed_in_japanese_mode("あっっそうだ {enter}"), "あっっそうだ");
+        assert_eq!(typed_in_japanese_mode("やあっっそうだ {enter}"), "やあっっそうだ");
+        assert_eq!(typed_in_japanese_mode("uwaltultusugoi {enter}"), "うわっっすごい");
+        assert_eq!(typed_in_japanese_mode("neee {enter}"), "ねええ");
+        assert_eq!(typed_in_japanese_mode("neee! {enter}"), "ねええ!");
+        assert_eq!(typed_in_japanese_mode("haaa {enter}"), "はああ");
+    }
+
+    #[test]
+    fn a_picked_candidate_protects_its_reading_from_typos() {
+        let mut simulator = simulator_with(false);
+        simulator.engine.learning.record_pick("や", "矢").unwrap();
+
+        simulator.run("yapppari {enter}");
+
+        assert_eq!(simulator.committed, "矢っっぱり");
+    }
+
+    #[test]
+    fn a_correction_cannot_move_a_picked_candidate_to_another_position() {
+        let mut simulator = simulator_with(false);
+        let uncorrected = simulator.engine.detector.converter().segments("ひらqがな、ひらあq");
+        assert_eq!(uncorrected[0].reading, "ひらq");
+        simulator.engine.learning.record_pick("ひらq", "ヒラq").unwrap();
+
+        simulator.run("hiraqgana,hiraaq ");
+
+        assert!(simulator.text.starts_with("ヒラq"), "{}", simulator.text);
+    }
+
+    #[test]
+    fn a_picked_candidate_can_stay_between_two_corrections() {
+        let mut simulator = simulator_with(false);
+        simulator.engine.learning.record_pick("きょう、", "京、").unwrap();
+
+        simulator.run("hiraqgana,kyou,hiraqgana {enter}");
+
+        assert_eq!(simulator.committed, "ひらがな、京、ひらがな");
+    }
+
+    #[test]
+    fn backing_out_of_a_correction_restores_the_original_input() {
+        let mut simulator = simulator_with(false);
+        simulator.run("yapppari ");
+        assert_eq!(simulator.text, "やっぱり");
+
+        simulator.run("{esc}{enter}");
+        assert_eq!(simulator.committed, "やっっぱり");
     }
 
     #[test]

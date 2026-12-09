@@ -10,7 +10,7 @@ use kayoiji_core::converter::{Conversion, Converter};
 use kayoiji_core::dict::Dictionary;
 use kayoiji_core::kana::to_hiragana;
 use kayoiji_core::resources::DICTIONARY_FILE;
-use kayoiji_zenz::{backend, choose, load_model, refine, End, Prompt, Session, MAX_COST_GAP};
+use kayoiji_zenz::{backend, choose, load_model, refine, End, Prompt, Session, MAX_COST_GAP, REVIEW_LIMIT};
 use serde::Deserialize;
 
 /// 辞書のコストとモデルの対数確率を足し合わせる時の、コストの単位。重み 1 は、コスト 500 を対数確率 1 と同じに扱う。
@@ -138,7 +138,7 @@ fn show(
         }
     );
     println!(
-        "input method      {}  (reviews, but a choice that costs more than +{MAX_COST_GAP} is not used)",
+        "input method      {}  (with contextual rescoring and a cost limit of +{MAX_COST_GAP})",
         choose(session, context, &reading, &conversions)?.surface
     );
     session.forget();
@@ -281,6 +281,10 @@ fn evaluate(
     let mut listed = 0;
     let mut one_review = Tally::default();
     let mut reviews = Tally::default();
+    let mut input_method = Tally::default();
+    let mut before_context = 0;
+    let mut after_context = 0;
+    let mut with_context = 0;
     let mut reranked = Tally::default();
     let mut alone = Tally::default();
     let mut ends = [0; 3];
@@ -303,11 +307,23 @@ fn evaluate(
             continue;
         };
         let prompt = session.prompt(&item.context, &item.reading);
+        let has_context = !item.context.trim().is_empty();
         let top = &conversions[..options.rerank.min(conversions.len())];
         // 文ごとに、前の文の計算が残っていない状態から測る。
         let measured = (|| -> io::Result<_> {
             session.forget();
             let trace = refine(session, &prompt, &conversions, options.limit)?;
+            // 再採点の効果だけを比べる時は、現在の入力メソッドと同じ回数で下書きを選ぶ。
+            let reference = if has_context && options.limit < REVIEW_LIMIT {
+                session.forget();
+                Some(refine(session, &prompt, &conversions, REVIEW_LIMIT)?)
+            } else {
+                None
+            };
+            session.forget();
+            let started = Instant::now();
+            let chosen = choose(session, &item.context, &item.reading, &conversions)?;
+            let choice_time = started.elapsed();
             session.forget();
             let started = Instant::now();
             let scores = scores(session, &prompt, top)?;
@@ -315,9 +331,9 @@ fn evaluate(
             session.forget();
             let started = Instant::now();
             let generated = session.generate(&prompt, item.reading.chars().count() + 8)?;
-            Ok((trace, scores, rerank_time, generated, started.elapsed()))
+            Ok((trace, reference, chosen, choice_time, scores, rerank_time, generated, started.elapsed()))
         })();
-        let (trace, scores, rerank_time, generated, generate_time) = match measured {
+        let (trace, reference, chosen, choice_time, scores, rerank_time, generated, generate_time) = match measured {
             Ok(measured) => measured,
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 too_long += 1;
@@ -339,11 +355,24 @@ fn evaluate(
         one_review.add(item, surface, dictionary_time + *time);
         let (surface, time) = trace.at(options.limit);
         let model_correct = reviews.add(item, surface, dictionary_time + *time);
-        let cost = conversions
+        let cost_of = |surface: &str| conversions
             .iter()
-            .find(|conversion| conversion.surface == *surface)
+            .find(|conversion| conversion.surface == surface)
             .map_or(first.cost, |conversion| conversion.cost);
+        let cost = cost_of(surface);
         gaps.push((cost - first.cost, dictionary_correct, model_correct));
+        let choice_correct = input_method.add(item, &chosen.surface, dictionary_time + choice_time);
+        if has_context {
+            with_context += 1;
+            let (reviewed, _) = reference.as_ref().unwrap_or(&trace).at(REVIEW_LIMIT);
+            let old_correct = if cost_of(reviewed) - first.cost > MAX_COST_GAP {
+                dictionary_correct
+            } else {
+                item.is_expected(reviewed)
+            };
+            before_context += usize::from(old_correct);
+            after_context += usize::from(choice_correct);
+        }
         if *surface != first.surface {
             disagreements.push((
                 dictionary_correct,
@@ -389,6 +418,12 @@ fn evaluate(
     dictionary.print(&format!("dictionary only (top {})", options.candidates));
     one_review.print("model reviews the draft once");
     reviews.print(&format!("model reviews up to {} times", options.limit));
+    input_method.print("input method");
+    if with_context > 0 {
+        println!(
+            "  on {with_context} readings with left context: review only {before_context}, input method {after_context}"
+        );
+    }
     reranked.print(&format!("model reranks the top {}", options.rerank));
     alone.print("model alone (no dictionary)");
     println!(
@@ -421,7 +456,7 @@ fn evaluate(
             format!("+{limit}")
         };
         let used = if limit == MAX_COST_GAP {
-            " (the input method uses this)"
+            " (the input method's cost limit)"
         } else {
             ""
         };

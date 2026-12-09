@@ -74,4 +74,21 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
     assert_eq!(converting.expect("replaced").preedit, "彼は機関に所属している");
     assert_eq!(after.ask, None);
     assert_eq!(after.output, None);
+
+    simulator.engine.set_advised(true);
+    for (context, expected) in [("ハロウィーンでは", "飴を"), ("天気予報では", "雨を")] {
+        simulator.run("{enter}amewo");
+        let ask = suggestions.after_key(&mut simulator.engine, context, 0, 0).ask.expect("asked with context");
+        chooser.request(ask.id, &ask.reading, &ask.context, &ask.conversions);
+        let event = events.recv_timeout(Duration::from_secs(30)).expect("an answer with context");
+        let Event::Chosen { id, surface } = event else {
+            panic!("unexpected {event:?}");
+        };
+        assert_eq!(id, ask.id);
+        assert_eq!(surface, expected);
+        suggestions.answered(&mut simulator.engine, id, &surface, 0);
+        simulator.press(Key::Space);
+        suggestions.replace_at_start(&mut simulator.engine, context);
+        assert_eq!(simulator.engine.preedit(), expected);
+    }
 }

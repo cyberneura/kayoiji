@@ -6,6 +6,7 @@
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use chrono::{Local, NaiveDateTime};
@@ -14,6 +15,7 @@ use crate::dates::date_candidates;
 use crate::dict::Dictionary;
 use crate::emoji::Emoji;
 use crate::kana::{is_kana, to_katakana};
+use crate::typo;
 
 /// 文頭・文末の文脈 ID (Mozc の `BOS/EOS`)。
 const BOUNDARY_ID: u16 = 0;
@@ -21,6 +23,8 @@ const BOUNDARY_ID: u16 = 0;
 const UNKNOWN_KANA_COST: i32 = 12000;
 /// かな以外 (英数字・記号) の連続をそのまま通すコスト。
 const LITERAL_RUN_COST: i32 = 3000;
+/// 母音の打ちすぎを直すために、辞書で引けた語の一部を変える時の追加コスト。
+const PARTIAL_WORD_EDIT_COST: i32 = 3000;
 /// 最良経路からこのコスト以上離れた経路は候補にしない。
 const NBEST_COST_WINDOW: i32 = 9000;
 /// N-best 探索で取り出す経路の上限。長い読みで探索が終わらなくなるのを防ぐ。
@@ -359,6 +363,10 @@ impl<'a> Lattice<'a> {
         path.iter().map(|&index| self.surface(&self.nodes[index])).collect()
     }
 
+    fn unknown_kana(&self, path: &[usize]) -> usize {
+        path.iter().filter(|&&index| self.nodes[index].is_unknown_kana()).count()
+    }
+
     /// 経路を文節に区切り、文節ごとの読みと表記を返す。
     fn bunsetsu(&self, path: &[usize]) -> Vec<(String, String)> {
         let mut segments: Vec<(String, String)> = Vec::new();
@@ -373,6 +381,24 @@ impl<'a> Lattice<'a> {
             }
         }
         segments
+    }
+
+    fn readings_with_positions(&self, path: &[usize]) -> impl Iterator<Item = (usize, String)> {
+        self.bunsetsu(path).into_iter().scan(0, |position, (reading, _)| {
+            let start = *position;
+            *position += reading.chars().count();
+            Some((start, reading))
+        })
+    }
+}
+
+impl Node {
+    fn is_unknown_kana(&self) -> bool {
+        matches!(self.surface, Surface::Literal) && self.cost == UNKNOWN_KANA_COST
+    }
+
+    fn overlaps(&self, range: &Range<usize>) -> bool {
+        self.begin < range.end && range.start < self.end
     }
 }
 
@@ -629,6 +655,99 @@ impl Converter {
         Lattice::build(&self.dictionary, None, reading, true).open_cost()
     }
 
+    /// 元の読みより、打鍵を直すコストを足しても辞書で自然に読める時だけ補正する。
+    pub(crate) fn correct_reading(&self, raw: &str, original: String, is_chosen: impl Fn(&str) -> bool) -> String {
+        let alternatives = typo::alternatives(raw, &original);
+        if alternatives.is_empty() || is_chosen(&original) {
+            return original;
+        }
+        let known = self.dictionary.lookup(&original).is_some() || self.phrases.words.contains_key(&original);
+        if known && alternatives.iter().all(|alternative| !alternative.vowel_edits.is_empty()) {
+            return original;
+        }
+        let original_lattice = Lattice::build(&self.dictionary, Some(&self.phrases), &original, false);
+        let Some((mut best_cost, path)) = original_lattice.nbest(1).pop() else {
+            return original;
+        };
+        let protected: Vec<_> = original_lattice.readings_with_positions(&path)
+            .filter(|(_, reading)| is_chosen(reading)).collect();
+        let original_unknown = original_lattice.unknown_kana(&path);
+        let mut best = None;
+        'alternatives: for alternative in &alternatives {
+            let mut correction_cost = alternative.cost;
+            for edit in &alternative.vowel_edits {
+                if known {
+                    continue 'alternatives;
+                }
+                let nodes = || path.iter().map(|&index| &original_lattice.nodes[index]);
+                // 「ない」の `ai` など、違う母音が 2 つ続くのは普通。読みが辞書に無い所だけを直す。
+                if edit.mixed_pair && !edit.ranges.iter().any(|range| {
+                    nodes().any(|node| node.is_unknown_kana() && node.overlaps(range))
+                }) {
+                    continue 'alternatives;
+                }
+                let cuts_word = edit.ranges.iter().all(|range| nodes().any(|node| {
+                    !matches!(node.surface, Surface::Literal) && node.overlaps(range)
+                        && (node.begin < range.start || range.end < node.end)
+                }));
+                if cuts_word {
+                    // 「鳥いる」の「い」のように、普通の母音 2 つなら、辞書で引けた語を分断しない。
+                    if edit.run_length == 2 {
+                        continue 'alternatives;
+                    }
+                    if self.dictionary.lookup(&alternative.reading).is_none() {
+                        correction_cost += PARTIAL_WORD_EDIT_COST;
+                    }
+                }
+            }
+            let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), &alternative.reading, false);
+            let Some((cost, path)) = lattice.nbest(1).pop() else {
+                continue;
+            };
+            let cost = cost + correction_cost;
+            if cost >= best_cost || lattice.unknown_kana(&path) > original_unknown {
+                continue;
+            }
+            if !alternative.joins.iter().all(|&join| path.iter().any(|&index| {
+                let node = &lattice.nodes[index];
+                !matches!(node.surface, Surface::Literal) && node.begin < join && join < node.end
+            })) {
+                continue;
+            }
+            if !protected.is_empty() {
+                let positions: Vec<_> = lattice.readings_with_positions(&path).collect();
+                let shift = alternative.reading.chars().count() as isize - original.chars().count() as isize;
+                // 同じ読みが他の位置にあっても、選ばれた文節を残したことにはならない。
+                let keeps_choices = typo::changed_ranges(&original, &alternative.reading).iter().any(|edited| {
+                    protected.iter().all(|(start, reading)| {
+                        let position = if start + reading.chars().count() <= edited.start {
+                            Some(*start)
+                        } else if *start >= edited.end {
+                            start.checked_add_signed(shift)
+                        } else {
+                            None
+                        };
+                        positions.iter().any(|(start, candidate)| Some(*start) == position && candidate == reading)
+                    })
+                });
+                let keeps_choices = keeps_choices || typo::deletion_alignments(&original, &alternative.reading)
+                    .any(|alignment| protected.iter().all(|(start, reading)| {
+                        let length = reading.chars().count();
+                        positions.iter().any(|(position, candidate)| {
+                            candidate == reading && alignment[*position..position + length].iter().copied()
+                                .eq(*start..start + length)
+                        })
+                    }));
+                if !keeps_choices {
+                    continue;
+                }
+            }
+            best_cost = cost;
+            best = Some(&alternative.reading);
+        }
+        best.cloned().unwrap_or(original)
+    }
+
     /// 読みを変換して、文節に区切る。
     pub fn segments(&self, reading: &str) -> Vec<Segment> {
         if reading.is_empty() {
@@ -757,7 +876,7 @@ fn circled_number(reading: &str) -> Option<char> {
     CIRCLED_NUMBERS.chars().nth(usize::from(number))
 }
 
-fn is_kanji(c: char) -> bool {
+pub fn is_kanji(c: char) -> bool {
     matches!(c, '々' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}')
 }
 
@@ -823,6 +942,23 @@ pub(crate) mod tests {
             ("ぽめ", 1, 1, 4000, "穂芽"),
             ("ゆび", 1, 1, 4200, "指"),
             ("いま", 1, 1, 3500, "今"),
+            ("やっぱり", 1, 1, 3000, "やっぱり"),
+            ("ひらがな", 1, 1, 3500, "ひらがな"),
+            ("ひら", 1, 1, 3500, "平"),
+            ("がな", 1, 1, 5000, "がな"),
+            ("こおり", 1, 1, 3600, "氷"),
+            ("こり", 1, 1, 3600, "凝り"),
+            ("きいて", 3, 3, 6500, "聞いて"),
+            ("きて", 3, 3, 3500, "来て"),
+            ("あかい", 1, 1, 3500, "赤い"),
+            ("とり", 1, 1, 3200, "鳥"),
+            ("いる", 3, 3, 3500, "いる"),
+            ("とりる", 1, 1, 3400, "トリル"),
+            ("ねえ", 2, 2, 5000, "ねえ"),
+            ("ね", 2, 2, 1000, "ね"),
+            ("うっかり", 1, 1, 3200, "うっかり"),
+            ("いっかい", 1, 1, 3500, "一回"),
+            ("すごい", 1, 1, 3500, "すごい"),
         ] {
             builder.add(reading, lid, rid, cost, surface);
         }

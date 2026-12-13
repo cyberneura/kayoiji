@@ -1,6 +1,5 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
-  import { listen } from '@tauri-apps/api/event';
   import { onMount } from 'svelte';
   import EmojiGrid from '$lib/EmojiGrid.svelte';
   import {
@@ -13,19 +12,14 @@
     type PadOutput,
     type PadText
   } from '$lib/pad';
-  import { suggestion, type Review, type Spelling, type View } from '$lib/types';
+  import type { View } from '$lib/types';
 
   interface PadResponse extends PadOutput {
     view: View;
-    timeout_ms: number | null;
   }
-
-  /** 自動切り替えの設定を覚えておく localStorage のキー。 */
-  const AUTO_SWITCH_KEY = 'kayoiji-pad-auto-switch';
 
   const idle: View = {
     input_mode: 'japanese',
-    forced: false,
     mode: 'direct',
     reading: '',
     candidates: [],
@@ -35,104 +29,37 @@
     emoji: null,
     segments: [],
     focus: null,
-    narrowing: null
+    narrowing: null,
+    live: []
   };
 
   let textarea = $state<HTMLTextAreaElement>();
   let text: PadText = { before: '', preedit: '', after: '' };
   let focus: [number, number] | null = null;
+  let caret: number | null = null;
   let view = $state<View>(idle);
   let systemInputMethod = $state(false);
-  let autoSwitch = $state(false);
   let copied = $state(false);
   // 打鍵は届いた順に処理する。エンジンの応答を待つ間に次の打鍵が来ても、順序を入れ替えない。
   let queue: Promise<unknown> = Promise.resolve();
-  let timer: ReturnType<typeof setTimeout> | undefined;
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** 打鍵がこの時間 (ミリ秒) 止まったら、綴りの訂正候補を作り、言語モデルに訂正文と訳を頼む。 */
-  const CHECK_DELAY_MS = 500;
-  let spelling = $state<Spelling | null>(null);
-  let review = $state<Review | null>(null);
-  let reviewError = $state('');
-  // 最後に頼んだ依頼の番号。打鍵が進んだ後に届いた、前の英文への答えを捨てる。
-  let reviewId = 0;
-  let reviewTimer: ReturnType<typeof setTimeout> | undefined;
-  const correction = $derived(suggestion(spelling, review));
-
-  /** 英文チェックで受け取っている英文が変わったら、綴りを調べ直し、訂正文と訳を頼み直す。 */
-  function refreshCheck() {
-    clearTimeout(reviewTimer);
-    // 前の英文に対する結果は、ここで消す。残すと、新しい結果が届くまでの間に押した Tab が、
-    // 前の英文の訂正案で今の英文を置き換える。
-    spelling = null;
-    review = null;
-    reviewError = '';
-    reviewId += 1;
-    const text = view.mode === 'checking' ? view.reading : '';
-    if (!text.trim()) return;
-    const id = reviewId;
-    const check = async (lookup: boolean) => {
-      const result = await invoke<Spelling>('pad_spelling', { text, lookup });
-      if (id === reviewId) spelling = result;
-      return result;
-    };
-    // 打鍵のたびには、すでに調べた単語の訂正候補だけを付ける。新しい候補を作るのは時間がかかる。
-    check(false).catch((cause) => console.error(cause));
-    reviewTimer = setTimeout(() => {
-      invoke('pad_review', { id, text }).catch((cause) => {
-        if (id === reviewId) reviewError = String(cause);
-      });
-      // 言語モデルが使えなくても、綴りの訂正候補は最後まで作る。
-      const completeSpelling = async () => {
-        while (id === reviewId && (await check(true)).pending);
-      };
-      completeSpelling().catch((cause) => console.error(cause));
-    }, CHECK_DELAY_MS);
-  }
-
-  /**
-   * 英文チェックで受け取っている英文を、訂正案に置き換える。訂正案は、先に押したキーの処理が
-   * 終わってから読む。押した時点の訂正案を使うと、その後に処理される打鍵を消してしまう。
-   */
-  function applyCorrection() {
-    enqueue(async () => {
-      const text = correction;
-      if (!text || view.mode !== 'checking') return;
-      receive(await invoke<PadResponse>('pad_replace_english', { text }), null);
-    });
-  }
-
-  const modeLabel = $derived(
-    systemInputMethod
-      ? 'OS'
-      : view.input_mode === 'direct'
-        ? 'A'
-        : view.input_mode === 'english'
-          ? '英文'
-          : view.input_mode === 'japanese' || view.forced
-          ? 'あ'
-          : '自動'
-  );
+  const modeLabel = $derived(systemInputMethod ? 'OS' : view.input_mode === 'direct' ? 'A' : 'あ');
   const modeTitle = $derived(
     systemInputMethod
       ? 'OS の入力メソッドで入力しています。内蔵のエンジンを試す時は、入力ソースを英字にしてください。'
-      : view.input_mode === 'english'
-        ? '英文チェック。Enter で確定、Esc で取り消し。何も打っていない時の Esc か「英数」で直接入力にします。'
-        : view.input_mode === 'direct'
-        ? `直接入力。「かな」を続けて 2 度押すと英文チェック。クリックか「かな」で${autoSwitch ? '自動切り替え' : '日本語入力'}に戻します。`
-        : view.input_mode === 'japanese'
-          ? '日本語入力。クリックか「英数」で直接入力にします。'
-          : view.forced
-            ? '次の入力を日本語として始めます。'
-            : '自動切り替え。クリックか「英数」で直接入力にします。'
+      : view.input_mode === 'direct'
+        ? '直接入力。クリックか「かな」で日本語入力に戻します。'
+        : '日本語入力。「かな」は、入力中なら文節の区切り、変換中なら文節の打ち直し、何も入力していない時に続けて 2 度押すと、かよいじメニュー。クリックか「英数」で直接入力にします。'
   );
+  /** 文節を打ち直している間の、前後の文節を含む表示。 */
+  const reentry = $derived(view.mode === 'composing' && view.segments.length > 0);
 
   function render() {
     if (!textarea) return;
     textarea.value = text.before + text.preedit + text.after;
     // 未確定文字列は選択範囲として見せる。変換中は、候補を選んでいる文節だけを選択する。
-    const [start, end] = preeditSelection(text, focus);
+    const [start, end] = preeditSelection(text, focus, caret);
     textarea.setSelectionRange(start, end);
   }
 
@@ -159,18 +86,9 @@
     }
     text = applyOutput(text, response, key);
     focus = response.focus;
+    caret = response.caret;
     view = response.view;
     render();
-    scheduleTimeout(response.timeout_ms);
-    refreshCheck();
-  }
-
-  function scheduleTimeout(timeoutMs: number | null) {
-    clearTimeout(timer);
-    if (timeoutMs === null) return;
-    timer = setTimeout(() => {
-      enqueue(async () => receive(await invoke<PadResponse>('pad_timeout'), null));
-    }, timeoutMs + 1);
   }
 
   function send(key: PadKey) {
@@ -185,24 +103,24 @@
    * `reason` は、きっかけになった操作。意図しない確定の原因を調べるために記録する。
    */
   function release(reason: string) {
-    clearTimeout(timer);
     enqueue(async () => {
-      text = commitPreedit(text);
+      const reset = await invoke<{ committed: string; view: View }>('pad_reset', { reason });
+      text = commitPreedit(text, reset.committed);
       focus = null;
-      view = await invoke<View>('pad_reset', { reason });
-      refreshCheck();
+      caret = null;
+      view = reset.view;
     });
   }
 
   function onkeydown(event: KeyboardEvent) {
     // OS の入力メソッドが有効な間は、入力を OS に任せる。
     if (systemInputMethod || event.isComposing || event.key === 'Process') return;
-    if (event.key === 'Tab' && view.mode === 'checking' && correction) {
+    // 押し続けた「かな」は数えない。数えると、2 度押しになってかよいじメニューが出て、項目が進み続ける。
+    if (event.repeat && (event.code === 'Convert' || event.code === 'Lang1')) {
       event.preventDefault();
-      applyCorrection();
       return;
     }
-    const key = keyFromEvent(event, view.mode, view.reading);
+    const key = keyFromEvent(event, view.mode);
     if (!key) {
       // 修飾キーだけの打鍵では、入力を区切らない。
       if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(event.key)) {
@@ -236,37 +154,6 @@
     textarea?.focus();
   }
 
-  function setAutoSwitch(enabled: boolean) {
-    enqueue(async () => {
-      // 表示と保存は、エンジンが切り替わってから変える。呼び出しが失敗した時に、表示だけが
-      // 変わったままにならないようにする。
-      const response = await invoke<PadResponse>('pad_set_auto_switch', { enabled });
-      autoSwitch = enabled;
-      try {
-        localStorage.setItem(AUTO_SWITCH_KEY, enabled ? '1' : '0');
-      } catch {
-        // 保存できない環境 (プライベートウインドウなど) では、次の起動で既定に戻るだけ。
-      }
-      if (text.preedit) {
-        receive(response, null);
-        return;
-      }
-      // 確定する文字列が無い時は、テキストエリアを描き直さない。描き直すと、利用者がクリックで
-      // 動かしたカーソルや選択範囲が、こちらが覚えている位置に戻ってしまう。
-      view = response.view;
-      scheduleTimeout(response.timeout_ms);
-    });
-    textarea?.focus();
-  }
-
-  function savedAutoSwitch(): boolean {
-    try {
-      return localStorage.getItem(AUTO_SWITCH_KEY) === '1';
-    } catch {
-      return false;
-    }
-  }
-
   async function copy() {
     await navigator.clipboard.writeText(textarea?.value ?? '');
     copied = true;
@@ -277,23 +164,10 @@
     refreshInputSource();
     // 画面を読み込み直した時に、エンジンに前の入力の状態が残らないようにする。
     release('page load');
-    setAutoSwitch(savedAutoSwitch());
     window.addEventListener('focus', refreshInputSource);
-    const unlisten = [
-      listen<Review>('english-review', (event) => {
-        if (event.payload.id === reviewId) {
-          review = event.payload;
-          reviewError = '';
-        }
-      }),
-      listen<number>('english-review-failed', (event) => {
-        if (event.payload === reviewId && !review) reviewError = '訂正文を作れませんでした';
-      })
-    ];
     textarea?.focus();
     return () => {
       window.removeEventListener('focus', refreshInputSource);
-      for (const stop of unlisten) stop.then((stop) => stop());
     };
   });
 </script>
@@ -338,60 +212,44 @@
         </ol>
       {:else if view.mode === 'emoji'}
         <EmojiGrid {view} />
-      {:else if view.mode === 'checking' && view.reading.trim()}
-        <dl data-annotate="panel-english-check" class="flex flex-col gap-1 text-xs">
-          {#if spelling && spelling.misspellings.length > 0}
-            <div class="flex gap-2">
-              <dt class="w-10 shrink-0 text-gray-500 dark:text-gray-400">綴り</dt>
-              <dd class="flex flex-wrap gap-x-3 gap-y-1">
-                {#each spelling.misspellings as misspelling}
-                  <span>
-                    <span class="text-red-600 line-through dark:text-red-400">{misspelling.word}</span>
-                    {misspelling.guesses.length > 0 ? misspelling.guesses.join(' / ') : '候補なし'}
-                  </span>
-                {/each}
-              </dd>
-            </div>
-          {/if}
-          <div class="flex gap-2">
-            <dt class="w-10 shrink-0 text-gray-500 dark:text-gray-400">英文</dt>
-            <dd>
-              {#if reviewError}
-                <span class="text-gray-500 dark:text-gray-400">{reviewError}</span>
-              {:else if !review}
-                <span class="text-gray-500 dark:text-gray-400">…</span>
-              {:else if review.unchanged}
-                自然な英語です
-              {:else}
-                {review.corrected}
-              {/if}
-            </dd>
-          </div>
-          {#if review}
-            <div class="flex gap-2">
-              <dt class="w-10 shrink-0 text-gray-500 dark:text-gray-400">訳</dt>
-              <dd>{review.translation}</dd>
-            </div>
-          {/if}
-          {#if correction}
-            <p class="text-gray-500 dark:text-gray-400">Tab で訂正案に置き換える / Enter でこのまま確定</p>
-          {/if}
-        </dl>
+      {:else if view.mode === 'menu'}
+        <ol data-annotate="panel-kayoiji-menu" class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {#each view.candidates as candidate, index}
+            <li
+              class="flex items-center gap-1 rounded px-1.5 py-0.5 {index === view.selected
+                ? 'bg-indigo-600 text-white'
+                : ''}"
+            >
+              <span class="text-xs opacity-60">{index + 1}</span>
+              <span>{candidate}</span>
+            </li>
+          {:else}
+            <li class="text-gray-500 dark:text-gray-400">取り消した入力はありません</li>
+          {/each}
+          <li class="text-xs text-gray-500 dark:text-gray-400">
+            {view.candidates.length > 0 ? 'Enter 確定  Esc 閉じる' : 'Esc 閉じる'}
+          </li>
+        </ol>
+      {:else if reentry}
+        <ol data-annotate="panel-clause-reentry" class="flex flex-wrap items-center gap-x-1 gap-y-1">
+          {#each view.segments as segment, index}
+            <li class="rounded px-1.5 py-0.5 {index === view.focus ? 'bg-indigo-600 text-white' : ''}">
+              <!-- 打ち直す文節のかなを全部消しても、どの文節かが見えるようにする。 -->
+              {segment || '\u00a0'}
+            </li>
+          {/each}
+          <li class="ml-2 text-xs text-gray-500 dark:text-gray-400">Space 変換し直す / Esc 戻る</li>
+        </ol>
+      {:else if view.mode === 'composing' && view.live.length > 0}
+        <ol data-annotate="panel-live-conversion" class="flex flex-wrap items-center gap-y-1">
+          {#each view.live as clause, index}
+            <li class="px-1.5 {index > 0 ? 'border-l border-gray-300 dark:border-gray-600' : ''}">{clause}</li>
+          {/each}
+        </ol>
       {:else}
         <p class="text-xs text-gray-500 dark:text-gray-400">{modeTitle}</p>
       {/if}
     </div>
-    <button
-      data-annotate="button-auto-switch"
-      class="flex h-7 shrink-0 items-center rounded border px-2 text-xs {autoSwitch
-        ? 'border-indigo-600 bg-indigo-600 text-white'
-        : 'border-gray-300 hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800'}"
-      title="英語と日本語を自動で切り替える"
-      aria-pressed={autoSwitch}
-      onclick={() => setAutoSwitch(!autoSwitch)}
-    >
-      自動切り替え
-    </button>
     <button
       data-annotate="button-mode"
       class="flex h-7 min-w-9 shrink-0 items-center justify-center rounded border border-gray-300 px-2 text-xs font-medium hover:bg-gray-100 dark:border-gray-600 dark:hover:bg-gray-800"

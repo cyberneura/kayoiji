@@ -17,7 +17,6 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 tauri = { version = "2", features = [] }
 kayoiji-core.workspace = true
-kayoiji-check.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

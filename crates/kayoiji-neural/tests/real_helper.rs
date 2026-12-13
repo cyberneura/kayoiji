@@ -17,7 +17,6 @@ use std::time::Duration;
 use kayoiji_core::engine::{EngineConfig, Key};
 use kayoiji_core::learning::Learning;
 use kayoiji_core::resources::open_engine;
-use kayoiji_core::rules::RuleSet;
 use kayoiji_core::simulate::Simulator;
 use kayoiji_core::suggest::Suggestions;
 use kayoiji_neural::chooser::{Chooser, Event};
@@ -32,7 +31,6 @@ fn the_model_s_choice_replaces_the_dictionary_conversion() {
     // Arrange
     let engine = open_engine(
         &path("KAYOIJI_DATA_DIR"),
-        RuleSet::standard(),
         Learning::in_memory(),
         EngineConfig::default(),
     )

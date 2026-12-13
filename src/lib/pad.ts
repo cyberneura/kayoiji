@@ -23,18 +23,18 @@ export type PadKey =
   | { type: 'shift_right' }
   | { type: 'henkan' }
   | { type: 'muhenkan' }
-  | { type: 'force_japanese' }
   | { type: 'force_english' }
   | { type: 'katakana' };
 
-/** エンジンの出力。`delete_before`、`commit`、`preedit` の順に適用する。 */
+/** エンジンの出力。`commit`、`preedit` の順に適用する。 */
 export interface PadOutput {
   consumed: boolean;
-  delete_before: number;
   commit: string;
   preedit: string;
-  /** 未確定文字列の中で、候補を選んでいる文節の範囲 (先頭からの文字数と長さ)。 */
+  /** 未確定文字列の中で、候補を選んでいる (または打ち直している) 文節の範囲 (先頭からの文字数と長さ)。 */
   focus: [number, number] | null;
+  /** 未確定文字列の中の、キャレットの位置 (先頭からの文字数)。文節を打ち直している間だけ入る。 */
+  caret: number | null;
 }
 
 export interface KeyInfo {
@@ -52,17 +52,14 @@ export interface KeyInfo {
  * キーボードイベントをエンジンのキーに読み替える。
  * カーソル移動やショートカットなど、エンジンに渡さないキーは null を返す。
  */
-export function keyFromEvent(event: KeyInfo, mode: Mode, reading = ''): PadKey | null {
-  // 英文チェックでも、英文が空の間はエンジンが矢印キーを入力先に通すので、カーソル移動にする。
-  const movesCaret = mode === 'direct' || (mode === 'checking' && !reading);
-  // 「変換」「かな」と「無変換」「英数」。
+export function keyFromEvent(event: KeyInfo, mode: Mode): PadKey | null {
+  const movesCaret = mode === 'direct';
+  // 「変換」「かな」と「無変換」「英数」。修飾キーより先に見て、どの状態でもエンジンに渡す。
   if (event.code === 'Convert' || event.code === 'Lang1') return { type: 'henkan' };
   if (event.code === 'NonConvert' || event.code === 'Lang2') return { type: 'muhenkan' };
   if (event.metaKey || event.altKey) return null;
   if (event.ctrlKey) {
     switch (event.key) {
-      case 'j':
-        return { type: 'force_japanese' };
       case ';':
         return { type: 'force_english' };
       case 'k':
@@ -82,7 +79,7 @@ export function keyFromEvent(event: KeyInfo, mode: Mode, reading = ''): PadKey |
       return { type: 'escape' };
     case 'Tab':
       return { type: 'tab' };
-    // 矢印キーは、日本語の入力中と、英文チェックで英文がある間はエンジンに渡す。それ以外はカーソル移動。
+    // 矢印キーは、入力中・変換中・メニューを出している間はエンジンに渡す。それ以外はカーソル移動。
     case 'ArrowUp':
       return movesCaret ? null : { type: 'up' };
     case 'ArrowDown':
@@ -151,7 +148,7 @@ export function adoptNativeEdit(
  * エンジンが消費しなかった時はキー本来の編集を行う。
  */
 export function applyOutput(text: PadText, output: PadOutput, key: PadKey | null): PadText {
-  let before = dropLast(text.before, output.delete_before) + output.commit;
+  let before = text.before + output.commit;
   if (!output.consumed && key) {
     before = typed(before, key);
   }
@@ -160,18 +157,30 @@ export function applyOutput(text: PadText, output: PadOutput, key: PadKey | null
 
 /**
  * 未確定文字列のうち、選択範囲として見せる部分を UTF-16 の位置で返す。
- * 変換中は候補を選んでいる文節、それ以外は未確定文字列の全体。
+ * 文節を打ち直している間 (`caret` がある) は、その位置にキャレットを置く。打っているかなを選択すると、
+ * 文節の中のどこまで打ったのかが見えない。変換中は候補を選んでいる文節、それ以外は未確定文字列の全体。
  */
-export function preeditSelection(text: PadText, focus: [number, number] | null): [number, number] {
+export function preeditSelection(
+  text: PadText,
+  focus: [number, number] | null,
+  caret: number | null = null
+): [number, number] {
   const start = text.before.length;
-  if (!focus) return [start, start + text.preedit.length];
   const characters = [...text.preedit];
-  const head = characters.slice(0, focus[0]).join('').length;
-  const length = characters.slice(focus[0], focus[0] + focus[1]).join('').length;
-  return [start + head, start + head + length];
+  const units = (from: number, to: number) => characters.slice(from, to).join('').length;
+  if (caret !== null) {
+    const position = start + units(0, caret);
+    return [position, position];
+  }
+  if (!focus) return [start, start + text.preedit.length];
+  const head = units(0, focus[0]);
+  return [start + head, start + head + units(focus[0], focus[0] + focus[1])];
 }
 
-/** 未確定文字列を、表示されているとおりに確定する。 */
-export function commitPreedit(text: PadText): PadText {
-  return { before: text.before + text.preedit, preedit: '', after: text.after };
+/**
+ * 未確定文字列を、エンジンが確定した文字列に置き換える。表示していた未確定文字列と同じとは限らない
+ * (何も打っていない文節の打ち直しは、打ち直す前の変換で確定する)。
+ */
+export function commitPreedit(text: PadText, committed: string): PadText {
+  return { before: text.before + committed, preedit: '', after: text.after };
 }

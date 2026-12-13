@@ -53,7 +53,7 @@ unsafe extern "system" fn DllGetClassObject(clsid: *const GUID, iid: *const GUID
     }
 }
 
-/// 入力先のアプリが動いている間に DLL を外すと、候補ウインドウやタイマーが残ることがあるので、外させない。
+/// 入力先のアプリが動いている間に DLL を外すと、候補ウインドウが残ることがあるので、外させない。
 #[unsafe(no_mangle)]
 extern "system" fn DllCanUnloadNow() -> HRESULT {
     S_FALSE

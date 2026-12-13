@@ -15,9 +15,9 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use kayoiji_core::engine::{Engine, EngineConfig};
+use kayoiji_core::engine::Engine;
 use kayoiji_core::learning::Learning;
-use kayoiji_core::resources::{load_rules, open_engine};
+use kayoiji_core::resources::open_engine;
 use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
@@ -40,7 +40,6 @@ pub(crate) struct AppState {
     pub(crate) neural: neural::Model,
     settings: Mutex<Settings>,
     settings_path: PathBuf,
-    rules_path: PathBuf,
     /// OS の入力メソッドとして動いているかどうか。
     input_method_running: bool,
     /// 起動時に読めなかった利用者のファイルと、その理由。
@@ -56,7 +55,6 @@ struct AppStatus {
     built_at: u64,
     /// その時刻でのこのマシンのタイムゾーンの略称 (`JST`)。OS が持っていなければ `None`。
     built_zone: Option<String>,
-    rules_path: String,
     warnings: Vec<String>,
     neural: neural::Status,
 }
@@ -100,7 +98,6 @@ fn app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
         version: app.package_info().version.to_string(),
         built_at: built_at(),
         built_zone: zone_abbreviation(built_at()),
-        rules_path: state.rules_path.display().to_string(),
         warnings: state.startup_warnings.clone(),
         neural: state.neural.status(),
     }
@@ -145,27 +142,13 @@ fn store_settings(app: &AppHandle, settings: Settings) -> Result<(), String> {
     settings.save(&state.settings_path).map_err(|error| error.to_string())?;
     let config = settings.engine_config();
     *state.settings.lock().expect("settings lock") = settings;
-    apply_engine_config(app, Arc::clone(&state.engine), config);
+    state.engine.lock().expect("engine lock").set_config(config);
     sync_neural(app);
-    // 入力メニューから変えた設定を、開いている設定画面に反映する。設定は保存できているので、
-    // 知らせるのに失敗しても、保存の失敗にはしない。
+    // 開いている設定画面に反映する。設定は保存できているので、知らせるのに失敗しても、保存の失敗にはしない。
     if let Err(error) = app.emit_to(SETTINGS_WINDOW, SETTINGS_EVENT, ()) {
         eprintln!("kayoiji: could not notify the settings window: {error}");
     }
     Ok(())
-}
-
-/// 入力モードが変わると、入力中の文字列を入力先に確定する。入力先を呼ぶのはメインスレッドに限る。
-#[cfg(target_os = "macos")]
-fn apply_engine_config(app: &AppHandle, engine: Arc<Mutex<Engine>>, config: EngineConfig) {
-    if let Err(error) = app.run_on_main_thread(move || imk::set_config(&engine, config)) {
-        eprintln!("kayoiji: could not apply the settings: {error}");
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn apply_engine_config(_app: &AppHandle, engine: Arc<Mutex<Engine>>, config: EngineConfig) {
-    engine.lock().expect("engine lock").set_config(config);
 }
 
 pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
@@ -181,17 +164,6 @@ pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
 #[cfg(target_os = "macos")]
 pub(crate) fn secure_input_notice_enabled(app: &AppHandle) -> bool {
     app.state::<AppState>().settings.lock().expect("settings lock").secure_input_notice
-}
-
-pub(crate) fn auto_switch_enabled(app: &AppHandle) -> bool {
-    app.state::<AppState>().settings.lock().expect("settings lock").auto_switch
-}
-
-/// 自動切り替えを、有効なら無効に、無効なら有効にする。
-pub(crate) fn toggle_auto_switch(app: &AppHandle) -> Result<(), String> {
-    let mut settings = app.state::<AppState>().settings.lock().expect("settings lock").clone();
-    settings.auto_switch = !settings.auto_switch;
-    store_settings(app, settings)
 }
 
 fn data_dir(app: &App) -> tauri::Result<PathBuf> {
@@ -235,7 +207,6 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
 
     let config_dir = app.path().app_config_dir()?;
     let settings_path = config_dir.join("settings.toml");
-    let rules_path = config_dir.join("rules.toml");
     let data_directory = app.path().app_data_dir()?;
     let learning_path = data_directory.join("learning.json");
 
@@ -246,15 +217,13 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         startup_warnings.push(format!("{}: {error}", settings_path.display()));
         Settings::default()
     });
-    let (rules, rules_error) = load_rules(&rules_path);
-    startup_warnings.extend(rules_error.map(|error| error.to_string()));
     let (learning, learning_error) = Learning::load_or_set_aside(&learning_path);
     startup_warnings.extend(learning_error.map(|error| format!("{}: {error}", learning_path.display())));
     for warning in &startup_warnings {
         eprintln!("kayoiji: {warning}");
     }
 
-    let engine = open_engine(&data_dir(app)?, rules, learning, settings.engine_config())?;
+    let engine = open_engine(&data_dir(app)?, learning, settings.engine_config())?;
     let view = engine.view();
     let engine = Arc::new(Mutex::new(engine));
 
@@ -273,7 +242,6 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         neural: neural::Model::new(&data_directory.join("models")),
         settings: Mutex::new(settings),
         settings_path,
-        rules_path,
         input_method_running,
         startup_warnings,
     });
@@ -318,10 +286,9 @@ mod tests {
 
     /// 配布物に入るクレートの `Cargo.toml` (アプリと、そのワークスペース内の依存)。
     /// テキストパッドの補助プロセスも、Kayoiji.app に入れて配る。
-    const SHIPPED_MANIFESTS: [&str; 6] = [
+    const SHIPPED_MANIFESTS: [&str; 5] = [
         "Cargo.toml",
         "../crates/kayoiji-core/Cargo.toml",
-        "../crates/kayoiji-check/Cargo.toml",
         "../crates/kayoiji-neural/Cargo.toml",
         "../crates/kayoiji-zenz/Cargo.toml",
         "../textpad/src-tauri/Cargo.toml",

@@ -10,15 +10,14 @@
 //! 打鍵は OnTestKeyDown でエンジンに渡して、使うかどうかを決める。IMM32 を経由するアプリは、OnTestKeyDown で
 //! 使うと答えたキーを VK_PROCESSKEY に置き換えるので、続く OnKeyDown で使わないと答えても、キーはアプリに届かない。
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Instant;
 
 use kayoiji_core::engine::{Engine, InputMode, Key, Output};
 use kayoiji_core::learning::Learning;
-use kayoiji_core::resources::{load_rules, open_engine};
+use kayoiji_core::resources::open_engine;
 use kayoiji_core::settings::Settings;
 use windows::Win32::Foundation::{LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
@@ -33,8 +32,8 @@ use windows::Win32::UI::TextServices::{
     ITfInsertAtSelection, ITfKeyEventSink, ITfKeyEventSink_Impl, ITfKeystrokeMgr, ITfRange, ITfSource,
     ITfTextInputProcessorEx_Impl, ITfTextInputProcessor_Impl, ITfThreadMgr, ITfThreadMgrEventSink,
     ITfThreadMgrEventSink_Impl, ITfTextInputProcessorEx, GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION,
-    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_AE_NONE, TF_ANCHOR_END, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
-    TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READ, TF_ES_READWRITE, TF_ES_SYNC,
+    GUID_COMPARTMENT_KEYBOARD_OPENCLOSE, TF_AE_NONE, TF_ANCHOR_END, TF_ANCHOR_START, TF_CONTEXT_EDIT_CONTEXT_FLAGS,
+    TF_CONVERSIONMODE_FULLSHAPE, TF_CONVERSIONMODE_NATIVE, TF_ES_ASYNCDONTCARE, TF_ES_READWRITE, TF_ES_SYNC,
     TF_IAS_QUERYONLY, TF_SELECTION, TF_SELECTIONSTYLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo;
@@ -58,7 +57,7 @@ struct Active {
     /// 辞書が開けない時は `None`。その時は打鍵をすべて入力先に通す。
     engine: Option<Engine>,
     started: Instant,
-    /// 最後に打鍵を受けた文書。打鍵の間隔のタイマーが切れた時に、そこへ反映する。
+    /// 最後に打鍵を受けた文書。入力先が切り替わる時に、そこの未確定文字列を終わらせる。
     context: Option<ITfContext>,
     window: Option<CandidateWindow>,
     /// 入力モードの compartment を、自分で書き換えている最中かどうか。その変更の知らせは無視する。
@@ -131,7 +130,7 @@ impl TextService {
     }
 }
 
-/// 利用者のファイル (設定、規則、学習) を置くディレクトリ。`%APPDATA%\Kayoiji`。
+/// 利用者のファイル (設定、学習) を置くディレクトリ。`%APPDATA%\Kayoiji`。
 fn user_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|appdata| PathBuf::from(appdata).join("Kayoiji"))
 }
@@ -155,18 +154,11 @@ fn open() -> Option<Engine> {
         .as_ref()
         .and_then(|user| Settings::load(&user.join("settings.toml")).ok())
         .unwrap_or_default();
-    let mut config = settings.engine_config();
-    // 英文チェックは、macOS の言語モデルとスペルチェッカーで作る。
-    config.english_check = false;
-    let rules = match &user {
-        Some(user) => load_rules(&user.join("rules.toml")).0,
-        None => kayoiji_core::rules::RuleSet::standard(),
-    };
     let learning = match &user {
         Some(user) => Learning::load_or_set_aside(&user.join("learning.json")).0,
         None => Learning::in_memory(),
     };
-    open_engine(&data_dir()?, rules, learning, config).ok()
+    open_engine(&data_dir()?, learning, settings.engine_config()).ok()
 }
 
 /// 押されたキーを、今のキーボード配列の文字と修飾キーと合わせて読む。
@@ -349,9 +341,6 @@ impl TextService_Impl {
         let mut composition = self.composition.borrow_mut().take();
         // SAFETY: 編集セッションの中なので、`cookie` で文書を読み書きできる。
         unsafe {
-            if !output.reread.is_empty() && composition.is_none() {
-                remove_before_caret(cookie, context, &output.reread)?;
-            }
             if !output.commit.is_empty() || output.preedit.is_empty() {
                 let range = match &composition {
                     Some(composition) => composition.GetRange()?,
@@ -382,7 +371,17 @@ impl TextService_Impl {
                 let text: Vec<u16> = output.preedit.encode_utf16().collect();
                 range.SetText(cookie, 0, &text)?;
                 let caret = range.Clone()?;
-                caret.Collapse(cookie, TF_ANCHOR_END)?;
+                match output.caret {
+                    // 文節を打ち直している間は、後ろの文節の手前にキャレットを置く。
+                    Some(position) => {
+                        let units: usize = output.preedit.chars().take(position).map(char::len_utf16).sum();
+                        let mut moved = 0;
+                        caret.Collapse(cookie, TF_ANCHOR_START)?;
+                        caret.ShiftStart(cookie, units as i32, &mut moved, std::ptr::null())?;
+                        caret.Collapse(cookie, TF_ANCHOR_START)?;
+                    }
+                    None => caret.Collapse(cookie, TF_ANCHOR_END)?,
+                }
                 set_caret(cookie, context, &caret)?;
                 let mut rect = RECT::default();
                 let mut clipped = BOOL::default();
@@ -429,40 +428,6 @@ impl TextService_Impl {
         window.show(panel(&engine.view()), anchor);
     }
 
-    /// 打鍵の間隔のタイマーを、エンジンが待っている時刻に合わせる。
-    fn schedule_timeout(&self) {
-        let active = self.active.borrow();
-        let Some(active) = active.as_ref() else {
-            return;
-        };
-        let (Some(engine), Some(window)) = (&active.engine, &active.window) else {
-            return;
-        };
-        let Some(deadline) = engine.timeout_deadline() else {
-            window.cancel_timer();
-            return;
-        };
-        let delay = deadline.saturating_sub(Self::now(active)) + 1;
-        let service = self.to_object();
-        window.set_timer(delay as u32, Box::new(move || service.timed_out()));
-    }
-
-    fn timed_out(&self) {
-        let (output, context) = {
-            let mut active = self.active.borrow_mut();
-            let Some(active) = active.as_mut() else {
-                return;
-            };
-            let now = Self::now(active);
-            let (Some(engine), Some(context)) = (active.engine.as_mut(), active.context.clone()) else {
-                return;
-            };
-            (engine.handle_timeout(now), context)
-        };
-        self.apply(&context, Edit::Output(output), false);
-        self.schedule_timeout();
-    }
-
     /// 打鍵をエンジンに渡して、使うかどうかを決める。使う打鍵の結果は、続く OnKeyDown のために取っておく。
     fn decide(&self, context: &ITfContext, wparam: WPARAM, lparam: LPARAM) -> bool {
         // SAFETY: 今の打鍵のメッセージに付いた値を読む。
@@ -485,25 +450,18 @@ impl TextService_Impl {
             self.perform(context, earlier);
         }
         let stroke = key_stroke(wparam, lparam);
-        let (key, target) = {
+        let key = {
             let active = self.active.borrow();
             let Some(engine) = active.as_ref().and_then(|active| active.engine.as_ref()) else {
                 return false;
             };
-            let key = match keys::translate(stroke, engine.view().mode) {
+            match keys::translate(stroke, engine.view().mode) {
                 Mapped::Modifier => return false,
                 Mapped::Toggle if engine.input_mode() == InputMode::Direct => Key::Henkan,
                 Mapped::Toggle => Key::Muhenkan,
                 Mapped::Engine(key) => key,
-            };
-            let target = if key == Key::ForceJapanese { engine.reread_target() } else { String::new() };
-            (key, target)
+            }
         };
-        // 確定済みの単語の読み直しは、その単語がキャレットの直前にある時だけ行う。無ければエンジンに渡さない。
-        // 渡すと、単語を日本語として覚えた上に、未確定文字列がその時のキャレットの位置に入る。
-        if !target.is_empty() && !self.precedes_caret(context, &target) {
-            return false;
-        }
         let decision = {
             let mut active = self.active.borrow_mut();
             let Some(active) = active.as_mut() else {
@@ -520,7 +478,7 @@ impl TextService_Impl {
             let mut output = engine.handle(key, now);
             let mode_changed = was_direct != (engine.input_mode() == InputMode::Direct);
             let view_changed = engine.view() != view;
-            let writes = !output.commit.is_empty() || !output.reread.is_empty() || output.preedit != preedit;
+            let writes = !output.commit.is_empty() || output.preedit != preedit;
             let mut resend = None;
             let output = if output.consumed {
                 Some(output)
@@ -560,7 +518,6 @@ impl TextService_Impl {
             if decision.mode_changed {
                 self.sync_compartment();
             }
-            self.schedule_timeout();
             return false;
         }
         if let Some(active) = self.active.borrow_mut().as_mut() {
@@ -599,29 +556,6 @@ impl TextService_Impl {
         if decision.mode_changed {
             self.sync_compartment();
         }
-        self.schedule_timeout();
-    }
-
-    /// `text` がキャレットの直前にあり、選択範囲が無いかどうか。読み取りの編集セッションで同期して調べる。
-    fn precedes_caret(&self, context: &ITfContext, text: &str) -> bool {
-        let Some(client_id) = self.client_id() else {
-            return false;
-        };
-        let found = Rc::new(Cell::new(false));
-        let result = Rc::clone(&found);
-        let target = context.clone();
-        let expected: Vec<u16> = text.encode_utf16().collect();
-        let session: ITfEditSession = EditSession {
-            action: Box::new(move |cookie| {
-                // SAFETY: 読み取りの編集セッションの中で調べる。
-                result.set(unsafe { text_before_caret(cookie, &target, expected.len()) }.is_ok_and(|text| text == expected));
-                Ok(())
-            }),
-        }
-        .into();
-        // SAFETY: 打鍵の受け口の中なので、同期の読み取りの編集セッションを頼める。
-        let requested = unsafe { context.RequestEditSession(client_id, &session, TF_ES_SYNC | TF_ES_READ) };
-        requested.is_ok_and(|result| result.is_ok()) && found.get()
     }
 
     /// 未確定文字列を表示のとおりに確定する。入力先が切り替わる時と、無効にされる時に呼ぶ。
@@ -638,7 +572,6 @@ impl TextService_Impl {
             }
             if let Some(window) = &active.window {
                 window.hide();
-                window.cancel_timer();
             }
             active.context.clone()
         };
@@ -703,40 +636,6 @@ fn key_event(vk: u16, up: bool) -> INPUT {
             },
         },
     }
-}
-
-/// 選択範囲が無い時の、キャレットの直前の `length` 単位 (UTF-16) の文字列。選択範囲がある時はエラー。
-unsafe fn text_before_caret(cookie: u32, context: &ITfContext, length: usize) -> windows_core::Result<Vec<u16>> {
-    // SAFETY: 呼び出し元は編集セッションの中。
-    unsafe {
-        let range = context.cast::<ITfInsertAtSelection>()?.InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, &[])?;
-        if !range.IsEmpty(cookie)?.as_bool() {
-            return Err(windows::Win32::Foundation::E_FAIL.into());
-        }
-        let mut moved = 0;
-        range.ShiftStart(cookie, -(length as i32), &mut moved, std::ptr::null())?;
-        let mut buffer = vec![0u16; length];
-        let mut fetched = 0;
-        range.GetText(cookie, 0, &mut buffer, &mut fetched)?;
-        buffer.truncate(fetched as usize);
-        Ok(buffer)
-    }
-}
-
-/// 確定済みの文字列のうち、キャレットの直前の `text` を消す (Ctrl+J の読み直し)。直前の文字列が
-/// `text` と違う時と、選択範囲がある時は、利用者がキャレットを動かしたので、何もしない。
-unsafe fn remove_before_caret(cookie: u32, context: &ITfContext, text: &str) -> windows_core::Result<()> {
-    let expected: Vec<u16> = text.encode_utf16().collect();
-    // SAFETY: 呼び出し元は編集セッションの中。
-    unsafe {
-        if text_before_caret(cookie, context, expected.len()).is_ok_and(|found| found == expected) {
-            let range = context.cast::<ITfInsertAtSelection>()?.InsertTextAtSelection(cookie, TF_IAS_QUERYONLY, &[])?;
-            let mut moved = 0;
-            range.ShiftStart(cookie, -(expected.len() as i32), &mut moved, std::ptr::null())?;
-            range.SetText(cookie, 0, &[])?;
-        }
-    }
-    Ok(())
 }
 
 unsafe fn set_caret(cookie: u32, context: &ITfContext, range: &ITfRange) -> windows_core::Result<()> {
@@ -885,7 +784,6 @@ impl ITfCompositionSink_Impl for TextService_Impl {
             }
             if let Some(window) = &active.window {
                 window.hide();
-                window.cancel_timer();
             }
         }
         Ok(())
@@ -950,7 +848,7 @@ impl ITfCompartmentEventSink_Impl for TextService_Impl {
                 return Ok(());
             };
             match (open, engine.input_mode() == InputMode::Direct) {
-                (true, true) => engine.set_input_mode(engine.kana_key_mode()),
+                (true, true) => engine.set_input_mode(InputMode::Japanese),
                 (false, false) => engine.set_input_mode(InputMode::Direct),
                 _ => return Ok(()),
             }

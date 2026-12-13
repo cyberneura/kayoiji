@@ -8,15 +8,11 @@ use crate::engine::EngineConfig;
 use crate::shortcut::Shortcut;
 use serde::{Deserialize, Serialize};
 
-/// 設定できる打鍵の間隔の範囲 (ミリ秒)。
-const SEQUENCE_TIMEOUT_RANGE: std::ops::RangeInclusive<u64> = 50..=2000;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub sequence_timeout_ms: u64,
-    /// 英語か日本語かを判定しながら入力する。false なら、「かな」「英数」キーで切り替える。
-    pub auto_switch: bool,
+    /// かなの入力中に打鍵が止まった所を、文節の区切りの手がかりにする。
+    pub pause_marks: bool,
     /// 日本語入力で、何も入力していない時に英語を打ち始めたら (大文字、英語が続く記号、スペース)、直接入力に切り替える。
     pub leave_japanese_for_english: bool,
     /// 入力中にテキストパッド (文章を書いてから入力先へ流し込むエディター) を開くキー。
@@ -30,8 +26,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            sequence_timeout_ms: EngineConfig::default().sequence_timeout_ms,
-            auto_switch: false,
+            pause_marks: true,
             leave_japanese_for_english: false,
             textpad_shortcut: "cmd+space".to_string(),
             neural_conversion: false,
@@ -67,13 +62,6 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if !SEQUENCE_TIMEOUT_RANGE.contains(&self.sequence_timeout_ms) {
-            return Err(format!(
-                "打鍵の間隔は {}〜{} ミリ秒で指定してください",
-                SEQUENCE_TIMEOUT_RANGE.start(),
-                SEQUENCE_TIMEOUT_RANGE.end()
-            ));
-        }
         self.textpad_shortcut()?;
         Ok(())
     }
@@ -84,8 +72,7 @@ impl Settings {
 
     pub fn engine_config(&self) -> EngineConfig {
         EngineConfig {
-            sequence_timeout_ms: self.sequence_timeout_ms,
-            auto_switch: self.auto_switch,
+            pause_mark_ms: if self.pause_marks { EngineConfig::default().pause_mark_ms } else { 0 },
             leave_japanese_for_english: self.leave_japanese_for_english,
             ..EngineConfig::default()
         }
@@ -101,7 +88,7 @@ mod tests {
         let path = std::env::temp_dir().join("kayoiji-settings-missing/settings.toml");
         let settings = Settings::load(&path).expect("defaults");
         assert_eq!(settings, Settings::default());
-        assert_eq!(settings.sequence_timeout_ms, 200);
+        assert_eq!(settings.engine_config().pause_mark_ms, 1000);
     }
 
     #[test]
@@ -111,8 +98,7 @@ mod tests {
             .join(format!("kayoiji-settings-{}", std::process::id()))
             .join("settings.toml");
         let settings = Settings {
-            sequence_timeout_ms: 350,
-            auto_switch: true,
+            pause_marks: false,
             leave_japanese_for_english: true,
             textpad_shortcut: "cmd+shift+e".to_string(),
             neural_conversion: true,
@@ -125,19 +111,18 @@ mod tests {
 
         // Assert
         assert_eq!(loaded, settings);
-        assert_eq!(loaded.engine_config().sequence_timeout_ms, 350);
-        assert!(loaded.engine_config().auto_switch);
+        assert_eq!(loaded.engine_config().pause_mark_ms, 0);
         assert!(loaded.engine_config().leave_japanese_for_english);
     }
 
     #[test]
-    fn a_file_with_a_value_outside_the_range_is_rejected() {
+    fn a_file_with_an_unreadable_shortcut_is_rejected() {
         // Arrange
         let path = std::env::temp_dir()
-            .join(format!("kayoiji-settings-range-{}", std::process::id()))
+            .join(format!("kayoiji-settings-shortcut-{}", std::process::id()))
             .join("settings.toml");
         fs::create_dir_all(path.parent().expect("has parent")).expect("directory");
-        fs::write(&path, "sequence_timeout_ms = 600000\n").expect("written");
+        fs::write(&path, "textpad_shortcut = \"e\"\n").expect("written");
 
         // Act
         let result = Settings::load(&path);
@@ -147,39 +132,27 @@ mod tests {
     }
 
     #[test]
-    fn empty_file_keeps_the_defaults() {
-        let settings: Settings = toml::from_str("").expect("valid");
-        assert_eq!(settings.sequence_timeout_ms, 200);
-        assert!(!settings.auto_switch);
-    }
+    fn a_file_with_unknown_keys_still_loads() {
+        // Arrange: 今の版に無い設定の項目が残っている
+        let text = "sequence_timeout_ms = 350\nauto_switch = true\nneural_conversion = true\n";
 
-    #[test]
-    fn a_file_written_before_auto_switch_existed_turns_it_off() {
-        let settings: Settings = toml::from_str("sequence_timeout_ms = 350\n").expect("valid");
-        assert_eq!(settings.sequence_timeout_ms, 350);
-        assert!(!settings.engine_config().auto_switch);
+        // Act
+        let settings: Settings = toml::from_str(text).expect("valid");
+
+        // Assert
+        assert!(settings.neural_conversion);
+        assert!(settings.pause_marks);
         assert!(!settings.engine_config().leave_japanese_for_english);
-        assert!(!settings.neural_conversion);
         assert!(settings.secure_input_notice);
     }
 
     #[test]
-    fn timeout_outside_the_range_is_rejected() {
-        let too_short = Settings {
-            sequence_timeout_ms: 10,
-            ..Settings::default()
-        };
-        let too_long = Settings {
-            sequence_timeout_ms: 5000,
-            ..Settings::default()
-        };
+    fn an_unreadable_shortcut_is_rejected() {
         let unreadable_shortcut = Settings {
             textpad_shortcut: "e".to_string(),
             ..Settings::default()
         };
         assert!(unreadable_shortcut.validate().is_err());
-        assert!(too_short.validate().is_err());
-        assert!(too_long.validate().is_err());
         assert!(Settings::default().validate().is_ok());
     }
 }

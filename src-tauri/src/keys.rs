@@ -37,7 +37,6 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
     }
     if press.control {
         return match press.character {
-            Some('j') => Key::ForceJapanese,
             Some(';') => Key::ForceEnglish,
             Some('k') => Key::Katakana,
             _ => Key::Other,
@@ -164,7 +163,7 @@ mod tests {
             control: true,
             ..character(c)
         };
-        assert_eq!(translate(control('j'), Mode::Direct), Key::ForceJapanese);
+        assert_eq!(translate(control('j'), Mode::Direct), Key::Other);
         assert_eq!(translate(control(';'), Mode::Composing), Key::ForceEnglish);
         assert_eq!(translate(control('k'), Mode::Composing), Key::Katakana);
         assert_eq!(translate(control('c'), Mode::Composing), Key::Other);

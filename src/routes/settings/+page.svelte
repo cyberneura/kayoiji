@@ -9,6 +9,10 @@
 
   const commonKeys = [
     ['Space', '変換する / 次の候補'],
+    [
+      'かな / 変換',
+      '直接入力の時: 日本語入力にする。かなの入力中: 文節の区切りを付ける (区切りをまたぐ語には変換しない)。変換中: 候補を選んでいる文節を打ち直す。何も入力していない時に続けて 2 度押す: かよいじメニューを出す'
+    ],
     ['Enter', '確定する'],
     ['← / →', '変換中: 候補を選ぶ文節を移る'],
     ['Shift + ← / →', '変換中: 文節を縮める / 伸ばす'],
@@ -16,28 +20,18 @@
     ['/', '日本語の入力中: 「・」を入力する。変換中: 候補を別の読みで絞り込む (Enter で選ぶ、Esc でやめる)'],
     ['Cmd + Space', 'テキストパッドを開く (キーは設定で変えられる)。Cmd + Enter で入力先に送る'],
     ['Ctrl + K / F7', 'カタカナにする'],
+    [
+      'Esc',
+      'かなの入力中: 入力を取り消す (かよいじメニューで言い直せる)。変換中: かなに戻る。文節の打ち直し中: 打ち直す前の変換に戻る'
+    ],
+    ['Ctrl + ; / F10', 'かなの入力中でも変換中でも、打ったままの英字で確定する'],
     ['英数 / 無変換', '直接入力にする (文字のキーをそのまま入力する)']
   ];
-  const japaneseKeys = [
-    ['かな / 変換', '日本語入力にする。何も入力していない時に続けて 2 度押すと、英文チェックにする'],
-    ['Esc', 'かなの入力中: 入力を取り消す。変換中: かなに戻る'],
-    ['Ctrl + ; / F10', 'かなの入力中でも変換中でも、打ったままの英字に戻す']
-  ];
-  const autoKeys = [
-    [
-      'かな / 変換',
-      '自動切り替えにする。かなの入力中は変換する。入力中でなければ、次の入力を日本語として始める。何も入力していない時に続けて 2 度押すと、英文チェックにする'
-    ],
-    ['Esc', 'かなの入力中: 打ったままの英字に戻す (その単語を英語として覚える)。変換中: かなに戻る'],
-    ['Ctrl + ; / F10', 'かなの入力中でも変換中でも、打ったままの英字に戻す (その単語を英語として覚える)'],
-    ['Ctrl + J', '直前の単語を日本語として読み直す (その単語を日本語として覚える)']
-  ];
-  const englishKeys = [
-    ['Enter', '英文を表示のとおりに確定する。英文チェックは続く'],
-    ['Tab', '英文を訂正案に置き換える'],
-    ['Esc', '英文を捨てる。何も打っていない時は、英文チェックをやめて直接入力にする'],
-    ['英数', '英文を確定して、直接入力にする'],
-    ['かな', '英文を確定して、日本語入力 (自動切り替えが有効なら自動切り替え) にする']
+  const menuKeys = [
+    ['↑ ↓ / Space / かな', '項目を選ぶ'],
+    ['Enter / 1 - 9', '選んだ項目を確定する'],
+    ['Esc / Backspace', 'メニューを閉じる'],
+    ['文字のキー', 'メニューを閉じて、その文字の入力を始める']
   ];
   const emojiKeys = [
     ['文字のキー', '検索語を打つ (ローマ字でかなにして、英語のキーワードも引く)'],
@@ -56,8 +50,6 @@
       ? [status.settings.textpad_shortcut, ...textpadShortcuts]
       : textpadShortcuts
   );
-
-  const keys = $derived([...commonKeys, ...(status?.settings.auto_switch ? autoKeys : japaneseKeys)]);
 
   async function refresh() {
     status = await invoke<AppStatus>('app_status');
@@ -82,7 +74,7 @@
 
   onMount(() => {
     refresh();
-    // 入力メニューから設定を変えた時に、表示を合わせる。
+    // 設定がほかの所から変わった時に、表示を合わせる。
     const unlisten = listen('settings-changed', refresh);
     // モデルのダウンロードの進み具合と、補助プロセスがモデルを読み込んだかどうか。
     const unlistenModel = listen<NeuralStatus>('neural-model', (event) => {
@@ -133,21 +125,21 @@
     <section class="flex flex-col gap-4 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
       <label class="flex items-start gap-2">
         <input
-          data-annotate="input-auto-switch"
+          data-annotate="input-pause-marks"
           type="checkbox"
           class="mt-0.5"
-          bind:checked={status.settings.auto_switch}
+          bind:checked={status.settings.pause_marks}
           onchange={save}
         />
         <span class="flex flex-col gap-1">
-          <span>英語と日本語を自動で切り替える</span>
+          <span>入力が止まった所を、文節の区切りの手がかりにする</span>
           <span class="text-xs text-gray-500 dark:text-gray-400">
-            打った単語が英語か日本語かを判定して、キーで切り替えずに入力します。無効の時は、「かな」キーで日本語入力、「英数」キーで直接入力にします。
+            かなの入力中に打鍵が 1 秒止まると、その位置で語が切れやすくなります。「かな」キーで付ける区切りと違い、語の途中で止まっただけなら、語はつながったままです。
           </span>
         </span>
       </label>
 
-      <label class="flex items-start gap-2 {status.settings.auto_switch ? 'opacity-50' : ''}">
+      <label class="flex items-start gap-2">
         <input
           data-annotate="input-leave-japanese-for-english"
           type="checkbox"
@@ -158,28 +150,9 @@
         <span class="flex flex-col gap-1">
           <span>英語を打ち始めたら、日本語入力を自動で抜ける</span>
           <span class="text-xs text-gray-500 dark:text-gray-400">
-            日本語入力で、何も入力していない時に、大文字 (Shift + 英字)、英語が続く記号 (@、# など)、スペースを打つと、直接入力に切り替えます。かなを入力している途中は、打ち間違いとみなして切り替えません。、。・「」ー〜 になる記号と ! ? では切り替えません。「かな」キーで日本語入力に戻ります。自動切り替えでは使いません。
+            何も入力していない時に、大文字 (Shift + 英字)、英語が続く記号 (@、# など)、スペースを打つと、直接入力に切り替えます。かなを入力している途中は、打ち間違いとみなして切り替えません。、。・「」ー〜 になる記号と ! ? では切り替えません。「かな」キーで日本語入力に戻ります。
           </span>
         </span>
-      </label>
-
-      <label class="flex flex-col gap-1 {status.settings.auto_switch ? '' : 'opacity-50'}">
-        <span>ひと続きの入力とみなす打鍵の間隔 (ミリ秒)</span>
-        <div class="flex items-center gap-3">
-          <input
-            data-annotate="input-sequence-timeout"
-            type="number"
-            min="50"
-            max="2000"
-            step="10"
-            class="w-28 rounded border border-gray-300 bg-white px-2 py-1 dark:border-gray-600 dark:bg-gray-700"
-            bind:value={status.settings.sequence_timeout_ms}
-            onchange={save}
-          />
-          <span class="text-xs text-gray-500 dark:text-gray-400">
-            自動切り替えで使います。これより間隔が空いた単語は、英語として確定します。
-          </span>
-        </div>
       </label>
 
       <label class="flex flex-col gap-1">
@@ -289,7 +262,7 @@
     <section class="flex flex-col gap-2 rounded-lg bg-white p-4 shadow-sm dark:bg-gray-800">
       <h2 class="font-medium">キー操作</h2>
       <dl class="flex flex-col gap-1">
-        {#each keys as [key, description]}
+        {#each commonKeys as [key, description]}
           <div class="flex gap-3">
             <dt class="w-44 shrink-0 font-mono text-xs leading-5 text-gray-600 dark:text-gray-300">
               {key}
@@ -298,9 +271,12 @@
           </div>
         {/each}
       </dl>
-      <h3 class="mt-2 text-sm font-medium">英文チェック</h3>
+      <h3 class="mt-2 text-sm font-medium">かよいじメニュー (何も入力していない時に「かな」を 2 度押す)</h3>
+      <p class="text-xs text-gray-500 dark:text-gray-400">
+        Esc で取り消した入力の、打ち間違いを直した変換と、ほかの変換を出します。
+      </p>
       <dl class="flex flex-col gap-1">
-        {#each englishKeys as [key, description]}
+        {#each menuKeys as [key, description]}
           <div class="flex gap-3">
             <dt class="w-44 shrink-0 font-mono text-xs leading-5 text-gray-600 dark:text-gray-300">
               {key}
@@ -322,12 +298,5 @@
       </dl>
     </section>
 
-    <section class="flex flex-col gap-1 text-xs text-gray-500 dark:text-gray-400">
-      <p>
-        自動切り替えで英語か日本語かを決め打ちする規則は、次のファイルに追加できます
-        (入力メソッドの再起動で反映)。
-      </p>
-      <p class="font-mono break-all">{status.rules_path}</p>
-    </section>
   {/if}
 </main>

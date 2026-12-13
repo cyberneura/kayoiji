@@ -3,38 +3,26 @@
 //! 打鍵を 1 つずつ受け取り、入力先へ確定する文字列と、未確定文字列 (preedit) を返す。
 //!
 //! 状態は 3 つ。
-//! - `Direct`: 単語が英語か日本語かを判定している。判定がつくまでの英字は未確定文字列として持ち、
-//!   英語と決まった時点で確定する。英語と決まった単語の残りの打鍵は、そのまま入力先へ通す。
-//!   打鍵の間隔が空いたら、そこまでを確定し、次の打鍵から新しい入力として判定し直す。
-//!   日本語の文には空白が無いので、空白を待たずに判定をやり直せる必要がある。
-//! - `Composing`: 日本語と判定した後。打鍵をかなに変換して、未確定文字列として表示する。
-//! - `Converting`: 変換候補を選んでいる。
+//! - `Idle`: 何も入力していない。文字のキーで `Composing` に入る。
+//! - `Composing`: 打鍵をかなに変換して、未確定文字列として表示する。「かな」キーで、文節の区切りを付けられる。
+//! - `Converting`: 変換候補を選んでいる。「かな」キーで、候補を選んでいる文節だけを打ち直せる (`Reentry`)。
 //!
-//! 日本語を確定した後は「日本語の入力が続いている」とみなし、次の単語も最初からかなで表示する
-//! (仮の日本語入力)。その単語がローマ字として読めないか、英単語だと分かった時点で英字に戻す。
-//!
-//! `Direct` での判定と仮の日本語入力は、自動切り替え (`InputMode::Auto`) の時の動作。
-//! 日本語入力 (`InputMode::Japanese`) では判定をせず、文字のキーはすべて `Composing` から始める。
 //! 直接入力 (`InputMode::Direct`) の間は、入力モードを切り替えるキー以外の打鍵をそのまま入力先へ通す。
 
 use std::io;
 
 use serde::{Deserialize, Serialize};
 
-use crate::converter::{self, Candidate, Conversion};
-use crate::detector::{Context, Detector, DetectorConfig, Verdict};
+use crate::converter::{self, Candidate, Conversion, Converter, Hints};
 use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
 use crate::learning::{Learning, Retain};
 use crate::romaji::{kana_reading, RomajiTable};
-use crate::rules::Language;
 
-/// 訂正として覚える英単語の長さの上限。長い文を取り消した時に、文全体を単語として覚えない。
-const LEARNABLE_WORD_LEN: usize = 12;
 /// 区切り直した範囲を 1 語として覚える時の、読みの長さの上限 (文字数)。前の文節を区切り直すと後ろの
 /// 文節も変換し直されるので、文の大半が 1 つの範囲になることがある。それは語ではないので覚えない。
 const PHRASE_MAX_CHARS: usize = 12;
-/// 「かな」をこの時間 (ミリ秒) の内に 2 度押したら、英文チェックにする。
+/// 何も入力していない時に、「かな」をこの時間 (ミリ秒) の内に 2 度押したら、かよいじメニューを出す。
 /// 「英数」の 2 度押しは使えない。「英数」では OS の英字のキーボード配列に切り替わるので、
 /// 2 度目が入力メソッドに届かない。
 pub const DOUBLE_PRESS_MS: u64 = 400;
@@ -46,53 +34,30 @@ const EMOJI_SEARCH_CANDIDATE: &str = "絵文字を探す";
 const PHRASE_MIN_WORDS: usize = 2;
 /// 変換中に、候補の絞り込みを始めるキー。
 const NARROW_KEY: char = '/';
+/// 覚えておく、取り消した入力の数。
+const CANCELLED_INPUTS: usize = 3;
+/// 取り消した入力として覚える、読みの長さの下限 (文字数)。
+const CANCELLED_MIN_CHARS: usize = 3;
+/// かよいじメニューに出す、取り消した入力 1 つあたりの言い直しの候補の数。
+const CORRECTIONS_PER_INPUT: usize = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineConfig {
-    /// 打鍵の間隔がこれ以内なら、ひと続きの入力とみなして判定を続ける。
-    /// これを超えたら、その単語は英語として確定する。
-    pub sequence_timeout_ms: u64,
     pub candidates_per_page: usize,
-    /// 日本語の入力が続いている間に英単語をこの数だけ続けて入力したら、英語の入力に戻ったとみなす。
-    /// 1 語で戻すと、文中に英単語を 1 つ挟んだだけで後続の助詞を日本語にできなくなる。
-    pub english_words_to_leave_japanese: u32,
-    /// 「かな」キーで入る入力モードを、自動切り替え (`InputMode::Auto`) にする。
-    /// false なら日本語入力 (`InputMode::Japanese`)。
-    pub auto_switch: bool,
-    /// 日本語入力 (`InputMode::Japanese`) で、何も入力していない時に英語を打ち始めたら、直接入力に切り替える。
+    /// 何も入力していない時に英語を打ち始めたら、直接入力に切り替える。
     /// 英語を打ち始めたとみなすのは、大文字の英字、英語が続く記号、スペース。入力中は切り替えない。
     pub leave_japanese_for_english: bool,
-    /// 「かな」を続けて 2 度押すと、英文チェック (`InputMode::English`) に入る。英文チェックの綴りの検査と
-    /// 訂正文は OS の機能 (macOS のスペルチェッカーと言語モデル) で作るので、それが無い OS では切る。
-    pub english_check: bool,
-    pub detector: DetectorConfig,
+    /// かなの入力中に、打鍵がこの時間 (ミリ秒) 止まったら、そこを文節の区切りの手がかりにする。0 なら使わない。
+    pub pause_mark_ms: u64,
 }
 
 impl Default for EngineConfig {
     fn default() -> Self {
         Self {
-            sequence_timeout_ms: 200,
             candidates_per_page: 9,
-            english_words_to_leave_japanese: 2,
-            auto_switch: false,
             leave_japanese_for_english: false,
-            english_check: true,
-            detector: DetectorConfig::default(),
-        }
-    }
-}
-
-impl EngineConfig {
-    fn is_timed_out(&self, last_key_ms: Option<u64>, time_ms: u64) -> bool {
-        last_key_ms.is_some_and(|last| time_ms.saturating_sub(last) > self.sequence_timeout_ms)
-    }
-
-    fn kana_key_mode(&self) -> InputMode {
-        if self.auto_switch {
-            InputMode::Auto
-        } else {
-            InputMode::Japanese
+            pause_mark_ms: 1000,
         }
     }
 }
@@ -114,14 +79,11 @@ pub enum Key {
     ShiftLeft,
     /// Shift + 右矢印。変換中の文節を伸ばす。
     ShiftRight,
-    /// 変換キー (JIS 配列の「かな」)。日本語入力か自動切り替えのうち、設定の側のモード
-    /// (`EngineConfig::auto_switch`) に入る。すでにそのモードなら、日本語入力の時は何もしない。
-    /// 自動切り替えの時は、かなを変換する。入力中でなければ、次の入力を日本語として始める。
+    /// 変換キー (JIS 配列の「かな」)。直接入力なら、日本語入力にする。かなの入力中は、文節の区切りを付ける。
+    /// 変換中は、候補を選んでいる文節を打ち直す。何も入力していない時に続けて 2 度押すと、かよいじメニューを出す。
     Henkan,
     /// 無変換キー (JIS 配列の「英数」)。直接入力にする。直接入力の時は何もしない。
     Muhenkan,
-    /// 直前の単語、または入力中の単語を日本語として読み直す。
-    ForceJapanese,
     /// 入力中の日本語を、打鍵したままの英字に戻す。
     ForceEnglish,
     Katakana,
@@ -129,21 +91,21 @@ pub enum Key {
     Other,
 }
 
-/// 打鍵の結果として、入力先に対して行うこと。`reread`、`commit`、`preedit` の順に適用する。
+/// 打鍵の結果として、入力先に対して行うこと。`commit`、`preedit` の順に適用する。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Output {
     /// true なら、打鍵そのものは入力先へ渡さない。false なら、`commit` を書き込んだ後に渡す。
     pub consumed: bool,
-    /// キャレットの手前から削除する、確定済みの文字列。直前の単語を日本語として読み直す時に使う。
-    /// 利用者がキャレットを動かしていると、手前にあるのは別の文字列なので、入力先は一致を確かめてから消す。
-    pub reread: String,
     /// 入力先に確定する文字列。
     pub commit: String,
     /// 適用後の未確定文字列。空なら未確定文字列は無い。
     pub preedit: String,
-    /// 未確定文字列の中で、候補を選んでいる文節の範囲 (先頭からの文字数と長さ)。
+    /// 未確定文字列の中で、候補を選んでいる (または打ち直している) 文節の範囲 (先頭からの文字数と長さ)。
     pub focus: Option<(usize, usize)>,
-    /// 変換中の、未確定文字列の文節ごとの長さ (文字数)。変換中でなければ空。
+    /// 未確定文字列の中の、キャレットの位置 (先頭からの文字数)。`None` なら、`focus` の範囲を選択するか、
+    /// `focus` も無ければ末尾に置く。文節を打ち直している間は、打っているかなの後ろ。
+    pub caret: Option<usize>,
+    /// 未確定文字列の文節ごとの長さ (文字数)。文節に分かれていなければ空。
     pub clauses: Vec<usize>,
 }
 
@@ -151,7 +113,6 @@ pub struct Output {
 #[derive(Debug, Default)]
 struct Step {
     consumed: bool,
-    reread: String,
     commit: String,
 }
 
@@ -170,7 +131,6 @@ impl Step {
     fn commit(text: String) -> Self {
         Self {
             consumed: true,
-            reread: String::new(),
             commit: text,
         }
     }
@@ -179,7 +139,6 @@ impl Step {
     fn commit_and_pass(text: String) -> Self {
         Self {
             consumed: false,
-            reread: String::new(),
             commit: text,
         }
     }
@@ -190,11 +149,6 @@ impl Step {
 pub enum InputMode {
     /// すべての打鍵を日本語として入力する。
     Japanese,
-    /// 英文チェック。英文を未確定文字列として受け取り、確定するまで入力先に出さない。
-    /// 受け取っている間の綴りの訂正や訳は、エンジンの外で作って表示する。
-    English,
-    /// 英語か日本語かを判定しながら入力する。
-    Auto,
     /// 入力モードを切り替えるキー以外の打鍵を、そのまま入力先へ通す。
     Direct,
 }
@@ -205,18 +159,16 @@ pub enum Mode {
     Direct,
     Composing,
     Converting,
-    /// 英文チェックで、英文を受け取っている。`View::reading` がその英文。
-    Checking,
     /// 絵文字モード。`View::candidates` が一覧の絵文字、`View::emoji` がそのほかの内容。
     Emoji,
+    /// かよいじメニュー。`View::candidates` が項目。
+    Menu,
 }
 
 /// 候補ウインドウに表示する内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct View {
     pub input_mode: InputMode,
-    /// 次の入力を、判定せずに日本語として始めるかどうか。
-    pub forced: bool,
     pub mode: Mode,
     /// 入力中のかな。変換中は、候補を選んでいる文節の読み。
     pub reading: String,
@@ -227,103 +179,17 @@ pub struct View {
     pub page: usize,
     pub page_count: usize,
     pub emoji: Option<EmojiView>,
-    /// 変換中の文節ごとの表記。
+    /// 変換中の文節ごとの表記。文節を打ち直している間は、打っているかなを含む、文節ごとの表示。
     pub segments: Vec<String>,
-    /// `segments` の中で、候補を選んでいる文節。
+    /// `segments` の中で、候補を選んでいる (または打ち直している) 文節。
     pub focus: Option<usize>,
     /// 絞り込み中の読み (かな)。絞り込んでいなければ `None`。
     pub narrowing: Option<String>,
+    /// かなの入力中に区切りを付けた時の、ここまでの読みを変換した結果 (文節ごとの表記)。区切りが無ければ空。
+    pub live: Vec<String>,
 }
 
-#[derive(Debug)]
-struct Direct {
-    /// 直前の区切りから続いている英字。
-    word: String,
-    /// `word` がまだ確定されておらず、未確定文字列として表示されている。
-    pending: bool,
-    /// この単語の判定がまだ決まっていなければ true。
-    open: bool,
-    /// 直前の区切りの時点での `open`。単語を全部消した時に戻す。
-    open_at_boundary: bool,
-    last_key_ms: Option<u64>,
-    /// 英語として確定した直前の単語。`ForceJapanese` で読み直す対象。
-    recent: Option<Recent>,
-    /// 日本語を確定した直後で、まだ何も打鍵していない。
-    after_commit: bool,
-}
-
-impl Direct {
-    fn at_boundary() -> Self {
-        Self {
-            word: String::new(),
-            pending: false,
-            open: true,
-            open_at_boundary: true,
-            last_key_ms: None,
-            recent: None,
-            after_commit: false,
-        }
-    }
-
-    fn after_commit() -> Self {
-        Self {
-            after_commit: true,
-            ..Self::at_boundary()
-        }
-    }
-
-    /// 単語を英語と決める。未確定だった場合は、確定する文字列を返す。
-    fn close_word(&mut self) -> String {
-        self.open = false;
-        if !std::mem::take(&mut self.pending) {
-            return String::new();
-        }
-        self.word.clone()
-    }
-
-    /// 打鍵の間隔が空いた。ここまでの単語を英語として終え、次の打鍵から新しく判定する。
-    /// 未確定だった場合は、確定する文字列を返す。
-    fn break_sequence(&mut self) -> String {
-        let commit = self.close_word();
-        self.open = true;
-        self.open_at_boundary = true;
-        if !self.word.is_empty() {
-            self.recent = Some(Recent {
-                raw: std::mem::take(&mut self.word),
-                trailing: 0,
-            });
-        }
-        commit
-    }
-
-    /// 日本語として読み直す単語のうち、入力先に確定済みの文字列。判定中の単語は未確定なので含めない。
-    fn committed_reread(&self) -> String {
-        match (&self.recent, self.word.is_empty()) {
-            (_, false) if self.pending => String::new(),
-            (_, false) => self.word.clone(),
-            (Some(recent), true) => format!("{}{}", recent.raw, " ".repeat(recent.trailing)),
-            (None, true) => String::new(),
-        }
-    }
-
-    fn end_word(&mut self, open: bool) {
-        self.word.clear();
-        self.pending = false;
-        self.open = open;
-        self.open_at_boundary = open;
-        self.recent = None;
-        self.after_commit = false;
-    }
-}
-
-#[derive(Debug)]
-struct Recent {
-    raw: String,
-    /// 単語の後ろに入力された空白の数。
-    trailing: usize,
-}
-
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct ConvertingSegment {
     reading: String,
     candidates: Vec<Candidate>,
@@ -351,7 +217,7 @@ impl ConvertingSegment {
 }
 
 /// 候補の絞り込み。候補を選んでいる文節の候補を、打った読みで絞る。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Narrowing {
     /// 読みの元になった打鍵。
     raw: String,
@@ -377,12 +243,64 @@ impl Narrowing {
     }
 }
 
-#[derive(Debug)]
+/// かなの入力中に付けた、文節の区切り。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    /// 区切りの位置 (打鍵列の先頭からのバイト数)。
+    at: usize,
+    /// 「かな」キーで付けた区切り。語はここをまたげず、ローマ字もここで切って読む。false なら、打鍵が止まった
+    /// 位置に付けた手がかりで、またぐ語のコストを上げるだけ。
+    hard: bool,
+}
+
+/// 打鍵列を、「かな」キーで付けた区切りで分けたもの。それぞれを別々にローマ字として読む。
+fn pieces<'a>(raw: &'a str, marks: &[Mark]) -> Vec<(usize, &'a str)> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    for mark in marks.iter().filter(|mark| mark.hard && mark.at < raw.len()) {
+        pieces.push((start, &raw[start..mark.at]));
+        start = mark.at;
+    }
+    pieces.push((start, &raw[start..]));
+    pieces
+}
+
+/// 区切りごとの、入力中の表示。最後の区切りだけは、かなになっていない末尾の打鍵をそのまま出す。
+fn displayed_pieces(raw: &str, marks: &[Mark]) -> Vec<String> {
+    let pieces = pieces(raw, marks);
+    let last = pieces.len() - 1;
+    pieces
+        .into_iter()
+        .enumerate()
+        .map(|(index, (_, piece))| {
+            if index == last {
+                RomajiTable::global().parse(piece).display()
+            } else {
+                kana_reading(piece)
+            }
+        })
+        .collect()
+}
+
+/// 区切りを反映した読み。確定する時のかな。
+fn marked_reading(raw: &str, marks: &[Mark]) -> String {
+    pieces(raw, marks).into_iter().map(|(_, piece)| kana_reading(piece)).collect()
+}
+
+/// 変換する読みと、その前提。
+struct Plan {
+    reading: String,
+    hints: Hints,
+    /// 読みの中の英単語と、その始まりの位置 (文字数)。
+    english: Vec<(usize, String)>,
+}
+
+#[derive(Debug, Clone)]
 struct Converting {
     /// かなの元になった打鍵。
     raw: String,
-    /// 仮の日本語入力から変換を始めたかどうか。
-    tentative: bool,
+    /// かなの入力中に付けた区切り。かなに戻った時に引き継ぐ。
+    marks: Vec<Mark>,
     /// 文節。それぞれが 1 つ以上の候補を持つ。
     segments: Vec<ConvertingSegment>,
     /// 候補を選んでいる文節。
@@ -391,12 +309,19 @@ struct Converting {
     /// 利用者が区切り直した範囲を知るために覚えておく。カタカナにする変換は、文節に区切らずに
     /// 始めるので空にする。そこから区切り直しても、変換器の区切りを直したことにはならない。
     converted_ends: Vec<usize>,
+    /// 変換の前提にした区切り。文節を伸び縮みさせた時の後ろの変換と、変換の置き換えにも使う。
+    hints: Hints,
+    /// 読みの中の英単語と、その始まりの位置 (文字数)。文節を打ち直した時に、後ろの英単語を引き継ぐ。
+    english: Vec<(usize, String)>,
     narrowing: Option<Narrowing>,
     /// 変換を始めてから、まだ打鍵が無い。この間だけ、変換をほかの手段で選んだものに置き換えられる
-    /// (`Engine::prefer_conversion`)。カタカナにする変換では立てない。エンジンから取り出した時 (`take_composition`) にも落とす。
+    /// (`Engine::prefer_conversion`)。カタカナにする変換、英単語を含む変換、文節を打ち直した変換では立てない。
+    /// エンジンから取り出した時 (`take_composition`) にも落とす。
     untouched: bool,
     /// 変換を、ほかの手段で選んだものに置き換えた (`Engine::prefer_conversion`)。
     preferred: bool,
+    /// この変換を始める前に、利用者が見てかなに戻した変換。
+    rejected: Vec<String>,
 }
 
 impl Converting {
@@ -549,15 +474,134 @@ impl Converting {
     }
 }
 
+/// 変換中の文節の打ち直し。打ち直す文節の前後は、変換した時のまま表示する。
+#[derive(Debug, Clone)]
+struct Reentry {
+    /// 打ち直す前の変換。打ち直しをやめた時に戻る。打ち直す文節は `focus`。
+    original: Converting,
+}
+
+impl Reentry {
+    fn before(&self) -> &[ConvertingSegment] {
+        &self.original.segments[..self.original.focus]
+    }
+
+    fn after(&self) -> &[ConvertingSegment] {
+        &self.original.segments[self.original.focus + 1..]
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Composing {
+    /// 打鍵列。文節を打ち直した変換から戻った時は、かなが混ざる。
+    raw: String,
+    /// 文節の区切り。位置の昇順。
+    marks: Vec<Mark>,
+    /// 最後に文字か区切りを打った時刻。
+    last_key_ms: Option<u64>,
+    /// 変換中の文節を打ち直しているなら、その変換。`raw` は、打ち直している文節の分だけ。
+    reentry: Option<Box<Reentry>>,
+    /// 区切りを付けた時の、ここまでの読みを変換した結果 (文節ごとの表記)。
+    live: Vec<String>,
+    /// この入力で、利用者が見てかなに戻した変換。
+    rejected: Vec<String>,
+}
+
+impl Composing {
+    fn typing(c: char, time_ms: u64) -> Self {
+        Self {
+            raw: c.to_string(),
+            last_key_ms: Some(time_ms),
+            ..Self::default()
+        }
+    }
+
+    /// 入力中のかなの表示。
+    fn kana(&self) -> String {
+        displayed_pieces(&self.raw, &self.marks).concat()
+    }
+
+    /// 未確定文字列。文節を打ち直している間は、前後の文節の表記で挟む。
+    fn display(&self) -> String {
+        match &self.reentry {
+            Some(reentry) => {
+                let surfaces = |segments: &[ConvertingSegment]| -> String {
+                    segments.iter().map(ConvertingSegment::surface).collect()
+                };
+                format!("{}{}{}", surfaces(reentry.before()), self.kana(), surfaces(reentry.after()))
+            }
+            None => self.kana(),
+        }
+    }
+
+    /// 確定する時の文字列。かなになっていない末尾の `n` は「ん」にする。
+    fn committed_text(&self) -> String {
+        let kana = marked_reading(&self.raw, &self.marks);
+        match &self.reentry {
+            // 何も打っていない打ち直しは、打ち直す前の変換で確定する。表示のとおりに確定すると、その文節が消える。
+            Some(reentry) if self.raw.is_empty() => reentry.original.committed_text(),
+            Some(reentry) => {
+                let surfaces = |segments: &[ConvertingSegment]| -> String {
+                    segments.iter().map(ConvertingSegment::committed_surface).collect()
+                };
+                format!("{}{kana}{}", surfaces(reentry.before()), surfaces(reentry.after()))
+            }
+            None => kana,
+        }
+    }
+
+    /// 打鍵のほかの理由 (入力先の切り替え、ショートカット、入力モードの切り替え) で確定する時の文字列。
+    /// 表示のとおりに確定する。何も打っていない打ち直しだけは、打ち直す前の変換で確定する。
+    fn settled_text(&self) -> String {
+        match &self.reentry {
+            Some(reentry) if self.raw.is_empty() => reentry.original.committed_text(),
+            _ => self.display(),
+        }
+    }
+
+    /// 未確定文字列の文節ごとの表示。文節に分かれていなければ 1 つ。
+    fn shown_clauses(&self) -> Vec<String> {
+        let mut clauses: Vec<String> = Vec::new();
+        if let Some(reentry) = &self.reentry {
+            clauses.extend(reentry.before().iter().map(|segment| segment.surface().to_string()));
+            clauses.push(self.kana());
+            clauses.extend(reentry.after().iter().map(|segment| segment.surface().to_string()));
+        } else {
+            clauses = displayed_pieces(&self.raw, &self.marks);
+        }
+        clauses
+    }
+
+    fn has_mark_at_end(&self) -> bool {
+        self.marks.last().is_some_and(|mark| mark.at == self.raw.len())
+    }
+
+    /// 最後の区切りより後ろの打鍵。
+    fn last_piece(&self) -> &str {
+        pieces(&self.raw, &self.marks).last().map_or("", |(_, piece)| piece)
+    }
+}
+
 #[derive(Debug)]
 enum State {
-    Direct(Direct),
-    Composing {
-        raw: String,
-        /// 判定を経ずに始めた、仮の日本語入力。英語だと分かったら英字に戻す。
-        tentative: bool,
-    },
+    Idle,
+    Composing(Composing),
     Converting(Converting),
+}
+
+/// 利用者が取り消した入力。かよいじメニューで、言い直しの候補を出す。
+#[derive(Debug, Clone)]
+struct Cancelled {
+    raw: String,
+    /// 取り消す前に、利用者が見てかなに戻した変換。言い直しの候補には出さない。
+    rejected: Vec<String>,
+}
+
+/// かよいじメニュー。
+#[derive(Debug)]
+struct Menu {
+    items: Vec<String>,
+    selected: usize,
 }
 
 /// エンジンから取り出した、入力中の未確定文字列 (`Engine::take_composition`)。
@@ -575,23 +619,19 @@ impl Composition {
 }
 
 pub struct Engine {
-    detector: Detector,
+    converter: Converter,
     learning: Learning,
     config: EngineConfig,
     state: State,
-    /// 日本語を確定した後で、まだ英語の入力に戻っていない。
-    japanese_flow: bool,
-    /// 直前から続けて入力された英単語の数。
-    english_streak: u32,
     input_mode: InputMode,
-    /// 次の入力を、判定せずに日本語として始める。
-    force_next: bool,
     last_error: Option<io::Error>,
-    /// 英文チェックで受け取っている英文。
-    english: String,
     /// 絵文字モード。入っていなければ `None`。
     emoji_search: Option<EmojiSearch>,
-    /// 最後に「かな」が押された時刻。2 度押しを見分ける。
+    /// かよいじメニュー。出していなければ `None`。
+    menu: Option<Menu>,
+    /// 取り消した入力。新しいものが先頭。
+    cancelled: Vec<Cancelled>,
+    /// 何も入力していない時に、最後に「かな」が押された時刻。2 度押しを見分ける。
     last_henkan_ms: Option<u64>,
     /// 変換の先頭の候補を、外 (言語モデル) で選び直しているかどうか (`Engine::set_advised`)。
     advised: bool,
@@ -600,25 +640,19 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(mut detector: Detector, learning: Learning, config: EngineConfig) -> Self {
-        detector.set_config(config.detector.clone());
-        for (word, language, in_flow) in learning.languages() {
-            detector.learn(word, language, in_flow);
-        }
+    pub fn new(mut converter: Converter, learning: Learning, config: EngineConfig) -> Self {
         for words in learning.phrases() {
-            detector.converter_mut().learn_phrase(words);
+            converter.learn_phrase(words);
         }
         Self {
-            detector,
+            converter,
             learning,
-            state: State::Direct(Direct::at_boundary()),
-            japanese_flow: false,
-            english_streak: 0,
-            input_mode: config.kana_key_mode(),
-            force_next: false,
+            state: State::Idle,
+            input_mode: InputMode::Japanese,
             last_error: None,
-            english: String::new(),
             emoji_search: None,
+            menu: None,
+            cancelled: Vec::new(),
             last_henkan_ms: None,
             advised: false,
             learning_revision: 0,
@@ -626,20 +660,13 @@ impl Engine {
         }
     }
 
-    /// 設定を差し替える。「かな」キーで入る入力モードが変わり、今がその側のモードなら、
-    /// 新しいモードへ切り替える。戻り値は、切り替えに伴って入力先に対して行うこと。
-    pub fn set_config(&mut self, config: EngineConfig) -> Output {
-        self.detector.set_config(config.detector.clone());
+    /// 設定を差し替える。入力中の文字列は変えない。
+    pub fn set_config(&mut self, config: EngineConfig) {
         self.config = config;
-        // 直接入力と英文チェックは、「かな」キーで入るモードが変わっても、そのまま続ける。
-        if matches!(self.input_mode, InputMode::Direct | InputMode::English) {
-            return self.output(Step::consume());
-        }
-        self.set_input_mode(self.config.kana_key_mode())
     }
 
-    pub fn detector(&self) -> &Detector {
-        &self.detector
+    pub fn converter(&self) -> &Converter {
+        &self.converter
     }
 
     /// 学習内容の保存に失敗していれば、その原因を取り出す。
@@ -649,32 +676,13 @@ impl Engine {
 
     /// 未確定文字列を捨てて、最初の状態に戻す。入力モードは変えない。
     pub fn reset(&mut self) {
-        self.state = State::Direct(Direct::at_boundary());
-        self.japanese_flow = false;
-        self.english_streak = 0;
-        self.force_next = false;
-        self.english.clear();
+        self.state = State::Idle;
         self.emoji_search = None;
+        self.menu = None;
     }
 
     pub fn input_mode(&self) -> InputMode {
         self.input_mode
-    }
-
-    /// 「かな」キーで入る入力モード。
-    pub fn kana_key_mode(&self) -> InputMode {
-        self.config.kana_key_mode()
-    }
-
-    /// `Key::ForceJapanese` を渡すと入力先から消すことになる、確定済みの文字列 (`Output::reread`)。
-    ///
-    /// 読み直しは単語を日本語として覚えるので、入力先は打鍵を渡す前にこの文字列がキャレットの
-    /// 手前にあることを確かめる。無ければ、打鍵を渡さない。
-    pub fn reread_target(&self) -> String {
-        match &self.state {
-            State::Direct(direct) if self.input_mode == InputMode::Auto => direct.committed_reread(),
-            _ => String::new(),
-        }
     }
 
     /// 入力モードを切り替える。入力中の文字列は確定する。
@@ -683,21 +691,10 @@ impl Engine {
         if mode == self.input_mode {
             return self.output(step);
         }
-        step.commit = match &self.state {
-            // 自動切り替えから直接入力にするのは、日本語と判定されたのを取り消す操作でもある。
-            // 打鍵したままの英字で確定する。
-            State::Composing { raw, .. } if self.leaves_auto_for_direct(mode) => raw.clone(),
-            State::Converting(converting) if self.leaves_auto_for_direct(mode) => converting.raw.clone(),
-            State::Converting(converting) => converting.committed_text(),
-            _ => self.preedit(),
-        };
+        step.commit = self.composition_text();
         self.reset();
         self.input_mode = mode;
         self.output(step)
-    }
-
-    fn leaves_auto_for_direct(&self, mode: InputMode) -> bool {
-        self.input_mode == InputMode::Auto && mode == InputMode::Direct
     }
 
     /// 未確定文字列を、表示されているとおりに確定する。入力先が切り替わる時に呼ぶ。
@@ -712,24 +709,25 @@ impl Engine {
     pub fn composition_text(&self) -> String {
         match &self.state {
             State::Converting(converting) => converting.committed_text(),
-            _ => self.preedit(),
+            State::Composing(composing) => composing.settled_text(),
+            // かよいじメニューと絵文字モードの間は、未確定文字列が無い。
+            State::Idle => String::new(),
         }
     }
 
     /// 入力中の未確定文字列を、変換の状態ごと取り出す。エンジンは、何も入力していない状態に戻る。
     /// 別の入力先で続ける時 (テキストパッドを開いた時) に使う。
     ///
-    /// 取り出すのは、かなの入力中と変換中だけ。判定中の英字は、移る間に打鍵の間隔が空いて英語に確定するものなので、
-    /// 取り出さない。英文チェックの英文と絵文字モードの検索語も取り出さない。
+    /// 取り出すのは、かなの入力中と変換中だけ。絵文字モードの検索語は取り出さない。
     pub fn take_composition(&mut self) -> Option<Composition> {
-        if self.emoji_search.is_some() || self.input_mode == InputMode::English {
+        if self.emoji_search.is_some() {
             return None;
         }
-        if !matches!(self.state, State::Composing { .. } | State::Converting(_)) {
+        if !matches!(self.state, State::Composing(_) | State::Converting(_)) {
             return None;
         }
         let text = self.composition_text();
-        let mut state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
+        let mut state = std::mem::replace(&mut self.state, State::Idle);
         // 取り出した変換は、別の入力先 (テキストパッド) に出し直される。出し直した後に置き換えない。
         if let State::Converting(converting) = &mut state {
             converting.untouched = false;
@@ -748,7 +746,7 @@ impl Engine {
     /// 戻せるのは、取り出した後に何も入力しておらず、入力モードも変わっていない時だけ。戻せない時は、
     /// 受け取ったものをそのまま返す。呼び出し側は、文字列 (`Composition::text`) として扱う。
     pub fn restore_composition(&mut self, composition: Composition) -> Result<Output, Composition> {
-        let idle = self.emoji_search.is_none() && self.preedit().is_empty();
+        let idle = self.emoji_search.is_none() && self.menu.is_none() && self.preedit().is_empty();
         if !idle || self.input_mode != composition.input_mode {
             return Err(composition);
         }
@@ -758,18 +756,14 @@ impl Engine {
 
     /// 現在の未確定文字列。
     pub fn preedit(&self) -> String {
-        // 絵文字モードの検索語は、候補ウインドウにだけ出す。入力先に未確定文字列として出すと、
-        // 入力先が切り替わった時などに、検索語が確定されてしまう。
-        if self.emoji_search.is_some() {
+        // 絵文字モードの検索語とかよいじメニューは、候補ウインドウにだけ出す。入力先に未確定文字列として
+        // 出すと、入力先が切り替わった時などに、検索語が確定されてしまう。
+        if self.emoji_search.is_some() || self.menu.is_some() {
             return String::new();
         }
-        if self.input_mode == InputMode::English {
-            return self.english.clone();
-        }
         match &self.state {
-            State::Direct(direct) if direct.pending => direct.word.clone(),
-            State::Direct(_) => String::new(),
-            State::Composing { raw, .. } => RomajiTable::global().parse(raw).display(),
+            State::Idle => String::new(),
+            State::Composing(composing) => composing.display(),
             State::Converting(converting) => converting.display(),
         }
     }
@@ -777,7 +771,6 @@ impl Engine {
     pub fn view(&self) -> View {
         let idle = View {
             input_mode: self.input_mode,
-            forced: self.force_next,
             mode: Mode::Direct,
             reading: String::new(),
             candidates: Vec::new(),
@@ -788,6 +781,7 @@ impl Engine {
             segments: Vec::new(),
             focus: None,
             narrowing: None,
+            live: Vec::new(),
         };
         if let Some(search) = &self.emoji_search {
             return View {
@@ -798,18 +792,26 @@ impl Engine {
                 ..idle
             };
         }
-        if self.input_mode == InputMode::English {
+        if let Some(menu) = &self.menu {
             return View {
-                mode: Mode::Checking,
-                reading: self.english.clone(),
+                mode: Mode::Menu,
+                candidates: menu.items.clone(),
+                selected: (!menu.items.is_empty()).then_some(menu.selected),
+                page_count: 1,
                 ..idle
             };
         }
         match &self.state {
-            State::Direct(_) => idle,
-            State::Composing { raw, .. } => View {
+            State::Idle => idle,
+            State::Composing(composing) => View {
                 mode: Mode::Composing,
-                reading: RomajiTable::global().parse(raw).display(),
+                reading: composing.kana(),
+                segments: match &composing.reentry {
+                    Some(_) => composing.shown_clauses(),
+                    None => Vec::new(),
+                },
+                focus: composing.reentry.as_ref().map(|reentry| reentry.original.focus),
+                live: composing.live.clone(),
                 ..idle
             },
             State::Converting(converting) => {
@@ -841,91 +843,50 @@ impl Engine {
         }
     }
 
-    /// 判定中の単語を英語として確定する時刻。判定中の単語が無ければ `None`。
-    /// この時刻を過ぎても打鍵が無ければ、`handle_timeout` を呼ぶ。
-    pub fn timeout_deadline(&self) -> Option<u64> {
-        match &self.state {
-            State::Direct(direct) if direct.pending => {
-                direct.last_key_ms.map(|last| last + self.config.sequence_timeout_ms)
-            }
-            _ => None,
-        }
-    }
-
-    /// 打鍵の間隔が空いた時に呼ぶ。判定中の単語があれば、英語として確定する。
-    pub fn handle_timeout(&mut self, time_ms: u64) -> Output {
-        let mut step = Step::consume();
-        let state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
-        self.state = match state {
-            State::Direct(mut direct) => {
-                step.commit = self.break_if_timed_out(&mut direct, time_ms);
-                State::Direct(direct)
-            }
-            other => other,
-        };
-        self.output(step)
-    }
-
-    /// 打鍵の間隔が空いていれば、ここまでの単語を終える。確定する文字列を返す。
-    fn break_if_timed_out(&mut self, direct: &mut Direct, time_ms: u64) -> String {
-        if !self.config.is_timed_out(direct.last_key_ms, time_ms) {
-            return String::new();
-        }
-        direct.last_key_ms = None;
-        if !direct.word.is_empty() {
-            self.count_english_word();
-        }
-        direct.break_sequence()
-    }
-
     /// 打鍵を 1 つ処理する。`time_ms` は単調増加する時刻。
     pub fn handle(&mut self, key: Key, time_ms: u64) -> Output {
-        // どのキーでも、変換に手を付けたとみなす。日本語入力の「かな」のように、変換を変えずに戻るキーも含める。
+        // どのキーでも、変換に手を付けたとみなす。
         self.touch();
         if self.emoji_search.is_some() && key != Key::Muhenkan {
             return self.handle_emoji(key);
         }
-        // 2 度押しを数えるのは、何も入力していない時の「かな」だけ。自動切り替えでは、入力中の「かな」は
-        // 変換と次の候補に使うので、続けて押すのが普通の操作になる。
-        let counts = key == Key::Henkan
-            && self.config.english_check
-            && self.input_mode != InputMode::English
-            && self.preedit().is_empty();
-        if !counts {
-            // 間にほかのキーを挟んだ「かな」は、続けて 2 度押したことにしない。
-            self.last_henkan_ms = None;
-        } else if self.pressed_henkan_twice(time_ms) {
-            return self.set_input_mode(InputMode::English);
-        }
         if key == Key::Muhenkan {
             // 直接入力の時は、何も変えない。入力先へ通すと、このキーで空白を入力する入力先がある。
+            self.last_henkan_ms = None;
             return self.set_input_mode(InputMode::Direct);
         }
         if self.input_mode == InputMode::Direct {
             return match key {
-                Key::Henkan => self.set_input_mode(self.config.kana_key_mode()),
+                Key::Henkan => {
+                    // 直接入力から戻る「かな」も、2 度押しの 1 度目に数える。
+                    self.last_henkan_ms = Some(time_ms);
+                    self.set_input_mode(InputMode::Japanese)
+                }
                 _ => Output::default(),
             };
         }
-        if self.input_mode == InputMode::English {
-            return self.handle_english(key);
+        if self.menu.is_some() {
+            if let Some(output) = self.handle_menu(key) {
+                return output;
+            }
         }
-        if key == Key::Henkan && self.input_mode != self.config.kana_key_mode() {
-            // 入力ソースの一覧で、設定と違う側のモードが選ばれている。「かな」は設定の側のモードに入る。
-            return self.set_input_mode(self.config.kana_key_mode());
-        }
-        if self.input_mode == InputMode::Japanese && key == Key::Henkan {
-            // すでに日本語入力なので、何も変えない。
+        // 2 度押しを数えるのは、何も入力していない時の「かな」だけ。入力中の「かな」は、文節の区切りと
+        // 打ち直しに使う。
+        if key == Key::Henkan && matches!(self.state, State::Idle) {
+            if self.pressed_henkan_twice(time_ms) {
+                self.open_menu();
+            }
             return self.output(Step::consume());
         }
+        // 間にほかのキーを挟んだ「かな」は、続けて 2 度押したことにしない。
+        self.last_henkan_ms = None;
         if let Some(output) = self.leave_japanese_for_english(key) {
             return output;
         }
-        let state = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()));
+        let state = std::mem::replace(&mut self.state, State::Idle);
         let step = match state {
-            State::Direct(_) if self.input_mode == InputMode::Japanese => self.japanese_idle_key(key),
-            State::Direct(direct) => self.handle_direct(direct, key, time_ms),
-            State::Composing { raw, tentative } => self.handle_composing(raw, tentative, key, time_ms),
+            State::Idle => self.idle_key(key, time_ms),
+            State::Composing(composing) => self.handle_composing(composing, key, time_ms),
             State::Converting(converting) => self.handle_converting(converting, key, time_ms),
         };
         self.output(step)
@@ -945,6 +906,55 @@ impl Engine {
     /// 選び直した直後の打鍵は、切り替えの一部としてエンジンに渡さない。
     pub fn mark_henkan(&mut self, time_ms: u64) {
         self.last_henkan_ms = Some(time_ms);
+    }
+
+    /// かよいじメニューを出す。項目は、取り消した入力の言い直しの候補。新しく取り消したものが先。
+    fn open_menu(&mut self) {
+        let mut items: Vec<String> = Vec::new();
+        for cancelled in &self.cancelled {
+            for conversion in self.converter.corrections(&cancelled.raw, &cancelled.rejected, CORRECTIONS_PER_INPUT) {
+                if !items.contains(&conversion.surface) {
+                    items.push(conversion.surface);
+                }
+            }
+        }
+        items.truncate(self.config.candidates_per_page.max(1));
+        self.menu = Some(Menu { items, selected: 0 });
+    }
+
+    /// かよいじメニューの打鍵。矢印や Space で選び、Enter か数字で確定する。打鍵を処理し終えたら出力を返す。
+    /// `None` なら、メニューを閉じた上で、打鍵を普段どおりに処理する。
+    fn handle_menu(&mut self, key: Key) -> Option<Output> {
+        let menu = self.menu.as_mut().expect("the menu is open");
+        let count = menu.items.len();
+        let chosen = match key {
+            Key::Down | Key::Space | Key::Tab | Key::Henkan | Key::Right if count > 0 => {
+                menu.selected = (menu.selected + 1) % count;
+                return Some(self.output(Step::consume()));
+            }
+            Key::Up | Key::Left if count > 0 => {
+                menu.selected = (menu.selected + count - 1) % count;
+                return Some(self.output(Step::consume()));
+            }
+            Key::Enter if count > 0 => Some(menu.selected),
+            Key::Char(digit @ '1'..='9') if (digit as usize - '1' as usize) < count => Some(digit as usize - '1' as usize),
+            Key::Escape | Key::Backspace => {
+                self.menu = None;
+                return Some(self.output(Step::consume()));
+            }
+            // 項目が無い時の Enter や矢印は、閉じるだけにする。入力先に通すと、メニューを見ている間に改行が入る。
+            Key::Enter | Key::Down | Key::Up | Key::Left | Key::Right | Key::Space | Key::Tab | Key::Henkan => {
+                self.menu = None;
+                return Some(self.output(Step::consume()));
+            }
+            _ => None,
+        };
+        let menu = self.menu.take().expect("the menu is open");
+        let index = chosen?;
+        let text = menu.items[index].clone();
+        // 言い直した入力は、もう候補に出さない。
+        self.cancelled.clear();
+        Some(self.output(Step::commit(text)))
     }
 
     /// 絵文字モードの打鍵。文字で検索語を打ち、矢印で選び、Enter で確定する。
@@ -989,7 +999,7 @@ impl Engine {
             Key::Enter => match search.chosen() {
                 Some(text) => {
                     self.emoji_search = None;
-                    self.finish_japanese();
+                    self.state = State::Idle;
                     Step::commit(text)
                 }
                 None => Step::consume(),
@@ -1005,103 +1015,50 @@ impl Engine {
                 self.emoji_search = None;
                 Step::pass()
             }
-            Key::Henkan | Key::Muhenkan | Key::ForceJapanese | Key::ForceEnglish | Key::Katakana => Step::consume(),
+            Key::Henkan | Key::Muhenkan | Key::ForceEnglish | Key::Katakana => Step::consume(),
         };
         self.output(step)
-    }
-
-    /// 英文チェックの打鍵。文字は英文に足し、Enter で確定する。英文が空の間は、文字以外の
-    /// キーを入力先に通す。
-    fn handle_english(&mut self, key: Key) -> Output {
-        let step = match key {
-            Key::Henkan => return self.set_input_mode(self.config.kana_key_mode()),
-            Key::Char(c) => {
-                self.english.push(c);
-                Step::consume()
-            }
-            // 英文が空の間に Esc を押したら、英文チェックをやめる。
-            Key::Escape if self.english.is_empty() => return self.set_input_mode(InputMode::Direct),
-            _ if self.english.is_empty() => Step::pass(),
-            Key::Space => {
-                self.english.push(' ');
-                Step::consume()
-            }
-            Key::Backspace => {
-                self.english.pop();
-                Step::consume()
-            }
-            Key::Enter => Step::commit(std::mem::take(&mut self.english)),
-            Key::Escape => {
-                self.english.clear();
-                Step::consume()
-            }
-            // Option や Command を付けた打鍵は、英文を確定してから入力先に通す。
-            Key::Other => Step::commit_and_pass(std::mem::take(&mut self.english)),
-            // 英文を受け取っている間は、矢印などを入力先に通さない。通すと、未確定文字列を
-            // 表示したままキャレットが動く。
-            _ => Step::consume(),
-        };
-        self.output(step)
-    }
-
-    /// 英文チェックで受け取っている英文を、訂正した文に置き換える。
-    /// 英文を受け取っていなければ何もせず、打鍵を消費しなかったことにして返す。
-    pub fn replace_english(&mut self, text: &str) -> Output {
-        if self.input_mode != InputMode::English || self.english.is_empty() {
-            return self.output(Step::pass());
-        }
-        self.english = text.to_string();
-        self.output(Step::consume())
     }
 
     fn output(&self, step: Step) -> Output {
+        let lengths = |clauses: Vec<String>| -> Vec<usize> {
+            clauses.iter().map(|clause| clause.chars().count()).filter(|&length| length > 0).collect()
+        };
+        let (focus, caret, clauses) = match &self.state {
+            _ if self.emoji_search.is_some() || self.menu.is_some() => (None, None, Vec::new()),
+            State::Idle => (None, None, Vec::new()),
+            State::Converting(converting) => (Some(converting.focus_range()), None, lengths(converting.shown_surfaces())),
+            State::Composing(composing) => match &composing.reentry {
+                Some(reentry) => {
+                    let start: usize = reentry.before().iter().map(|segment| segment.surface().chars().count()).sum();
+                    let length = composing.kana().chars().count();
+                    (Some((start, length)), Some(start + length), lengths(composing.shown_clauses()))
+                }
+                // 区切りが無ければ、文節に分けない。
+                None if composing.marks.iter().any(|mark| mark.hard) => (None, None, lengths(composing.shown_clauses())),
+                None => (None, None, Vec::new()),
+            },
+        };
         Output {
             consumed: step.consumed,
-            reread: step.reread,
             commit: step.commit,
             preedit: self.preedit(),
-            focus: match &self.state {
-                State::Converting(converting) => Some(converting.focus_range()),
-                _ => None,
-            },
-            clauses: match &self.state {
-                State::Converting(converting) => converting
-                    .shown_surfaces()
-                    .iter()
-                    .map(|surface| surface.chars().count())
-                    .collect(),
-                _ => Vec::new(),
-            },
+            focus,
+            caret,
+            clauses,
         }
     }
 
-    fn context(&self) -> Context {
-        if self.japanese_flow {
-            Context::AfterJapanese
-        } else if self.english_streak > 0 {
-            Context::AfterEnglish
-        } else {
-            Context::Neutral
-        }
-    }
-
-    fn count_english_word(&mut self) {
-        self.english_streak += 1;
-        if self.english_streak >= self.config.english_words_to_leave_japanese {
-            self.japanese_flow = false;
-        }
-    }
-
-    /// 日本語入力で、何も入力していない時に英語を打ち始めたら、直接入力にする (設定で有効な時)。
+    /// 何も入力していない時に英語を打ち始めたら、直接入力にする (設定で有効な時)。
     /// 英語を打ち始めていなければ `None`。打った文字は、直接入力にした後の打鍵として入力先に通す。
     /// スペースも抜ける。日本語の文の中でスペースを打つのは、たいてい英語の前だから。
     fn leave_japanese_for_english(&mut self, key: Key) -> Option<Output> {
-        if self.input_mode != InputMode::Japanese || !self.config.leave_japanese_for_english {
+        if !self.config.leave_japanese_for_english {
             return None;
         }
         // 抜けるのは、何も入力していない時だけ。何文字か入力している途中の大文字や英語らしい並びは、
         // 打ち間違いとみなして日本語入力を続ける。
-        if !self.preedit().is_empty() {
+        if !matches!(self.state, State::Idle) {
             return None;
         }
         let c = match key {
@@ -1117,387 +1074,403 @@ impl Engine {
         Some(self.output(Step::commit_and_pass(String::new())))
     }
 
-    /// 日本語入力で、入力中の文字列が無い時の打鍵。文字のキーは、記号も含めて日本語の入力を始める。
+    /// 入力中の文字列が無い時の打鍵。文字のキーは、記号も含めて日本語の入力を始める。
     /// それ以外のキーは入力先のもの。
-    fn japanese_idle_key(&mut self, key: Key) -> Step {
+    fn idle_key(&mut self, key: Key, time_ms: u64) -> Step {
         let Key::Char(c) = key else {
             return Step::pass();
         };
-        self.state = State::Composing {
-            raw: c.to_string(),
-            tentative: false,
-        };
+        self.state = State::Composing(Composing::typing(c, time_ms));
         Step::consume()
     }
 
-    fn handle_direct(&mut self, mut direct: Direct, key: Key, time_ms: u64) -> Step {
-        // タイマーより先に次の打鍵が届いた場合も、間隔が空いていれば単語を終える。
-        let timed_out_word = self.break_if_timed_out(&mut direct, time_ms);
-        let mut step = self.direct_key(direct, key, time_ms);
-        if !timed_out_word.is_empty() {
-            if let Some(rest) = step.reread.strip_suffix(timed_out_word.as_str()) {
-                // たった今確定するはずだった単語を読み直す。確定も削除もしなかったことにする。
-                step.reread = rest.to_string();
-                return step;
-            }
-        }
-        step.commit.insert_str(0, &timed_out_word);
-        step
-    }
-
-    fn direct_key(&mut self, mut direct: Direct, key: Key, time_ms: u64) -> Step {
+    fn handle_composing(&mut self, mut composing: Composing, key: Key, time_ms: u64) -> Step {
         match key {
-            // 変換キーで日本語を指定された後の入力は、記号も含めて判定せずに日本語として始める。
-            Key::Char(c) if self.force_next && !direct.pending => {
-                self.force_next = false;
-                self.state = State::Composing {
-                    raw: c.to_string(),
-                    tentative: false,
-                };
-                Step::consume()
-            }
-            Key::Char(c)
-                if c.is_ascii_lowercase() && self.japanese_flow && direct.open && direct.word.is_empty() =>
-            {
-                self.state = State::Composing {
-                    raw: c.to_string(),
-                    tentative: true,
-                };
-                Step::consume()
-            }
-            Key::Char(c) if extends_word(&direct, c) => {
-                direct.recent = None;
-                direct.after_commit = false;
-                direct.word.push(c);
-                direct.last_key_ms = Some(time_ms);
-                if !direct.open {
-                    self.state = State::Direct(direct);
-                    return Step::pass();
-                }
-                match self.detector.evaluate_prefix(&direct.word, self.context()) {
-                    Verdict::Japanese => {
-                        self.state = State::Composing {
-                            raw: direct.word,
-                            tentative: false,
-                        };
-                        Step::consume()
-                    }
-                    Verdict::English => {
-                        direct.pending = true;
-                        let word = direct.close_word();
-                        self.state = State::Direct(direct);
-                        Step::commit(word)
-                    }
-                    Verdict::Undetermined => {
-                        direct.pending = true;
-                        self.state = State::Direct(direct);
-                        Step::consume()
-                    }
-                }
-            }
-            Key::Char(c) if c.is_ascii_alphabetic() => {
-                // 大文字を含む単語は英語。
-                direct.recent = None;
-                direct.after_commit = false;
-                direct.word.push(c);
-                direct.last_key_ms = Some(time_ms);
-                let was_pending = direct.pending;
-                let word = direct.close_word();
-                self.state = State::Direct(direct);
-                if was_pending {
-                    Step::commit(word)
-                } else {
-                    Step::pass()
-                }
-            }
-            Key::Space => {
-                if self.word_is_japanese(&direct) {
-                    // 空白は変換の指示として受け取る。
-                    return self.begin_conversion(direct.word, false, false);
-                }
-                let commit = direct.close_word();
-                if direct.word.is_empty() {
-                    if let Some(recent) = &mut direct.recent {
-                        recent.trailing += 1;
-                    }
-                } else {
-                    self.count_english_word();
-                    direct.recent = Some(Recent {
-                        raw: std::mem::take(&mut direct.word),
-                        trailing: 1,
+            Key::Char(c) => {
+                if self.paused(&composing, time_ms) {
+                    composing.marks.push(Mark {
+                        at: composing.raw.len(),
+                        hard: false,
                     });
                 }
-                direct.open = true;
-                direct.open_at_boundary = true;
-                direct.after_commit = false;
-                direct.last_key_ms = Some(time_ms);
-                self.state = State::Direct(direct);
-                Step::commit_and_pass(commit)
-            }
-            // 日本語を確定した直後の句読点は「、」「。」にする。
-            Key::Char(c @ (',' | '.')) if direct.after_commit => {
-                self.state = State::Direct(direct);
-                Step::commit(japanese_punctuation(c).to_string())
-            }
-            Key::Char(c @ (',' | '.')) if self.word_is_japanese(&direct) => {
-                let mut raw = direct.word;
-                raw.push(c);
-                self.state = State::Composing { raw, tentative: false };
-                Step::consume()
-            }
-            Key::Char(c) => {
-                // 記号の後ろは、パス・識別子・URL の続きであることが多い。空白か開き括弧が来るまで
-                // 判定しない。単語に続かない数字は、「3つ」のように日本語が続くことがあるので区切らない。
-                let open = if c.is_ascii_digit() && direct.word.is_empty() {
-                    direct.open
-                } else {
-                    matches!(c, '(' | '[' | '{' | '"' | '\'' | '<')
-                };
-                let commit = direct.close_word();
-                if !direct.word.is_empty() {
-                    self.count_english_word();
-                }
-                direct.end_word(open);
-                direct.last_key_ms = Some(time_ms);
-                self.state = State::Direct(direct);
-                Step::commit_and_pass(commit)
-            }
-            Key::Enter | Key::Tab => {
-                let commit = direct.close_word();
-                if !direct.word.is_empty() {
-                    self.count_english_word();
-                }
-                direct.end_word(true);
-                self.state = State::Direct(direct);
-                Step::commit_and_pass(commit)
-            }
-            Key::Backspace => {
-                direct.recent = None;
-                direct.after_commit = false;
-                if direct.pending {
-                    direct.word.pop();
-                    direct.pending = !direct.word.is_empty();
-                    self.state = State::Direct(direct);
-                    return Step::consume();
-                }
-                direct.word.pop();
-                if direct.word.is_empty() {
-                    direct.open = direct.open_at_boundary;
-                }
-                direct.last_key_ms = Some(time_ms);
-                self.state = State::Direct(direct);
-                Step::pass()
-            }
-            Key::ForceJapanese => self.force_japanese(direct),
-            Key::Henkan if direct.pending => {
-                self.state = State::Composing {
-                    raw: direct.word,
-                    tentative: false,
-                };
+                composing.raw.push(c);
+                composing.last_key_ms = Some(time_ms);
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
                 Step::consume()
             }
             Key::Henkan => {
-                self.force_next = true;
-                self.state = State::Direct(direct);
-                Step::consume()
-            }
-            Key::Katakana if direct.pending => self.begin_conversion(direct.word, false, true),
-            Key::Escape | Key::ForceEnglish if direct.pending => {
-                let word = direct.close_word();
-                self.state = State::Direct(direct);
-                Step::commit(word)
-            }
-            Key::ForceEnglish | Key::Katakana | Key::Muhenkan => {
-                self.state = State::Direct(direct);
-                Step::pass()
-            }
-            Key::Escape
-            | Key::Up
-            | Key::Down
-            | Key::Left
-            | Key::Right
-            | Key::ShiftLeft
-            | Key::ShiftRight
-            | Key::Other => {
-                let commit = direct.close_word();
-                self.reset();
-                Step::commit_and_pass(commit)
-            }
-        }
-    }
-
-    /// 英字に戻す操作を、単語の言語の訂正として覚えるかどうか。日本語入力では、利用者は言語を
-    /// 自分で選んでいる。判定を直しているのではないので、覚えない。
-    fn learns_language(&self) -> bool {
-        self.input_mode == InputMode::Auto
-    }
-
-    fn word_is_japanese(&self, direct: &Direct) -> bool {
-        direct.pending && self.detector.evaluate_word(&direct.word, self.context()) == Verdict::Japanese
-    }
-
-    fn force_japanese(&mut self, direct: Direct) -> Step {
-        // 確定済みの単語は、入力先から消してから読み直す。
-        let reread = direct.committed_reread();
-        let raw = match (&direct.recent, direct.word.is_empty()) {
-            (_, false) if direct.pending => direct.word.clone(),
-            (_, false) => direct.word.to_lowercase(),
-            (Some(recent), true) => recent.raw.to_lowercase(),
-            (None, true) => {
-                self.state = State::Direct(direct);
-                return Step::pass();
-            }
-        };
-        if RomajiTable::global().parse(&raw).converted_count() == 0 {
-            self.state = State::Direct(direct);
-            return Step::pass();
-        }
-        self.learn_language(&raw, Language::Japanese, false);
-        self.state = State::Composing { raw, tentative: false };
-        Step {
-            consumed: true,
-            reread,
-            commit: String::new(),
-        }
-    }
-
-    fn handle_composing(&mut self, mut raw: String, tentative: bool, key: Key, time_ms: u64) -> Step {
-        // 仮の日本語入力で、単語の区切りになる文字が来た。単語が英語なら英字に戻す。
-        let ends_word = match key {
-            Key::Space => true,
-            Key::Char(c) => !c.is_ascii_alphabetic() && !continues_romaji(&raw, c),
-            _ => false,
-        };
-        if tentative
-            && ends_word
-            && is_word(&raw)
-            && self.detector.evaluate_word(&raw, Context::AfterJapanese) == Verdict::English
-        {
-            return self.revert_and_pass(raw, key, time_ms);
-        }
-        match key {
-            Key::Char(c) => {
-                raw.push(c);
-                // ローマ字として読めない英字が混ざった時点で、英単語だと分かる。
-                let is_english = tentative
-                    && raw.bytes().all(|b| b.is_ascii_alphabetic())
-                    && RomajiTable::global()
-                        .parse(&raw)
-                        .segments
-                        .iter()
-                        .any(|segment| !segment.converted);
-                if is_english {
-                    return self.revert_to_english(raw, None, time_ms);
+                let end = composing.raw.len();
+                if let Some(mark) = composing.marks.last_mut().filter(|mark| mark.at == end) {
+                    // 打鍵が止まって付いた手がかりを、利用者が付けた区切りにする。
+                    mark.hard = true;
+                } else if end > 0 {
+                    // 何も打っていない所 (打ち直しを始めた直後) には、区切りを付けない。
+                    composing.marks.push(Mark { at: end, hard: true });
                 }
-                self.state = State::Composing { raw, tentative };
+                composing.last_key_ms = Some(time_ms);
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
                 Step::consume()
             }
-            Key::Space | Key::Henkan => self.begin_conversion(raw, tentative, false),
-            Key::Katakana => self.begin_conversion(raw, tentative, true),
+            Key::Space if composing.raw.is_empty() => self.cancel_reentry(composing),
+            Key::Space => self.begin_conversion(composing, false),
+            Key::Katakana if composing.raw.is_empty() => self.cancel_reentry(composing),
+            Key::Katakana => self.begin_conversion(composing, true),
             Key::Enter => {
-                let text: String = RomajiTable::global()
-                    .parse(&raw)
-                    .finalize()
-                    .iter()
-                    .map(|segment| segment.out.as_str())
-                    .collect();
-                self.finish_japanese();
+                let text = composing.committed_text();
+                self.state = State::Idle;
                 Step::commit(text)
             }
             Key::Backspace => {
-                raw.truncate(raw.len() - backspace_len(&raw));
-                self.state = if raw.is_empty() {
-                    State::Direct(Direct::at_boundary())
+                if composing.raw.is_empty() {
+                    return self.cancel_reentry(composing);
+                }
+                let end = composing.raw.len();
+                // 末尾に残った手がかりは、利用者には見えない。それを消すだけの Backspace にはしない。
+                composing.marks.retain(|mark| mark.hard || mark.at < end);
+                if composing.has_mark_at_end() {
+                    // 区切りの直後の Backspace は、区切りを消す。
+                    composing.marks.pop();
                 } else {
-                    State::Composing { raw, tentative }
-                };
+                    let length = backspace_len(composing.last_piece());
+                    composing.raw.truncate(composing.raw.len() - length);
+                    let end = composing.raw.len();
+                    composing.marks.retain(|mark| mark.at <= end && mark.at > 0);
+                }
+                if composing.raw.is_empty() && composing.reentry.is_none() {
+                    return Step::consume();
+                }
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
                 Step::consume()
             }
-            // 日本語入力での Esc は、入力の取り消し。
-            Key::Escape if self.input_mode == InputMode::Japanese => Step::consume(),
-            Key::Escape | Key::ForceEnglish => {
-                let learn_in_flow = self.learns_language().then_some(tentative);
-                self.revert_to_english(raw, learn_in_flow, time_ms)
-            }
-            Key::ForceJapanese => {
-                self.state = State::Composing { raw, tentative: false };
+            Key::Escape if composing.reentry.is_some() => self.cancel_reentry(composing),
+            // Esc は、入力の取り消し。かよいじメニューで言い直せるように、取り消した入力を覚えておく。
+            Key::Escape => {
+                self.remember_cancelled(composing);
                 Step::consume()
             }
+            Key::ForceEnglish if composing.reentry.is_some() => {
+                self.state = State::Composing(composing);
+                Step::consume()
+            }
+            Key::ForceEnglish => Step::commit(composing.raw),
             // 日本語の入力は、確定の操作があるまで続ける。カーソル移動のキーでは確定しない。
             Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right | Key::ShiftLeft | Key::ShiftRight => {
-                self.state = State::Composing { raw, tentative };
+                self.state = State::Composing(composing);
                 Step::consume()
             }
             Key::Muhenkan => unreachable!("handled before the state"),
             Key::Other => {
                 // ショートカットは入力先のもの。表示されているとおりに確定してから渡す。
-                let text = RomajiTable::global().parse(&raw).display();
+                let text = composing.settled_text();
                 self.reset();
                 Step::commit_and_pass(text)
             }
         }
     }
 
-    /// かなを打鍵したままの英字に戻して確定する。`learn_in_flow` が `Some` なら利用者の訂正として覚える。
-    /// 中身は、日本語の入力が続いている間の訂正かどうか。
-    fn revert_to_english(&mut self, raw: String, learn_in_flow: Option<bool>, time_ms: u64) -> Step {
-        if let Some(in_flow) = learn_in_flow {
-            if raw.len() <= LEARNABLE_WORD_LEN && raw.bytes().all(|b| b.is_ascii_lowercase()) {
-                self.learn_language(&raw, Language::English, in_flow);
-            }
+    /// 打鍵が止まっていたかどうか。止まっていたら、次の文字の前に区切りの手がかりを付ける。
+    /// かなになっていない打鍵 (`k`) の後では付けない。ローマ字の途中で考え込んだだけ。
+    fn paused(&self, composing: &Composing, time_ms: u64) -> bool {
+        let pause = self.config.pause_mark_ms;
+        pause > 0
+            && !composing.raw.is_empty()
+            && !composing.has_mark_at_end()
+            && composing.last_key_ms.is_some_and(|last| time_ms.saturating_sub(last) >= pause)
+            && RomajiTable::global().parse(composing.last_piece()).pending.is_empty()
+    }
+
+    /// 文節の打ち直しをやめて、打ち直す前の変換に戻る。打ち直していなければ、何も入力していない状態に戻る。
+    fn cancel_reentry(&mut self, composing: Composing) -> Step {
+        if let Some(reentry) = composing.reentry {
+            self.state = State::Converting(reentry.original);
         }
-        self.state = State::Direct(Direct {
-            word: raw.clone(),
-            open: false,
-            last_key_ms: Some(time_ms),
-            ..Direct::at_boundary()
-        });
-        Step::commit(raw)
+        Step::consume()
     }
 
-    /// かなを英字に戻して確定してから、区切りの打鍵を処理する。
-    fn revert_and_pass(&mut self, raw: String, key: Key, time_ms: u64) -> Step {
-        let reverted = self.revert_to_english(raw, None, time_ms);
-        let mut step = self.handle_as_direct(key, time_ms);
-        step.commit.insert_str(0, &reverted.commit);
-        step
-    }
-
-    /// 確定して `Direct` に戻った直後の打鍵を、`Direct` の打鍵として処理する。
-    fn handle_as_direct(&mut self, key: Key, time_ms: u64) -> Step {
-        let State::Direct(direct) = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()))
-        else {
-            unreachable!("the engine returns to Direct after a commit");
+    fn remember_cancelled(&mut self, composing: Composing) {
+        if marked_reading(&composing.raw, &composing.marks).chars().count() < CANCELLED_MIN_CHARS {
+            return;
+        }
+        // 「かな」で付けた区切りは、ローマ字の読み方を変える。区切りがあれば、区切りごとに読んだかなを覚える。
+        let raw = if composing.marks.iter().any(|mark| mark.hard) {
+            marked_reading(&composing.raw, &composing.marks)
+        } else {
+            composing.raw
         };
-        if self.input_mode == InputMode::Japanese {
-            return self.japanese_idle_key(key);
-        }
-        self.direct_key(direct, key, time_ms)
+        self.cancelled.retain(|known| known.raw != raw);
+        self.cancelled.insert(
+            0,
+            Cancelled {
+                raw,
+                rejected: composing.rejected,
+            },
+        );
+        self.cancelled.truncate(CANCELLED_INPUTS);
     }
 
-    fn begin_conversion(&mut self, raw: String, tentative: bool, katakana: bool) -> Step {
-        let reading = kana_reading(&raw);
-        let segments = if katakana {
+    /// 打鍵列から、変換する読みと前提を作る。「かな」キーの区切りごとにローマ字として読み、読めない所は
+    /// 英単語として読む。`correct` なら、打ち間違いを補正する。
+    fn plan(&self, raw: &str, marks: &[Mark], correct: bool) -> Plan {
+        let mut plan = Plan {
+            reading: String::new(),
+            hints: Hints::default(),
+            english: Vec::new(),
+        };
+        for (start, piece) in pieces(raw, marks) {
+            let offset = plan.reading.chars().count();
+            if offset > 0 {
+                plan.hints.hard.push(offset);
+            }
+            if let Some(anglicized) = self.converter.anglicize(piece) {
+                for (position, word) in anglicized.words {
+                    let at = offset + position;
+                    // 英単語は、前の文節に付けずに、そこから文節を始める。
+                    if at > 0 && !plan.hints.hard.contains(&at) {
+                        plan.hints.hard.push(at);
+                    }
+                    plan.english.push((at, word));
+                }
+                plan.reading.push_str(&anglicized.reading);
+                continue;
+            }
+            let reading = kana_reading(piece);
+            let corrected = if correct {
+                self.converter
+                    .correct_reading(piece, reading.clone(), |reading| !self.chosen(reading).is_empty())
+            } else {
+                reading.clone()
+            };
+            // 補正で読みが変わったら、打鍵の位置と読みの位置が合わない。手がかりは使わない。
+            if corrected == reading {
+                let length = reading.chars().count();
+                for mark in marks.iter().filter(|mark| !mark.hard && mark.at > start && mark.at < start + piece.len()) {
+                    let position = kana_reading(&piece[..mark.at - start]).chars().count();
+                    if position > 0 && position < length {
+                        plan.hints.soft.push(offset + position);
+                    }
+                }
+            }
+            plan.reading.push_str(&corrected);
+        }
+        plan
+    }
+
+    /// 区切りを付けた入力の、ここまでの読みを変換した結果を作り直す。区切りが無ければ空にする。
+    fn refresh_live(&self, composing: &mut Composing) {
+        composing.live.clear();
+        if composing.marks.is_empty() || composing.reentry.is_some() {
+            return;
+        }
+        let plan = self.plan(&composing.raw, &composing.marks, false);
+        let clauses = self.converter.clauses_with(&plan.reading, &plan.hints);
+        let count = clauses.len();
+        let mut begin = 0;
+        for (index, (reading, surface)) in clauses.into_iter().enumerate() {
+            let english = plan.english.iter().find(|(at, _)| *at == begin).map(|(_, word)| word.as_str());
+            begin += reading.chars().count();
+            let shown = match english.and_then(|word| surface.strip_prefix(word).map(|rest| (word, rest))) {
+                Some((word, rest)) => {
+                    let trailing = index + 1 < count && !plan.english.iter().any(|(at, _)| *at == begin);
+                    spaced(word, rest, index > 0, trailing)
+                }
+                None => self.learning.conversions(&reading).first().cloned().unwrap_or(surface),
+            };
+            composing.live.push(shown);
+        }
+    }
+
+    /// 文節のうち英単語で始まるものの候補を、前後に空白を入れた英単語にする。
+    /// `preceded` は、`segments` の前にも文節があるかどうか。
+    fn space_english(&self, segments: &mut [ConvertingSegment], english: &[(usize, String)], preceded: bool) {
+        let count = segments.len();
+        let mut begin = 0;
+        for (index, segment) in segments.iter_mut().enumerate() {
+            let at = begin;
+            begin += segment.reading.chars().count();
+            let Some((_, word)) = english.iter().find(|(position, _)| *position == at) else {
+                continue;
+            };
+            let Some(rest) = segment.candidates[0].surface.strip_prefix(word.as_str()).map(str::to_string) else {
+                continue;
+            };
+            // 英単語が続く時は、間の空白を後ろの単語の側に 1 つだけ入れる。
+            let (leading, trailing) = (preceded || index > 0, index + 1 < count && !english.iter().any(|(position, _)| *position == begin));
+            let mut capitalized = word.clone();
+            capitalized[..1].make_ascii_uppercase();
+            let mut surfaces = vec![
+                spaced(word, &rest, leading, trailing),
+                spaced(&capitalized, &rest, leading, trailing),
+                spaced(&word.to_ascii_uppercase(), &rest, leading, trailing),
+                // 英単語ではなかった時のために、打鍵をかなとして読んだものも選べるようにする。
+                format!("{}{rest}", kana_reading(word)),
+            ];
+            surfaces.dedup();
+            // 英単語の表記は、読みに結び付けて覚えない。読みは、英字のままの単語を含んでいる。
+            segment.candidates = surfaces
+                .into_iter()
+                .map(|surface| Candidate {
+                    surface,
+                    learnable: false,
+                })
+                .collect();
+            segment.selected = 0;
+        }
+    }
+
+    fn begin_conversion(&mut self, composing: Composing, katakana: bool) -> Step {
+        if composing.reentry.is_some() {
+            return self.convert_reentry(composing, katakana);
+        }
+        let plan = if katakana {
+            Plan {
+                reading: marked_reading(&composing.raw, &composing.marks),
+                hints: Hints::default(),
+                english: Vec::new(),
+            }
+        } else {
+            self.plan(&composing.raw, &composing.marks, true)
+        };
+        let mut segments: Vec<ConvertingSegment> = if katakana {
             // カタカナにする時は、文節に区切らずに全体を 1 つとして扱う。
-            let mut segment = self.learned(self.detector.converter().segment(&reading, None));
+            let mut segment = self.learned(self.converter.segment(&plan.reading, None));
             select_katakana(&mut segment);
             vec![segment]
         } else {
-            let converter = self.detector.converter();
-            let reading = converter.correct_reading(&raw, reading, |reading| !self.chosen(reading).is_empty());
-            let converted = converter.segments(&reading);
+            let converted = self.converter.segments_with(&plan.reading, &plan.hints);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
+        self.space_english(&mut segments, &plan.english, false);
         let converted_ends = if katakana { Vec::new() } else { segment_ends(&segments) };
         let mut converting = Converting {
-            raw,
-            tentative,
+            raw: composing.raw,
+            marks: composing.marks,
             segments,
             focus: 0,
             converted_ends,
+            untouched: !katakana && plan.english.is_empty(),
+            hints: plan.hints,
+            english: plan.english,
             narrowing: None,
-            untouched: !katakana,
             preferred: false,
+            rejected: composing.rejected,
+        };
+        self.offer_emoji_search(&mut converting);
+        self.state = State::Converting(converting);
+        Step::consume()
+    }
+
+    /// 打ち直した文節と、その後ろの文節を変換し直す。前の文節は、選んだ表記のまま残して、変換の前提にする。
+    /// 後ろの文節に付いていた区切りと英単語は、打ち直した文節の長さに合わせてずらして引き継ぐ。
+    fn convert_reentry(&mut self, composing: Composing, katakana: bool) -> Step {
+        let reentry = composing.reentry.expect("re-entering a segment");
+        let original = &reentry.original;
+        let chars = |segments: &[ConvertingSegment]| -> usize {
+            segments.iter().map(|segment| segment.reading.chars().count()).sum()
+        };
+        let before = reentry.before().to_vec();
+        let before_chars = chars(&before);
+        let after_start = before_chars + original.segments[original.focus].reading.chars().count();
+        let after: String = reentry.after().iter().map(|segment| segment.reading.as_str()).collect();
+        let mut plan = if katakana {
+            // カタカナにする文節は、英単語として読まない。
+            Plan {
+                reading: marked_reading(&composing.raw, &composing.marks),
+                hints: Hints::default(),
+                english: Vec::new(),
+            }
+        } else {
+            self.plan(&composing.raw, &composing.marks, true)
+        };
+        let typed = plan.reading.chars().count();
+        if !after.is_empty() {
+            // 打ち直した文節は、後ろの文節とつなげない。
+            plan.hints.hard.push(typed);
+            plan.reading.push_str(&after);
+        }
+        let moved = |position: usize| (position > after_start).then(|| typed + position - after_start);
+        plan.hints.hard.extend(original.hints.hard.iter().filter_map(|&position| moved(position)));
+        plan.hints.soft.extend(original.hints.soft.iter().filter_map(|&position| moved(position)));
+        plan.english.extend(
+            original
+                .english
+                .iter()
+                .filter(|(position, _)| *position >= after_start)
+                .map(|(position, word)| (typed + position - after_start, word.clone())),
+        );
+        plan.hints.left = before
+            .last()
+            .and_then(|segment| self.converter.right_id(&segment.reading, segment.surface()));
+        let mut tail: Vec<ConvertingSegment> = if katakana {
+            let mut segment = self.learned(self.converter.segment(&plan.reading[..plan.reading.len() - after.len()], None));
+            select_katakana(&mut segment);
+            let rest = self.converter.segments_with(&after, &plan.hints.tail(typed));
+            std::iter::once(segment).chain(rest.into_iter().map(|segment| self.learned(segment))).collect()
+        } else {
+            let converted = self.converter.segments_with(&plan.reading, &plan.hints);
+            converted.into_iter().map(|segment| self.learned(segment)).collect()
+        };
+        self.space_english(&mut tail, &plan.english, !before.is_empty());
+        let mut before = before;
+        if let Some(last) = before.last_mut().filter(|_| !tail.is_empty()) {
+            // 前の文節が英単語なら、その後ろの空白を、後ろに続く文節に合わせる。英単語が続くなら、空白は後ろの単語の側にある。
+            let start = before_chars - last.reading.chars().count();
+            let next_is_english = plan.english.iter().any(|(position, _)| *position == 0);
+            if let Some((_, word)) = original.english.iter().find(|(position, _)| *position == start) {
+                let bare = last.reading == *word;
+                for candidate in last.candidates.iter_mut().filter(|candidate| !candidate.learnable) {
+                    let trimmed = candidate.surface.trim_end_matches(' ');
+                    let is_word = trimmed.trim_start_matches(' ').eq_ignore_ascii_case(word);
+                    if bare && is_word {
+                        candidate.surface = if next_is_english { trimmed.to_string() } else { format!("{trimmed} ") };
+                    }
+                }
+            }
+        }
+        // 変換全体での位置に直す。前の文節の区切りと英単語は、そのまま残す。
+        let mut hints = Hints {
+            hard: original.hints.hard.iter().copied().filter(|&position| position <= before_chars).collect(),
+            soft: original.hints.soft.iter().copied().filter(|&position| position <= before_chars).collect(),
+            left: None,
+        };
+        hints.hard.extend(plan.hints.hard.iter().map(|position| position + before_chars));
+        hints.soft.extend(plan.hints.soft.iter().map(|position| position + before_chars));
+        if before_chars > 0 && !hints.hard.contains(&before_chars) {
+            hints.hard.push(before_chars);
+        }
+        hints.hard.sort_unstable();
+        let mut english: Vec<(usize, String)> =
+            original.english.iter().filter(|(position, _)| *position < before_chars).cloned().collect();
+        english.extend(plan.english.into_iter().map(|(position, word)| (position + before_chars, word)));
+        let focus = before.len();
+        let mut segments = before;
+        segments.append(&mut tail);
+        // かなに戻った時に続きから打てるように、読みを打鍵列の代わりにする。区切りは、読みの位置から作り直す。
+        let raw: String = segments.iter().map(|segment| segment.reading.as_str()).collect();
+        let offset = |position: usize| raw.char_indices().nth(position).map(|(offset, _)| offset);
+        let mut marks: Vec<Mark> = hints
+            .hard
+            .iter()
+            .map(|&position| (position, true))
+            .chain(hints.soft.iter().map(|&position| (position, false)))
+            .filter_map(|(position, hard)| offset(position).map(|at| Mark { at, hard }))
+            .collect();
+        marks.sort_by_key(|mark| mark.at);
+        marks.dedup_by_key(|mark| mark.at);
+        let mut converting = Converting {
+            marks,
+            converted_ends: segment_ends(&segments),
+            segments,
+            focus,
+            hints,
+            english,
+            narrowing: None,
+            untouched: false,
+            preferred: reentry.original.preferred,
+            rejected: reentry.original.rejected,
+            raw,
         };
         self.offer_emoji_search(&mut converting);
         self.state = State::Converting(converting);
@@ -1507,10 +1480,12 @@ impl Engine {
     /// 変換の先頭の候補を選び直せる読みと、変換を始めているかどうか。
     ///
     /// かなを入力している間と、変換を始めてから打鍵が無い間だけ返す。かなを入力している間に返すのは、
-    /// 変換を始める前に選び終えておけるようにするため。
+    /// 変換を始める前に選び終えておけるようにするため。文節を打ち直している間は返さない。
     pub fn conversion_reading(&self) -> Option<(String, bool)> {
         match &self.state {
-            State::Composing { raw, .. } => Some((kana_reading(raw), false)),
+            State::Composing(composing) if composing.reentry.is_none() => {
+                Some((marked_reading(&composing.raw, &composing.marks), false))
+            }
             State::Converting(converting) if converting.untouched => Some((converting.reading(), true)),
             _ => None,
         }
@@ -1523,9 +1498,25 @@ impl Engine {
         }
     }
 
-    /// 読み全体の、辞書の変換の上位 `limit` 件。コストの小さい順。
+    /// 読み全体の、辞書の変換の上位 `limit` 件。コストの小さい順。入力中の読みなら、利用者が付けた区切りを守る。
     pub fn conversions(&self, reading: &str, limit: usize) -> Vec<Conversion> {
-        self.detector.converter().convert(reading, limit)
+        self.converter.convert_with(reading, limit, &self.hints_for(reading))
+    }
+
+    /// 入力中の読みに利用者が付けた区切り。`reading` が入力中の読みでなければ、区切りは無い。
+    fn hints_for(&self, reading: &str) -> Hints {
+        match &self.state {
+            State::Converting(converting) if converting.reading() == reading => converting.hints.clone(),
+            State::Composing(composing) if !composing.marks.is_empty() => {
+                let plan = self.plan(&composing.raw, &composing.marks, false);
+                if plan.reading == reading {
+                    plan.hints
+                } else {
+                    Hints::default()
+                }
+            }
+            _ => Hints::default(),
+        }
     }
 
     /// 学習の内容が変わるたびに変わる番号。学習が変わると、同じ読みでも辞書の変換が変わる。
@@ -1547,7 +1538,7 @@ impl Engine {
     /// 区切り直したりした後では、見ている変換を変えない。表示が変わらなかった時は `None` を返す。
     ///
     /// 利用者が選んだ表記 (`chosen`) は、置き換えた後も文節の先頭に置く。その表記が出ている文節の区切りや、
-    /// 区切り直して覚えた語を、`surface` が変えてしまう時は置き換えない。
+    /// 区切り直して覚えた語を、`surface` が変えてしまう時は置き換えない。利用者が付けた区切りも守る。
     pub fn prefer_conversion(&mut self, reading: &str, surface: &str, limit: usize) -> Option<Output> {
         let State::Converting(converting) = &self.state else {
             return None;
@@ -1556,9 +1547,8 @@ impl Engine {
             return None;
         }
         let segments: Vec<ConvertingSegment> = self
-            .detector
-            .converter()
-            .segments_of(reading, surface, limit)?
+            .converter
+            .segments_of(reading, surface, limit, &converting.hints)?
             .into_iter()
             .map(|segment| self.with_candidates_first(self.chosen(&segment.reading).to_vec(), segment))
             .collect();
@@ -1590,8 +1580,7 @@ impl Engine {
         if !keeps_choices || !keeps_phrases {
             return None;
         }
-        let State::Converting(mut converting) = std::mem::replace(&mut self.state, State::Direct(Direct::at_boundary()))
-        else {
+        let State::Converting(mut converting) = std::mem::replace(&mut self.state, State::Idle) else {
             unreachable!("the state was checked above");
         };
         converting.converted_ends = segment_ends(&segments);
@@ -1616,7 +1605,7 @@ impl Engine {
         let [only] = learned else {
             return learned;
         };
-        let default = self.detector.converter().convert(reading, 1);
+        let default = self.converter.convert(reading, 1);
         if default.first().is_some_and(|conversion| conversion.surface == *only) {
             return &[];
         }
@@ -1664,7 +1653,7 @@ impl Engine {
         let [segment] = converting.segments.as_mut_slice() else {
             return;
         };
-        if segment.reading != EMOJI_SEARCH_READING || self.detector.converter().emoji().is_none() {
+        if segment.reading != EMOJI_SEARCH_READING || self.converter.emoji().is_none() {
             return;
         }
         let at = segment.candidates.len().min(1);
@@ -1700,12 +1689,14 @@ impl Engine {
             }
             tail.insert(0, head.pop().expect("more than one character"));
         }
+        let before: usize = converting.segments[..focus].iter().map(|segment| segment.reading.chars().count()).sum();
+        // 後ろの文節では、利用者が付けた区切りを守る。伸び縮みさせた文節は、利用者が決めた範囲を優先する。
+        let hints = converting.hints.tail(before + head.len());
         let head: String = head.into_iter().collect();
         let tail: String = tail.into_iter().collect();
-        let converter = self.detector.converter();
         converting.segments.truncate(focus);
-        converting.segments.push(self.learned(converter.segment(&head, None)));
-        for segment in converter.segments(&tail) {
+        converting.segments.push(self.learned(self.converter.segment(&head, None)));
+        for segment in self.converter.segments_with(&tail, &hints) {
             converting.segments.push(self.learned(segment));
         }
     }
@@ -1715,7 +1706,7 @@ impl Engine {
             return self.handle_narrowing(converting, key, time_ms);
         }
         match key {
-            Key::Space | Key::Down | Key::Henkan => {
+            Key::Space | Key::Down => {
                 let segment = converting.focused();
                 segment.selected = (segment.selected + 1) % segment.candidates.len();
                 self.state = State::Converting(converting);
@@ -1725,6 +1716,16 @@ impl Engine {
                 let segment = converting.focused();
                 segment.selected = (segment.selected + segment.candidates.len() - 1) % segment.candidates.len();
                 self.state = State::Converting(converting);
+                Step::consume()
+            }
+            // 候補を選んでいる文節を打ち直す。前後の文節は、そのまま表示しておく。
+            Key::Henkan => {
+                converting.decline_emoji_search();
+                self.state = State::Composing(Composing {
+                    last_key_ms: Some(time_ms),
+                    reentry: Some(Box::new(Reentry { original: converting })),
+                    ..Composing::default()
+                });
                 Step::consume()
             }
             Key::Left | Key::Right => {
@@ -1762,22 +1763,26 @@ impl Engine {
             }
             Key::Enter => self.commit(converting),
             Key::Backspace | Key::Escape => {
-                self.state = State::Composing {
+                let mut rejected = converting.rejected;
+                let shown: String = converting.segments.iter().map(ConvertingSegment::committed_surface).collect();
+                if !rejected.contains(&shown) {
+                    rejected.push(shown);
+                }
+                let mut composing = Composing {
                     raw: converting.raw,
-                    tentative: false,
+                    marks: converting.marks,
+                    last_key_ms: Some(time_ms),
+                    reentry: None,
+                    live: Vec::new(),
+                    rejected,
                 };
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
                 Step::consume()
             }
-            Key::ForceEnglish => {
-                let learn_in_flow = self.learns_language().then_some(converting.tentative);
-                self.revert_to_english(converting.raw, learn_in_flow, time_ms)
-            }
+            Key::ForceEnglish => Step::commit(converting.raw),
             Key::Katakana => {
                 select_katakana(converting.focused());
-                self.state = State::Converting(converting);
-                Step::consume()
-            }
-            Key::ForceJapanese => {
                 self.state = State::Converting(converting);
                 Step::consume()
             }
@@ -1797,7 +1802,7 @@ impl Engine {
                     }
                     return committed;
                 }
-                let mut step = self.handle_as_direct(key, time_ms);
+                let mut step = self.idle_key(key, time_ms);
                 step.commit.insert_str(0, &committed.commit);
                 step
             }
@@ -1876,7 +1881,7 @@ impl Engine {
             narrowing.selected = unnarrowed_selected;
             return;
         }
-        narrowing.candidates = self.detector.converter().narrow(&base, &reading);
+        narrowing.candidates = self.converter.narrow(&base, &reading);
         narrowing.selected = 0;
     }
 
@@ -1912,21 +1917,15 @@ impl Engine {
             .filter(|segment| !segment.opens_emoji_search())
             .map(ConvertingSegment::surface)
             .collect();
-        self.finish_japanese();
+        self.state = State::Idle;
         if opens_emoji_search {
-            self.emoji_search = self.detector.converter().emoji().cloned().map(EmojiSearch::new);
+            self.emoji_search = self.converter.emoji().cloned().map(EmojiSearch::new);
         }
         Step::commit(text)
     }
 
-    fn finish_japanese(&mut self) {
-        self.japanese_flow = true;
-        self.english_streak = 0;
-        self.state = State::Direct(Direct::after_commit());
-    }
-
-    /// 学習の保存の結果を受け取る。保存の時にほかのプロセスの記録を読み込んで、覚えた語か訂正が
-    /// 変わっていたら、変換器と判定器に覚えさせ直す。覚えさせ直さないと、ほかのプロセスで忘れた語が
+    /// 学習の保存の結果を受け取る。保存の時にほかのプロセスの記録を読み込んで、覚えた語が
+    /// 変わっていたら、変換器に覚えさせ直す。覚えさせ直さないと、ほかのプロセスで忘れた語が
     /// このプロセスの変換に残り続ける。
     fn learning_saved(&mut self, saved: io::Result<()>) {
         if let Err(error) = saved {
@@ -1936,21 +1935,10 @@ impl Engine {
         if !self.learning.take_outside_changes() {
             return;
         }
-        self.detector.forget_learned();
-        for (word, language, in_flow) in self.learning.languages() {
-            self.detector.learn(word, language, in_flow);
-        }
-        let converter = self.detector.converter_mut();
-        converter.forget_phrases();
+        self.converter.forget_phrases();
         for words in self.learning.phrases() {
-            converter.learn_phrase(words);
+            self.converter.learn_phrase(words);
         }
-    }
-
-    fn learn_language(&mut self, word: &str, language: Language, in_flow: bool) {
-        self.detector.learn(word, language, in_flow);
-        let saved = self.learning.record_language(word, language, in_flow);
-        self.learning_saved(saved);
     }
 
     fn learn_conversion(&mut self, reading: &str, surface: &str, picked: bool) {
@@ -1968,7 +1956,7 @@ impl Engine {
     }
 
     fn forget_phrase(&mut self, reading: &str) {
-        self.detector.converter_mut().forget_phrase(reading);
+        self.converter.forget_phrase(reading);
         let saved = self.learning.forget_phrase(reading);
         self.learning_saved(saved);
     }
@@ -1980,7 +1968,7 @@ impl Engine {
     /// 確定したら、「かよいじ」を「通い路」として覚える。助詞ごと覚えると、ほかの助詞が続く時に
     /// 効かない上に、後ろに続く語とのつながりを誤る。
     fn learn_phrase(&mut self, segments: &[(String, String)], merged: bool) {
-        let converter = self.detector.converter();
+        let converter = &self.converter;
         let mut words = Vec::new();
         for (reading, surface) in segments {
             // 辞書の語だけで作れない表記 (ひらがなのまま、カタカナ) を含む範囲は覚えない。
@@ -2015,9 +2003,9 @@ impl Engine {
             }
         }
         if let Some(dropped) = self.learning.phrase_to_drop(&reading).map(str::to_string) {
-            self.detector.converter_mut().forget_phrase(&dropped);
+            self.converter.forget_phrase(&dropped);
         }
-        if !self.detector.converter_mut().learn_phrase(&words) {
+        if !self.converter.learn_phrase(&words) {
             return;
         }
         let saved = self.learning.record_phrase(&words);
@@ -2031,8 +2019,7 @@ impl Engine {
         // 選択が先頭に出続ける。変換にこの語が使われる読みに限って、語を使っていない選択を忘れる。
         for known in self.learning.readings_containing(&reading) {
             let uses_phrase = self
-                .detector
-                .converter()
+                .converter
                 .convert(&known, 1)
                 .first()
                 .is_some_and(|best| best.surface.contains(&surface));
@@ -2043,6 +2030,14 @@ impl Engine {
             self.learning_saved(saved);
         }
     }
+}
+
+/// 英単語の前後に空白を入れた表記。`rest` は、英単語に続く助詞など。日本語の文の中の英単語は、前後を空ける。
+/// 文の先頭と末尾には空白を付けない。
+fn spaced(word: &str, rest: &str, leading: bool, trailing: bool) -> String {
+    let before = if leading { " " } else { "" };
+    let after = if trailing || !rest.is_empty() { " " } else { "" };
+    format!("{before}{word}{after}{rest}")
 }
 
 /// かなの入力中の Backspace で、打鍵列の末尾から消すバイト数。かな 1 文字分の打鍵を消す。
@@ -2065,40 +2060,6 @@ fn backspace_len(raw: &str) -> usize {
         .rev()
         .find(|length| table.parse(&raw[..raw.len() - length]).text() == kept)
         .unwrap_or(last.raw.len())
-}
-
-/// 入力中の単語の続きとして、日本語の判定に含める文字かどうか。
-fn extends_word(direct: &Direct, c: char) -> bool {
-    if c.is_ascii_lowercase() {
-        return true;
-    }
-    if !direct.pending {
-        return false;
-    }
-    match c {
-        // 「こーひー」の長音。かなの直後でなければハイフンとして扱う。
-        '-' => {
-            let parsed = RomajiTable::global().parse(&direct.word);
-            parsed.pending.is_empty() && parsed.is_strict()
-        }
-        // 「こんや」を "kon'ya" と打つ時の区切り。
-        '\'' => direct.word.ends_with('n'),
-        _ => false,
-    }
-}
-
-/// 英小文字と、ローマ字の一部として打つ記号だけでできた打鍵列。
-fn is_word(raw: &str) -> bool {
-    !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'\'')
-}
-
-/// `c` が、入力中のローマ字の続きとして打たれる記号かどうか。
-fn continues_romaji(raw: &str, c: char) -> bool {
-    match c {
-        '-' => !raw.is_empty(),
-        '\'' => raw.ends_with('n'),
-        _ => false,
-    }
 }
 
 /// 文節の終わりの位置 (読みの先頭からの文字数)。
@@ -2139,39 +2100,30 @@ fn select_katakana(segment: &mut ConvertingSegment) {
     };
 }
 
-/// 日本語入力で打つと、続けて英語を打つと分かる記号 ("@"、"#")。
+/// 打つと、続けて英語を打つと分かる記号 ("@"、"#")。
 /// ローマ字の表で日本語の記号になるもの (句読点、中黒、かぎ括弧、長音記号、波ダッシュ)、
 /// ローマ字の一部として打つ "'"、日本語の文末に付ける "!" と "?" は含めない。
 fn leads_english(c: char) -> bool {
     c.is_ascii_punctuation() && !matches!(c, ',' | '.' | '[' | ']' | '-' | '~' | '\'' | '!' | '?' | '/')
 }
 
-fn japanese_punctuation(c: char) -> char {
-    match c {
-        ',' => '、',
-        '.' => '。',
-        other => other,
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::detector::tests::sample_detector;
+    use crate::converter::tests::sample_converter;
+    use crate::english::tests::sample_lexicon;
     use crate::simulate::Simulator;
+    use std::sync::Arc;
 
-    fn simulator() -> Simulator {
-        simulator_with(true)
+    pub(crate) fn simulator() -> Simulator {
+        simulator_from(EngineConfig::default())
     }
 
-    pub(crate) fn simulator_with(auto_switch: bool) -> Simulator {
+    fn simulator_from(config: EngineConfig) -> Simulator {
         Simulator::new(Engine::new(
-            sample_detector(),
+            sample_converter().with_english(Arc::new(sample_lexicon())),
             Learning::in_memory(),
-            EngineConfig {
-                auto_switch,
-                ..EngineConfig::default()
-            },
+            config,
         ))
     }
 
@@ -2181,54 +2133,9 @@ pub(crate) mod tests {
         simulator.text
     }
 
-    #[test]
-    fn english_text_passes_through_unchanged() {
-        assert_eq!(typed("for the home made take "), "for the home made take ");
-    }
 
-    #[test]
-    fn spec_example_switches_to_japanese_at_tatoe() {
-        // Arrange
-        let mut simulator = simulator();
 
-        // Act / Assert
-        simulator.run("tato");
-        assert_eq!(simulator.text, "tato");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
 
-        simulator.run("e");
-        assert_eq!(simulator.text, "たとえ");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-
-        simulator.run("ba");
-        assert_eq!(simulator.text, "たとえば");
-
-        simulator.run(" ");
-        assert_eq!(simulator.text, "例えば");
-        assert_eq!(simulator.engine.view().mode, Mode::Converting);
-
-        simulator.run("{enter}");
-        assert_eq!(simulator.text, "例えば");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
-    }
-
-    #[test]
-    fn a_pause_inside_a_word_commits_it_as_english() {
-        assert_eq!(typed("ta{wait}toeba "), "tatoeba ");
-    }
-
-    #[test]
-    fn slow_typing_never_switches_to_japanese() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.interval_ms = 300;
-
-        // Act
-        simulator.run("tatoeba kore ");
-
-        // Assert
-        assert_eq!(simulator.text, "tatoeba kore ");
-    }
 
     #[test]
     fn typing_within_the_timeout_is_one_sequence() {
@@ -2256,105 +2163,14 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.view().mode, Mode::Converting);
     }
 
-    #[test]
-    fn a_pause_before_space_keeps_the_word_english() {
-        assert_eq!(typed("kore{wait} "), "kore ");
-    }
 
-    #[test]
-    fn force_japanese_rereads_the_previous_word() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("made ");
-        assert_eq!(simulator.text, "made ");
 
-        // Act
-        simulator.run("{ja}");
 
-        // Assert
-        assert_eq!(simulator.text, "まで");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-    }
 
-    #[test]
-    fn force_japanese_rereads_the_word_being_typed() {
-        assert_eq!(typed("hon{ja}{enter}"), "ほん");
-    }
 
-    #[test]
-    fn force_japanese_is_remembered_for_the_next_time() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("made {ja}{enter} ");
-        assert_eq!(simulator.text, "まで ");
 
-        // Act
-        simulator.run("made ");
 
-        // Assert
-        assert_eq!(simulator.text, "まで まで");
-    }
 
-    #[test]
-    fn force_japanese_is_remembered_for_a_rare_spelling() {
-        // Arrange
-        let mut simulator = simulator();
-        // "wi" は一般的なローマ字ではないので、打った時点で英語に決まる。
-        simulator.run("wi {ja}{enter} ");
-        let learned = simulator.text.clone();
-
-        // Act
-        simulator.run("wi ");
-
-        // Assert
-        assert_eq!(learned, "うぃ ");
-        assert_eq!(simulator.text, "うぃ うぃ");
-    }
-
-    #[test]
-    fn force_japanese_without_a_word_passes_the_key_through() {
-        // Arrange
-        let mut simulator = simulator();
-
-        // Act
-        let output = simulator.engine.handle(Key::ForceJapanese, 0);
-
-        // Assert
-        assert!(!output.consumed);
-    }
-
-    #[test]
-    fn escape_restores_the_typed_letters() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("watashi");
-        assert_eq!(simulator.text, "わたし");
-
-        // Act
-        simulator.run("{esc}");
-
-        // Assert
-        assert_eq!(simulator.text, "watashi");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
-    }
-
-    #[test]
-    fn letters_after_escape_continue_the_english_word() {
-        assert_eq!(typed("watashi{esc}wa "), "watashiwa ");
-    }
-
-    #[test]
-    fn escape_is_remembered_for_the_next_time() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("watashi{esc} ");
-
-        // Act
-        simulator.run("watashi ");
-
-        // Assert
-        assert_eq!(simulator.text, "watashi watashi ");
-    }
 
     #[test]
     fn typing_after_a_conversion_commits_and_stays_japanese() {
@@ -2373,36 +2189,8 @@ pub(crate) mod tests {
         assert_eq!(simulator.text, "今日は晴れ");
     }
 
-    #[test]
-    fn english_inside_japanese_flow_is_restored_with_escape() {
-        assert_eq!(typed("kore for{esc} "), "これfor ");
-    }
 
-    #[test]
-    fn english_word_in_japanese_flow_returns_to_letters_at_the_space() {
-        // "for" は「ふぉr」と表示されるが、空白の時点で子音が余るので英語に戻る。
-        assert_eq!(typed("kore for "), "これfor ");
-        assert_eq!(typed("kore the "), "これthe ");
-    }
 
-    #[test]
-    fn unreadable_letters_in_japanese_flow_return_to_letters_immediately() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("kore s");
-        assert_eq!(simulator.text, "これs");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-
-        // Act
-        simulator.run("t");
-
-        // Assert
-        assert_eq!(simulator.text, "これst");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
-
-        simulator.run("ring ");
-        assert_eq!(simulator.text, "これstring ");
-    }
 
     #[test]
     fn particle_in_japanese_flow_stays_japanese() {
@@ -2417,45 +2205,20 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.view().mode, Mode::Converting);
     }
 
-    #[test]
-    fn one_english_word_does_not_end_japanese_flow() {
-        // "made" は単独なら英語。日本語の入力が続いている間は「まで」になる。
-        assert_eq!(typed("made "), "made ");
-        assert_eq!(typed("kore for made "), "これfor まで");
-        assert_eq!(typed("kore Tauri no "), "これTauri の");
-    }
 
-    #[test]
-    fn two_english_words_end_japanese_flow() {
-        assert_eq!(typed("kore for the made "), "これfor the made ");
-    }
 
     #[test]
     fn japanese_flow_continues_on_the_next_line() {
         assert_eq!(typed("kore {enter}\nmade "), "これ\nまで");
     }
 
-    #[test]
-    fn moving_the_cursor_ends_japanese_flow() {
-        assert_eq!(typed("kore {enter}{other}made "), "これmade ");
-    }
 
     #[test]
     fn digits_do_not_break_japanese_flow() {
         assert_eq!(typed("kore {enter}3wo "), "これ3を");
     }
 
-    #[test]
-    fn symbols_in_japanese_flow_start_an_identifier() {
-        assert_eq!(typed("kore {enter}_kore "), "これ_kore ");
-    }
 
-    #[test]
-    fn punctuation_ends_a_tentative_word() {
-        // 「ほめ」は辞書に無いので home は英語。「それ」は日本語なので句読点も日本語にする。
-        assert_eq!(typed("kore {enter}home."), "これhome.");
-        assert_eq!(typed("kore {enter}sore."), "これそれ。");
-    }
 
     #[test]
     fn deleting_a_tentative_word_keeps_japanese_flow() {
@@ -2480,49 +2243,8 @@ pub(crate) mod tests {
         assert_eq!(typed("kore {enter}{bs}to"), "こと");
     }
 
-    #[test]
-    fn escape_is_remembered_even_for_a_sequence_in_the_rules() {
-        // Arrange
-        let mut simulator = simulator();
-        // "tatoe" は判断データベースの規則で、打った時点で日本語になる。
-        simulator.run("tatoe{esc} ");
-        assert_eq!(simulator.committed, "tatoe ");
 
-        // Act
-        simulator.run("tatoe ");
 
-        // Assert
-        assert_eq!(simulator.committed, "tatoe tatoe ");
-    }
-
-    #[test]
-    fn escape_in_japanese_flow_is_remembered() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("kore made{esc} ");
-        assert_eq!(simulator.text, "これmade ");
-
-        // Act
-        simulator.run("sore made ");
-
-        // Assert
-        assert_eq!(simulator.text, "これmade それmade ");
-    }
-
-    #[test]
-    fn escape_outside_japanese_flow_does_not_apply_inside_it() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("watashi{esc} ");
-        assert_eq!(simulator.text, "watashi ");
-
-        // Act
-        simulator.run("kore watashi ");
-
-        // Assert
-        // 単独の "watashi" は英語と覚えたが、日本語の続きとして打った場合は「私」のまま。
-        assert_eq!(simulator.text, "watashi これ私");
-    }
 
     #[test]
     fn candidates_cycle_in_both_directions() {
@@ -2612,7 +2334,7 @@ pub(crate) mod tests {
     #[test]
     fn the_reading_is_offered_while_typing_kana_and_right_after_converting() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act / Assert
         assert_eq!(simulator.engine.conversion_reading(), None);
@@ -2627,12 +2349,12 @@ pub(crate) mod tests {
 
     #[test]
     fn any_key_ends_the_time_a_conversion_can_be_replaced() {
-        // Arrange: 日本語入力の「かな」は、変換を変えずに戻る。
-        let mut simulator = simulator_with(false);
+        // Arrange: 先頭の文節での左矢印は、変換を変えずに戻る。
+        let mut simulator = simulator();
         simulator.run("kyouhahare ");
 
         // Act
-        simulator.run("{henkan}");
+        simulator.run("{left}");
 
         // Assert
         assert_eq!(simulator.text, "今日は晴れ");
@@ -2643,7 +2365,7 @@ pub(crate) mod tests {
     #[test]
     fn a_conversion_taken_out_of_the_engine_is_not_replaced_after_it_is_restored() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouhahare ");
 
         // Act
@@ -2658,7 +2380,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_replaces_an_untouched_one() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouhahare ");
         assert_eq!(simulator.text, "今日は晴れ");
 
@@ -2676,7 +2398,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_is_ignored_after_a_key_or_for_another_reading() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouhahare ");
 
         // Act / Assert: 読みが違う、辞書の変換と同じ、変換の上位に無い。
@@ -2692,7 +2414,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_does_not_replace_a_katakana_conversion() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.press(Key::Char('a'));
         simulator.press(Key::Char('m'));
         simulator.press(Key::Char('e'));
@@ -2707,7 +2429,7 @@ pub(crate) mod tests {
     #[test]
     fn a_choice_the_user_made_before_stays_first_in_a_preferred_conversion() {
         // Arrange: 「はれ」で「腫れ」を選んで確定しておく。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hare  {enter}");
         assert_eq!(simulator.committed, "腫れ");
         simulator.run("kyouhahare ");
@@ -2723,7 +2445,7 @@ pub(crate) mod tests {
     #[test]
     fn a_surface_committed_as_it_was_shown_does_not_stop_a_preferred_conversion() {
         // Arrange: 「はれ」を、辞書の先頭の「晴れ」のまま確定しておく。利用者が選んだ表記ではない。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hare {enter}kyouhahare ");
         assert_eq!(simulator.text, "晴れ今日は晴れ");
 
@@ -2737,7 +2459,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_does_not_regroup_a_segment_the_user_chose() {
         // Arrange: 「あめ」で「飴」を選んでおく。「これあめ」は「これ」「あめ」に分かれて「これ飴」になる。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("ame  {enter}koreame ");
         assert_eq!(simulator.text, "飴これ飴");
 
@@ -2752,7 +2474,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_may_regroup_segments_the_user_never_chose() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("koreame ");
         assert_eq!(simulator.text, "これ雨");
 
@@ -2767,7 +2489,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_does_not_remove_a_learned_span() {
         // Arrange: 「はめ」を「は」「め」に区切り直して、「歯目」を覚えさせる。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hame {sleft}{enter}hamega ");
         assert_eq!(simulator.text, "歯目歯目が");
 
@@ -2782,7 +2504,7 @@ pub(crate) mod tests {
     #[test]
     fn while_advised_only_the_segments_the_user_picked_are_remembered() {
         // Arrange: 言語モデルが選んだ「京は腫れ」を、そのまま確定する。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.set_advised(true);
         let revision = simulator.engine.learning_revision();
         simulator.run("kyouhahare ");
@@ -2803,7 +2525,7 @@ pub(crate) mod tests {
     #[test]
     fn a_pick_of_the_dictionary_s_first_candidate_stops_a_preferred_conversion() {
         // Arrange: 言語モデルが「腫れ」を選んだのを、利用者が辞書の先頭の「晴れ」に選び直して確定する。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.set_advised(true);
         simulator.run("hare ");
         let output = simulator.engine.prefer_conversion("はれ", "腫れ", 10).expect("replaced");
@@ -2823,7 +2545,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_committed_after_the_model_stopped_is_not_remembered() {
         // Arrange: 言語モデルが選んだ変換を出している間に、言語モデルを止める。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.set_advised(true);
         simulator.run("kyouhahare ");
         simulator.engine.prefer_conversion("きょうははれ", "京は腫れ", 10).expect("replaced");
@@ -2839,7 +2561,7 @@ pub(crate) mod tests {
     #[test]
     fn a_key_that_is_not_given_to_the_engine_can_still_touch_the_conversion() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouhahare ");
 
         // Act
@@ -2854,7 +2576,7 @@ pub(crate) mod tests {
     #[test]
     fn a_preferred_conversion_does_not_remove_one_of_two_learned_spans() {
         // Arrange: 「はめ」を「歯目」と覚えさせる。「はめがはめが」は「歯目が歯目が」になる。
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hame {sleft}{enter}hamegahamega ");
         assert_eq!(simulator.text, "歯目歯目が歯目が");
 
@@ -2869,7 +2591,7 @@ pub(crate) mod tests {
     #[test]
     fn while_advised_a_regrouped_segment_is_remembered() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.set_advised(true);
 
         // Act: 「はめ」を「は」「め」に区切り直して、先頭の候補のまま確定する。
@@ -2926,7 +2648,7 @@ pub(crate) mod tests {
     #[test]
     fn a_resegmented_span_is_offered_first_next_time() {
         // Arrange: 「羽目」で確定したことがある「はめ」を、「は」「め」に区切り直して確定する
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hame {enter}hame ");
         assert_eq!(simulator.text, "羽目羽目");
         simulator.run("{sleft}{enter}");
@@ -2944,7 +2666,7 @@ pub(crate) mod tests {
     #[test]
     fn narrowing_finds_a_kanji_by_another_reading_and_learns_the_span() {
         // Arrange: 「ぽめ」を「ぽ」「め」に区切り直す。「め」の候補に「指」は無い
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("pome {sleft}{right}");
         assert_eq!(simulator.text, "歩目");
 
@@ -2973,7 +2695,7 @@ pub(crate) mod tests {
 
     #[test]
     fn narrowing_keeps_the_candidates_with_the_kanji_of_the_reading() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyou /nihongo");
 
         let view = simulator.engine.view();
@@ -2985,7 +2707,7 @@ pub(crate) mod tests {
     #[test]
     fn escape_and_backspace_leave_narrowing_with_the_candidates_as_they_were() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyou  /nihongo");
 
         // Act
@@ -3007,7 +2729,7 @@ pub(crate) mod tests {
 
     #[test]
     fn starting_narrowing_keeps_the_selected_candidate_until_a_reading_is_typed() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         simulator.run("kyou  /");
         assert_eq!(simulator.text, "京");
@@ -3023,7 +2745,7 @@ pub(crate) mod tests {
 
     #[test]
     fn committing_while_narrowing_commits_the_candidate_shown() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("pome {sleft}{right}/yubi");
 
         let text = simulator.engine.commit_composition();
@@ -3033,7 +2755,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tab_while_narrowing_commits_the_candidate_shown() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("pome {sleft}{right}/yubi");
 
         let output = simulator.engine.handle(Key::Tab, 10_000);
@@ -3044,7 +2766,7 @@ pub(crate) mod tests {
 
     #[test]
     fn katakana_and_force_english_work_while_narrowing() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyou /nihongo{kata}");
         assert_eq!(simulator.text, "キョウ");
         assert_eq!(simulator.engine.view().narrowing, None);
@@ -3057,7 +2779,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_digit_while_narrowing_selects_and_commits_the_last_segment() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         simulator.run("kyou /nihongo4");
 
@@ -3078,7 +2800,7 @@ pub(crate) mod tests {
     #[test]
     fn a_learned_span_is_used_before_a_particle() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hamega ");
         assert_eq!(simulator.text, "羽目が");
         simulator.run("{enter}hame {sleft}{enter}");
@@ -3094,7 +2816,7 @@ pub(crate) mod tests {
     #[test]
     fn a_span_resegmented_with_its_particle_is_learned_without_the_particle() {
         // Arrange: 「はめが」を「は」「めが」に区切り直して確定する
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hamega {sleft}{sleft}");
         assert_eq!(simulator.text, "歯目が");
         simulator.run("{enter}");
@@ -3110,7 +2832,7 @@ pub(crate) mod tests {
     #[test]
     fn a_suffix_chosen_in_kanji_stays_in_the_learned_span() {
         // Arrange: 「側」は辞書では付属語。「かねがわ」を「かね」「がわ」に区切り直して確定する
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kanegawa ");
         assert_eq!(simulator.engine.view().reading, "かねがわ");
 
@@ -3125,7 +2847,7 @@ pub(crate) mod tests {
     #[test]
     fn splitting_a_particle_off_a_word_learns_nothing() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouha ");
 
         // Act: 「きょうは」を「きょう」「は」に分けて、「京」と助詞の「は」を選んで確定する
@@ -3138,51 +2860,12 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.learning.phrases().count(), 0);
     }
 
-    #[test]
-    fn a_phrase_forgotten_by_another_process_is_forgotten_here_on_the_next_save() {
-        // Arrange: 別のプロセスが覚えた語を、このプロセスも起動時に読み込んでいる
-        let path = std::env::temp_dir().join(format!("kayoiji-engine-{}-shared", std::process::id())).join("learning.json");
-        let _ = std::fs::remove_dir_all(path.parent().expect("has parent"));
-        Learning::load(&path)
-            .expect("empty")
-            .record_phrase(&words(&[("は", "歯"), ("め", "目")]))
-            .expect("saved");
-        let mut simulator = Simulator::new(Engine::new(
-            sample_detector(),
-            Learning::load(&path).expect("loads"),
-            EngineConfig::default(),
-        ));
-        simulator.run("hamega \n");
-        assert_eq!(simulator.text, "歯目が");
-        Learning::load(&path).expect("loads").forget_phrase("はめ").expect("saved");
 
-        // Act: このプロセスで別の文を確定して、学習を保存する
-        simulator.clear();
-        simulator.run("ame \nhamega ");
-
-        // Assert
-        assert_eq!(simulator.text, "雨羽目が");
-    }
-
-    #[test]
-    fn learned_spans_are_used_after_a_restart() {
-        // Arrange
-        let mut learning = Learning::in_memory();
-        learning.record_phrase(&words(&[("は", "歯"), ("め", "目")])).expect("recorded");
-        let config = EngineConfig::default();
-        let mut simulator = Simulator::new(Engine::new(sample_detector(), learning, config));
-
-        // Act
-        simulator.run("hamega ");
-
-        // Assert
-        assert_eq!(simulator.text, "歯目が");
-    }
 
     #[test]
     fn choosing_another_candidate_forgets_the_learned_span() {
         // Arrange: 語を覚えた後に、助詞を付けて確定したことがある
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hame {sleft}{enter}hamega {enter}hame ");
         assert_eq!(simulator.text, "歯目歯目が歯目");
 
@@ -3198,7 +2881,7 @@ pub(crate) mod tests {
     #[test]
     fn segments_merged_into_one_are_learned_as_a_span() {
         // Arrange: 「これ」「あめ」を 1 つの文節に伸ばして、「これ飴」を選ぶ
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("koreame ");
         assert_eq!(simulator.text, "これ雨");
         assert_eq!(simulator.engine.view().reading, "これ");
@@ -3219,7 +2902,7 @@ pub(crate) mod tests {
     #[test]
     fn a_span_read_like_a_word_and_a_particle_leaves_the_particle_alone() {
         // Arrange: 「これは」を「これ」「は」に分けて、「歯」を選んで確定する
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("koreha {sleft}{enter}");
         assert_eq!(simulator.text, "これ歯");
         assert_eq!(simulator.engine.learning.phrase("これは"), Some("これ歯"));
@@ -3235,7 +2918,7 @@ pub(crate) mod tests {
     #[test]
     fn a_dictionary_word_chosen_by_merging_segments_is_learned() {
         // Arrange: 「此雨」は辞書の 1 語だが、変換器は「これ」「あめ」に分ける
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("koreame {sright}{sright}");
         for _ in 0..20 {
             if simulator.text == "此雨" {
@@ -3257,7 +2940,7 @@ pub(crate) mod tests {
     #[test]
     fn spans_are_learned_separately_around_an_untouched_segment() {
         // Arrange: 「はめ」「これ」「はめ」の、最初と最後だけを区切り直す
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hamekorehame ");
         assert_eq!(simulator.text, "羽目これ羽目");
 
@@ -3273,7 +2956,7 @@ pub(crate) mod tests {
     #[test]
     fn a_span_as_long_as_a_sentence_is_not_learned() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("watasinonamaehanihongonyuuryokudesu ");
         let converted = simulator.text.clone();
 
@@ -3292,7 +2975,7 @@ pub(crate) mod tests {
     #[test]
     fn a_span_with_a_date_is_not_learned() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouha {sleft}");
         let today = simulator
             .engine
@@ -3316,7 +2999,7 @@ pub(crate) mod tests {
     #[test]
     fn resegmenting_after_a_katakana_conversion_learns_nothing() {
         // Arrange: カタカナにする変換は、文節に区切らずに始まる
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("hamega{kata}");
         assert_eq!(simulator.text, "ハメガ");
 
@@ -3328,34 +3011,11 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.learning.phrases().count(), 0);
     }
 
-    #[test]
-    fn a_span_dropped_beyond_the_limit_is_no_longer_converted() {
-        // Arrange: 覚えた語が上限に達していて、いちばん古い語が「はめ」
-        let mut learning = Learning::in_memory();
-        learning.record_phrase(&words(&[("は", "歯"), ("め", "目")])).expect("recorded");
-        while learning.phrase_to_drop("これあめ").is_none() {
-            let reading = format!("よみ{}", learning.phrases().count());
-            learning.record_phrase(&words(&[(reading.as_str(), "語"), ("ご", "後")])).expect("recorded");
-        }
-        let config = EngineConfig::default();
-        let mut simulator = Simulator::new(Engine::new(sample_detector(), learning, config));
-        simulator.run("hame ");
-        assert_eq!(simulator.text, "歯目");
-        simulator.run("{enter}");
-
-        // Act: 新しい語を覚える
-        simulator.run("koreame {sright}{sright}{enter}");
-
-        // Assert
-        assert_eq!(simulator.engine.learning.phrase("はめ"), None);
-        simulator.run("hamega ");
-        assert!(simulator.text.ends_with("羽目が"), "{}", simulator.text);
-    }
 
     #[test]
     fn learning_a_span_keeps_choices_for_readings_it_does_not_change() {
         // Arrange: 「あめ」「かね」を 1 つの文節にして「雨鐘」で確定してある
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("amekane {sright}{sright}{enter}");
         assert_eq!(simulator.text, "雨鐘");
         assert_eq!(simulator.engine.learning.conversions("あめかね"), ["雨鐘"]);
@@ -3374,8 +3034,6 @@ pub(crate) mod tests {
         // Arrange
         let mut simulator = simulator();
         simulator.run("me ");
-        assert_eq!(simulator.text, "me ");
-        simulator.run("{ja} ");
         assert_eq!(simulator.engine.view().reading, "め");
 
         // Act
@@ -3436,7 +3094,7 @@ pub(crate) mod tests {
     #[test]
     fn the_time_is_offered_but_not_remembered() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("ima ");
@@ -3472,86 +3130,11 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.handle(Key::Char('a'), 10_000), Output::default());
     }
 
-    #[test]
-    fn henkan_returns_to_automatic_switching() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("{muhenkan}tatoe ");
 
-        // Act
-        simulator.run("{henkan}tatoe");
 
-        // Assert
-        assert_eq!(simulator.text, "tatoe たとえ");
-        assert_eq!(simulator.engine.view().input_mode, InputMode::Auto);
-        assert!(!simulator.engine.view().forced);
-    }
 
-    #[test]
-    fn muhenkan_commits_what_was_typed_as_letters() {
-        assert_eq!(typed("tatoeba{muhenkan}"), "tatoeba");
-        assert_eq!(typed("kyou {muhenkan}x"), "kyoux");
-        assert_eq!(typed("kor{muhenkan}"), "kor");
-    }
 
-    #[test]
-    fn henkan_forces_the_next_input_to_be_japanese() {
-        // Arrange
-        let mut simulator = simulator();
 
-        // Act / Assert
-        simulator.run("{henkan}");
-        assert!(simulator.engine.view().forced);
-
-        // 「.」は、判定を経ずに「。」として入力が始まる。
-        simulator.run(".");
-        assert_eq!(simulator.text, "。");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-        assert!(!simulator.engine.view().forced);
-
-        simulator.run("{henkan}");
-        assert_eq!(simulator.text, "。");
-        assert_eq!(simulator.engine.view().mode, Mode::Converting);
-        simulator.run("{henkan}");
-        assert_eq!(simulator.text, "…");
-    }
-
-    #[test]
-    fn henkan_forces_only_one_input() {
-        assert_eq!(typed("{henkan}me{enter} me "), "め me ");
-    }
-
-    #[test]
-    fn henkan_reads_the_undetermined_word_as_japanese() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("me");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
-
-        // Act
-        simulator.run("{henkan}");
-
-        // Assert
-        assert_eq!(simulator.text, "め");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-    }
-
-    #[test]
-    fn a_composition_stays_until_it_is_committed() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("tatoeba");
-
-        // Act: 放置しても、カーソル移動のキーを押しても確定しない
-        simulator.wait(60_000);
-        simulator.run("{left}{right}{up}{down}{tab}{sleft}");
-
-        // Assert
-        assert_eq!(simulator.committed, "");
-        assert_eq!(simulator.engine.preedit(), "たとえば");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-        assert_eq!(simulator.engine.timeout_deadline(), None);
-    }
 
     #[test]
     fn a_chosen_candidate_comes_first_the_next_time() {
@@ -3573,11 +3156,6 @@ pub(crate) mod tests {
         assert_eq!(typed("kore {enter}."), "これ。");
     }
 
-    #[test]
-    fn punctuation_after_english_is_left_alone() {
-        assert_eq!(typed("home, made. "), "home, made. ");
-        assert_eq!(typed("kore {enter} home."), "これ home.");
-    }
 
     #[test]
     fn punctuation_after_a_japanese_word_joins_the_composition() {
@@ -3649,7 +3227,7 @@ pub(crate) mod tests {
 
     #[test]
     fn enter_commits_kana_and_resolves_a_trailing_n() {
-        assert_eq!(typed("hon{ja}{enter}"), "ほん");
+        assert_eq!(typed("hon{enter}"), "ほん");
         assert_eq!(typed("tatoeba{enter}"), "たとえば");
     }
 
@@ -3671,18 +3249,7 @@ pub(crate) mod tests {
         assert_eq!(typed("tatoeba{kata}{enter}"), "タトエバ");
     }
 
-    #[test]
-    fn uppercase_words_are_english() {
-        assert_eq!(typed("Kore Tatoeba "), "Kore Tatoeba ");
-        assert_eq!(typed("tatoE"), "tatoE");
-    }
 
-    #[test]
-    fn words_after_a_symbol_are_not_evaluated_until_a_space() {
-        assert_eq!(typed("src/kore "), "src/kore ");
-        assert_eq!(typed("a_tatoeba "), "a_tatoeba ");
-        assert_eq!(typed("home.tatoeba kore "), "home.tatoeba これ");
-    }
 
     #[test]
     fn an_opening_bracket_starts_a_new_word() {
@@ -3711,270 +3278,25 @@ pub(crate) mod tests {
         assert_eq!(typed("xy {bs}{bs}tatoe"), "xたとえ");
     }
 
-    #[test]
-    fn a_pause_starts_a_new_sequence() {
-        // 英語と決まった単語の続きでも、間隔を空ければ判定し直す。
-        assert_eq!(typed("xy{wait}tatoe"), "xyたとえ");
-        assert_eq!(typed("src/{wait}kore "), "src/これ");
-        // 間隔を空けなければ、同じ単語の続きとして通す。
-        assert_eq!(typed("xytatoe "), "xytatoe ");
-    }
 
-    #[test]
-    fn a_pause_after_an_english_word_resumes_japanese_flow() {
-        // 英単語の後ろに空白を入れなくても、間隔を空ければ日本語の入力に戻る。
-        assert_eq!(typed("kore Tauri{wait}de "), "これTauriで");
-        assert_eq!(typed("kore test{wait}wo "), "これtestを");
-    }
 
-    #[test]
-    fn a_word_that_timed_out_can_still_be_reread() {
-        assert_eq!(typed("made{wait}{ja}"), "まで");
-    }
 
     #[test]
     fn retyping_a_word_from_its_start_is_evaluated_again() {
         assert_eq!(typed("kox{bs}{bs}{bs}tatoe"), "たとえ");
     }
 
-    #[test]
-    fn undetermined_letters_are_kept_as_preedit() {
-        // Arrange
-        let mut simulator = simulator();
 
-        // Act
-        simulator.run("tato");
 
-        // Assert
-        assert_eq!(simulator.committed, "");
-        assert_eq!(simulator.engine.preedit(), "tato");
-    }
 
-    #[test]
-    fn letters_are_committed_as_soon_as_the_word_is_english() {
-        // Arrange
-        let mut simulator = simulator();
 
-        // Act / Assert
-        simulator.run("he");
-        assert_eq!(simulator.committed, "");
-        simulator.run("l");
-        assert_eq!(simulator.committed, "hel");
-        assert_eq!(simulator.engine.preedit(), "");
 
-        // 英語と決まった単語の残りは、間隔を空けずに打てば、そのまま入力先へ通る。
-        let output = simulator.engine.handle(Key::Char('l'), 200);
-        assert_eq!(output, Output::default());
-    }
 
-    #[test]
-    fn timeout_commits_the_undetermined_word() {
-        // Arrange
-        let mut engine = simulator().engine;
-        for (index, c) in "kore".chars().enumerate() {
-            engine.handle(Key::Char(c), index as u64 * 50);
-        }
-        assert_eq!(engine.timeout_deadline(), Some(350));
 
-        // Act
-        let early = engine.handle_timeout(300);
-        let late = engine.handle_timeout(351);
 
-        // Assert
-        assert_eq!(early.commit, "");
-        assert_eq!(early.preedit, "kore");
-        assert_eq!(late.commit, "kore");
-        assert_eq!(late.preedit, "");
-        assert_eq!(engine.timeout_deadline(), None);
-    }
 
-    #[test]
-    fn a_key_after_the_timeout_commits_the_word_first() {
-        // Arrange
-        let mut engine = simulator().engine;
-        engine.handle(Key::Char('k'), 0);
-        engine.handle(Key::Char('o'), 50);
 
-        // Act: タイマーが発火する前に次の打鍵が届いた場合
-        let output = engine.handle(Key::Char('r'), 1000);
 
-        // Assert
-        // "ko" を確定し、"r" から新しい入力として判定を始める。
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: "ko".to_string(),
-                preedit: "r".to_string(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn backspace_edits_the_undetermined_word() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("kor");
-
-        // Act
-        simulator.run("{bs}");
-
-        // Assert
-        assert_eq!(simulator.committed, "");
-        assert_eq!(simulator.engine.preedit(), "ko");
-
-        simulator.run("{bs}{bs}tatoe");
-        assert_eq!(simulator.text, "たとえ");
-    }
-
-    #[test]
-    fn enter_commits_the_undetermined_word_and_passes_through() {
-        assert_eq!(typed("kore\n"), "kore\n");
-    }
-
-    #[test]
-    fn escape_commits_the_undetermined_word_as_english() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("kor");
-
-        // Act
-        let output = simulator.engine.handle(Key::Escape, 200);
-
-        // Assert
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: "kor".to_string(),
-                preedit: String::new(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn switching_to_japanese_replaces_the_preedit_without_committing() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("tato");
-
-        // Act
-        let output = simulator.engine.handle(Key::Char('e'), 250);
-
-        // Assert
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: String::new(),
-                preedit: "たとえ".to_string(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn committing_a_candidate_reports_the_text_and_clears_the_preedit() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("kyou ");
-        assert_eq!(simulator.engine.preedit(), "今日");
-
-        // Act
-        let output = simulator.engine.handle(Key::Enter, 10_000);
-
-        // Assert
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: "今日".to_string(),
-                preedit: String::new(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-    }
-
-    #[test]
-    fn rereading_a_committed_word_deletes_it_from_the_document() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("made ");
-        assert_eq!(simulator.committed, "made ");
-        let target = simulator.engine.reread_target();
-
-        // Act
-        let output = simulator.engine.handle(Key::ForceJapanese, 10_000);
-
-        // Assert
-        // "made" と空白の 5 文字を消して、「まで」を未確定文字列にする。
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: "made ".to_string(),
-                commit: String::new(),
-                preedit: "まで".to_string(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-        // 入力先は、打鍵を渡す前にこの文字列で照合する。
-        assert_eq!(target, "made ");
-    }
-
-    #[test]
-    fn an_undetermined_word_has_nothing_to_reread_from_the_document() {
-        // Arrange
-        let mut engine = simulator().engine;
-        for (index, c) in "made".chars().enumerate() {
-            engine.handle(Key::Char(c), index as u64 * 50);
-        }
-
-        // Act
-        let while_typing = engine.reread_target();
-        // 間隔が空いた後も、単語はまだ入力先に確定されていない。
-        let output = engine.handle(Key::ForceJapanese, 5_000);
-
-        // Assert
-        assert_eq!(while_typing, "");
-        assert_eq!(output.reread, "");
-    }
-
-    #[test]
-    fn rereading_a_word_that_just_timed_out_neither_commits_nor_deletes() {
-        // Arrange
-        let mut engine = simulator().engine;
-        for (index, c) in "made".chars().enumerate() {
-            engine.handle(Key::Char(c), index as u64 * 50);
-        }
-
-        // Act: タイマーが発火する前に読み直しのキーが届いた場合
-        let output = engine.handle(Key::ForceJapanese, 5_000);
-
-        // Assert
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: String::new(),
-                preedit: "まで".to_string(),
-                focus: None,
-                clauses: Vec::new(),
-            }
-        );
-    }
 
     #[test]
     fn commit_composition_returns_what_is_shown() {
@@ -3993,46 +3315,11 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.commit_composition(), "");
     }
 
-    #[test]
-    fn a_conversion_taken_out_continues_after_it_is_restored() {
-        // Arrange: 変換中に、2 つ目の文節へ移ってある。
-        let mut simulator = simulator();
-        simulator.run("kyouhahare ");
-        simulator.engine.handle(Key::Right, 10_000);
-
-        // Act
-        let composition = simulator.engine.take_composition().expect("a conversion is in progress");
-
-        // Assert: 取り出した後のエンジンは、何も入力していない。
-        assert_eq!(composition.text(), "今日は晴れ");
-        assert_eq!(simulator.engine.preedit(), "");
-        assert_eq!(simulator.engine.view().mode, Mode::Direct);
-        assert_eq!(simulator.engine.commit_composition(), "");
-
-        // Act
-        let shown = simulator.engine.restore_composition(composition).ok().expect("the engine is idle");
-
-        // Assert: 未確定文字列、選んでいる文節、文節の区切りが、取り出す前のとおりに出る。
-        assert_eq!(
-            shown,
-            Output {
-                consumed: true,
-                reread: String::new(),
-                commit: String::new(),
-                preedit: "今日は晴れ".to_string(),
-                focus: Some((3, 2)),
-                clauses: vec![3, 2],
-            }
-        );
-        assert_eq!(simulator.engine.view().mode, Mode::Converting);
-        assert_eq!(simulator.engine.view().reading, "はれ");
-        assert_eq!(simulator.engine.commit_composition(), "今日は晴れ");
-    }
 
     #[test]
     fn kana_taken_out_can_still_be_converted_after_it_is_restored() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyouha");
 
         // Act
@@ -4047,25 +3334,11 @@ pub(crate) mod tests {
         assert_eq!(simulator.text, "今日は");
     }
 
-    #[test]
-    fn nothing_is_taken_out_unless_kana_or_a_conversion_is_in_progress() {
-        // Arrange: 何も入力していないエンジンと、英文チェックで英文を受け取っているエンジン。
-        let mut idle = simulator_with(false);
-        let mut checking = simulator_with(false);
-        checking.engine.set_input_mode(InputMode::English);
-        checking.run("hello");
-
-        // Act / Assert
-        assert!(idle.engine.take_composition().is_none());
-        assert!(checking.engine.take_composition().is_none());
-        // 取り出さなかった時は、状態を変えない。
-        assert_eq!(checking.engine.preedit(), "hello");
-    }
 
     #[test]
     fn a_composition_is_not_restored_over_new_input_or_another_mode() {
         // Arrange: 取り出した後に、別の文字を入力した。
-        let mut typed = simulator_with(false);
+        let mut typed = simulator();
         typed.run("kyou");
         let taken = typed.engine.take_composition().expect("kana is being typed");
         typed.run("a");
@@ -4078,7 +3351,7 @@ pub(crate) mod tests {
         assert_eq!(typed.engine.preedit(), "あ");
 
         // Arrange: 取り出した後に、直接入力に切り替えた。
-        let mut switched = simulator_with(false);
+        let mut switched = simulator();
         switched.run("kyou");
         let taken = switched.engine.take_composition().expect("kana is being typed");
         switched.engine.set_input_mode(InputMode::Direct);
@@ -4089,48 +3362,22 @@ pub(crate) mod tests {
     }
 
     fn typed_in_japanese_mode(script: &str) -> String {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(script);
         simulator.text
     }
 
-    #[test]
-    fn the_engine_starts_in_japanese_mode_unless_auto_switch_is_on() {
-        // Arrange / Act
-        let default = Engine::new(sample_detector(), Learning::in_memory(), EngineConfig::default());
-        let auto = simulator_with(true).engine;
-
-        // Assert
-        assert_eq!(default.input_mode(), InputMode::Japanese);
-        assert_eq!(auto.input_mode(), InputMode::Auto);
-    }
 
     #[test]
     fn japanese_mode_reads_an_english_word_as_kana() {
-        // 自動切り替えでは、「home」は英語と判定される。
-        assert_eq!(typed("home "), "home ");
         assert_eq!(typed_in_japanese_mode("home{enter}"), "ほめ");
     }
 
-    #[test]
-    fn japanese_mode_keeps_a_slowly_typed_word_as_kana() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.interval_ms = 1000;
-
-        // Act
-        simulator.run("kyou");
-
-        // Assert
-        assert_eq!(simulator.text, "きょう");
-        assert_eq!(simulator.committed, "");
-        assert_eq!(simulator.engine.timeout_deadline(), None);
-    }
 
     #[test]
     fn japanese_mode_converts_and_continues_with_the_next_word() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("kyou ha");
@@ -4187,7 +3434,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_picked_candidate_protects_its_reading_from_typos() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.learning.record_pick("や", "矢").unwrap();
 
         simulator.run("yapppari {enter}");
@@ -4195,21 +3442,10 @@ pub(crate) mod tests {
         assert_eq!(simulator.committed, "矢っっぱり");
     }
 
-    #[test]
-    fn a_correction_cannot_move_a_picked_candidate_to_another_position() {
-        let mut simulator = simulator_with(false);
-        let uncorrected = simulator.engine.detector.converter().segments("ひらqがな、ひらあq");
-        assert_eq!(uncorrected[0].reading, "ひらq");
-        simulator.engine.learning.record_pick("ひらq", "ヒラq").unwrap();
-
-        simulator.run("hiraqgana,hiraaq ");
-
-        assert!(simulator.text.starts_with("ヒラq"), "{}", simulator.text);
-    }
 
     #[test]
     fn a_picked_candidate_can_stay_between_two_corrections() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.engine.learning.record_pick("きょう、", "京、").unwrap();
 
         simulator.run("hiraqgana,kyou,hiraqgana {enter}");
@@ -4219,7 +3455,7 @@ pub(crate) mod tests {
 
     #[test]
     fn backing_out_of_a_correction_restores_the_original_input() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("yapppari ");
         assert_eq!(simulator.text, "やっぱり");
 
@@ -4229,7 +3465,7 @@ pub(crate) mod tests {
 
     #[test]
     fn japanese_mode_offers_circled_numbers_before_other_symbols() {
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("1 ");
         assert_eq!(&simulator.engine.view().candidates[..3], ["1", "①", "⚀"]);
 
@@ -4243,35 +3479,17 @@ pub(crate) mod tests {
             assert_eq!(typed_in_japanese_mode(&format!("{digits}  {{enter}}")), circled);
         }
         for digits in ["01", "51", "123"] {
-            let mut simulator = simulator_with(false);
+            let mut simulator = simulator();
             simulator.run(&format!("{digits} "));
             assert_eq!(simulator.engine.view().candidates, [digits]);
         }
     }
 
-    #[test]
-    fn japanese_mode_passes_keys_through_when_nothing_is_typed() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-
-        // Act
-        let space = simulator.engine.handle(Key::Space, 0);
-        let enter = simulator.engine.handle(Key::Enter, 50);
-        let backspace = simulator.engine.handle(Key::Backspace, 100);
-        let reread = simulator.engine.handle(Key::ForceJapanese, 150);
-
-        // Assert
-        assert_eq!(space, Output::default());
-        assert_eq!(enter, Output::default());
-        assert_eq!(backspace, Output::default());
-        assert_eq!(reread, Output::default());
-        assert_eq!(simulator.engine.reread_target(), "");
-    }
 
     #[test]
     fn escape_in_japanese_mode_cancels_the_composition() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("kyou");
 
         // Act
@@ -4293,51 +3511,12 @@ pub(crate) mod tests {
         assert_eq!(typed_in_japanese_mode("kyou {esc}"), "きょう");
     }
 
-    #[test]
-    fn restoring_letters_in_japanese_mode_is_not_remembered() {
-        // Arrange: 自動切り替えでは、英字に戻すとその単語を英語として覚える
-        let mut auto = simulator();
-        auto.run("kyou{en} kyou");
-        assert_eq!(auto.text, "kyou kyou");
-        let mut simulator = simulator_with(false);
 
-        // Act: 日本語入力で英字に戻してから、自動切り替えにする
-        simulator.run("kyou{en}");
-        assert_eq!(simulator.text, "kyou");
-        simulator.clear();
-        simulator.engine.set_config(EngineConfig {
-            auto_switch: true,
-            ..EngineConfig::default()
-        });
-        simulator.run("kyou");
-
-        // Assert
-        assert_eq!(simulator.text, "きょう");
-    }
-
-    #[test]
-    fn henkan_in_japanese_mode_changes_nothing() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-
-        // Act / Assert
-        simulator.run("{henkan}");
-        assert!(!simulator.engine.view().forced);
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-
-        simulator.run("kyou{henkan}");
-        assert_eq!(simulator.text, "きょう");
-        assert_eq!(simulator.engine.view().mode, Mode::Composing);
-
-        simulator.run(" {henkan}");
-        assert_eq!(simulator.text, "今日");
-        assert_eq!(simulator.engine.view().mode, Mode::Converting);
-    }
 
     #[test]
     fn muhenkan_in_japanese_mode_commits_what_is_shown() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("kyou{muhenkan}kyou ");
@@ -4347,31 +3526,12 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.input_mode(), InputMode::Direct);
     }
 
-    #[test]
-    fn henkan_enters_the_configured_mode_from_the_other_japanese_side_mode() {
-        // Arrange: 自動切り替えは無効。入力ソースの一覧で、自動切り替えのモードが選ばれた
-        let mut simulator = simulator_with(false);
-        simulator.engine.set_input_mode(InputMode::Auto);
-        simulator.run("kyou");
-
-        // Act
-        simulator.run("{henkan}");
-
-        // Assert
-        // 入力中の文字列は、表示されているとおりに確定する。
-        assert_eq!(simulator.text, "きょう");
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-    }
 
     fn leaving_simulator() -> Simulator {
-        Simulator::new(Engine::new(
-            sample_detector(),
-            Learning::in_memory(),
-            EngineConfig {
-                leave_japanese_for_english: true,
-                ..EngineConfig::default()
-            },
-        ))
+        simulator_from(EngineConfig {
+            leave_japanese_for_english: true,
+            ..EngineConfig::default()
+        })
     }
 
 
@@ -4510,7 +3670,7 @@ pub(crate) mod tests {
     #[test]
     fn a_slash_in_japanese_input_is_a_middle_dot() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("neko/inu\n");
@@ -4564,7 +3724,7 @@ pub(crate) mod tests {
     #[test]
     fn japanese_input_stays_when_leaving_is_off() {
         // Arrange: 既定では無効
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("kyouhathI");
@@ -4573,68 +3733,14 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
     }
 
-    #[test]
-    fn pressing_henkan_twice_starts_the_english_check() {
-        // Arrange
-        let mut simulator = simulator_with(false);
 
-        // Act: 1 度目は日本語入力のまま何も変えず、続けて押した 2 度目で英文チェックになる
-        simulator.run("{henkan}{henkan}");
 
-        // Assert
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-        assert_eq!(simulator.text, "");
-    }
 
-    #[test]
-    fn henkan_pressed_twice_while_composing_is_not_a_double_press() {
-        // Arrange: 自動切り替えでは、入力中の「かな」は変換と次の候補
-        let mut simulator = simulator();
-        simulator.run("{henkan}.");
-
-        // Act
-        simulator.run("{henkan}{henkan}");
-
-        // Assert
-        assert_eq!(simulator.engine.input_mode(), InputMode::Auto);
-        assert_eq!(simulator.text, "…");
-    }
-
-    #[test]
-    fn a_henkan_marked_outside_the_engine_counts_as_the_first_press() {
-        // Arrange: OS が「かな」で入力メソッドを選び直した。その打鍵はエンジンに渡らない
-        let mut simulator = simulator_with(false);
-        simulator.engine.set_input_mode(InputMode::Direct);
-        simulator.engine.set_input_mode(InputMode::Japanese);
-        simulator.engine.mark_henkan(1_000);
-
-        // Act
-        simulator.engine.handle(Key::Henkan, 1_200);
-
-        // Assert
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-    }
-
-    #[test]
-    fn a_slow_second_henkan_does_not_start_the_english_check() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.engine.handle(Key::Henkan, 1_000);
-
-        // Act
-        simulator.engine.handle(Key::Henkan, 1_000 + DOUBLE_PRESS_MS + 1);
-
-        // Assert
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-        // 間が空いた 2 度目は、次の 2 度押しの 1 度目になる。
-        simulator.engine.handle(Key::Henkan, 1_000 + DOUBLE_PRESS_MS + 100);
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-    }
 
     #[test]
     fn a_key_between_two_henkan_presses_is_not_a_double_press() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act: 400 ミリ秒の内に「かな」「a」「かな」
         simulator.run("{henkan}a{henkan}");
@@ -4647,7 +3753,7 @@ pub(crate) mod tests {
     #[test]
     fn muhenkan_twice_stays_in_direct_input() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("{muhenkan}{muhenkan}");
@@ -4656,167 +3762,19 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.input_mode(), InputMode::Direct);
     }
 
-    #[test]
-    fn a_modified_key_commits_the_text_of_the_english_check_and_passes() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}wait");
 
-        // Act: Option を付けた打鍵 (ダッシュの入力など)
-        let output = simulator.engine.handle(Key::Other, 10_000);
 
-        // Assert
-        assert_eq!(output.commit, "wait");
-        assert!(!output.consumed);
-        assert_eq!(output.preedit, "");
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-    }
 
-    #[test]
-    fn a_config_change_keeps_the_english_check() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}pen");
 
-        // Act
-        let output = simulator.engine.set_config(EngineConfig {
-            auto_switch: true,
-            ..EngineConfig::default()
-        });
 
-        // Assert
-        assert_eq!(output.commit, "");
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-        assert_eq!(simulator.engine.preedit(), "pen");
-    }
 
-    #[test]
-    fn replacing_without_a_text_leaves_the_key_to_the_client() {
-        // Arrange: 英文チェックで、英文をまだ受け取っていない
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}");
 
-        // Act
-        let output = simulator.engine.replace_english("I have a pen");
 
-        // Assert
-        assert!(!output.consumed);
-        assert_eq!(output.preedit, "");
-    }
-
-    #[test]
-    fn the_english_check_holds_the_text_until_enter() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}");
-
-        // Act
-        simulator.run("I has a pen");
-
-        // Assert: 入力先にはまだ出ていない
-        let view = simulator.engine.view();
-        assert_eq!(view.mode, Mode::Checking);
-        assert_eq!(view.reading, "I has a pen");
-        assert_eq!(simulator.engine.preedit(), "I has a pen");
-
-        // Act
-        simulator.run("{enter}");
-
-        // Assert
-        assert_eq!(simulator.text, "I has a pen");
-        assert_eq!(simulator.engine.preedit(), "");
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-    }
-
-    #[test]
-    fn the_english_check_edits_and_discards_the_text() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}pens");
-
-        // Act
-        simulator.run("{bs}");
-        assert_eq!(simulator.engine.preedit(), "pen");
-        simulator.run("{esc}");
-
-        // Assert: Esc は英文を捨てるだけで、英文チェックは続く
-        assert_eq!(simulator.engine.preedit(), "");
-        assert_eq!(simulator.engine.input_mode(), InputMode::English);
-        assert_eq!(simulator.text, "");
-
-        // Act: 英文が空の時の Esc は、英文チェックをやめる
-        simulator.run("{esc}");
-
-        // Assert
-        assert_eq!(simulator.engine.input_mode(), InputMode::Direct);
-    }
-
-    #[test]
-    fn keys_pass_through_the_english_check_while_the_text_is_empty() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}");
-
-        // Act
-        let space = simulator.engine.handle(Key::Space, 10_000);
-        let enter = simulator.engine.handle(Key::Enter, 10_050);
-
-        // Assert
-        assert!(!space.consumed);
-        assert!(!enter.consumed);
-    }
-
-    #[test]
-    fn henkan_commits_the_text_of_the_english_check_and_returns_to_japanese() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}pen");
-
-        // Act
-        simulator.run("{henkan}");
-
-        // Assert
-        assert_eq!(simulator.text, "pen");
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-        // 抜けるのに押した「かな」は、次の 2 度押しの 1 度目に数えない。
-        simulator.run("{henkan}");
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-    }
-
-    #[test]
-    fn muhenkan_commits_the_text_of_the_english_check_and_leaves_for_direct_input() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}ink");
-
-        // Act
-        let output = simulator.engine.handle(Key::Muhenkan, 100_000);
-
-        // Assert
-        assert_eq!(output.commit, "ink");
-        assert_eq!(simulator.engine.input_mode(), InputMode::Direct);
-    }
-
-    #[test]
-    fn the_text_of_the_english_check_is_replaced_by_a_correction() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{henkan}{henkan}I has a pen");
-
-        // Act
-        let output = simulator.engine.replace_english("I have a pen");
-
-        // Assert
-        assert_eq!(output.preedit, "I have a pen");
-        assert_eq!(output.commit, "");
-        simulator.run("{enter}");
-        assert_eq!(simulator.text, "I have a pen");
-    }
 
     #[test]
     fn muhenkan_in_direct_input_changes_nothing() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("{muhenkan}home");
 
         // Act
@@ -4833,7 +3791,7 @@ pub(crate) mod tests {
     #[test]
     fn henkan_returns_from_direct_input_to_japanese_mode() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run("{muhenkan}home ");
 
         // Act
@@ -4844,83 +3802,9 @@ pub(crate) mod tests {
         assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
     }
 
-    #[test]
-    fn turning_auto_switch_on_commits_the_composition_and_changes_the_mode() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("kyou");
 
-        // Act
-        let output = simulator.engine.set_config(EngineConfig {
-            auto_switch: true,
-            ..EngineConfig::default()
-        });
 
-        // Assert
-        assert_eq!(
-            output,
-            Output {
-                consumed: true,
-                commit: "きょう".to_string(),
-                ..Output::default()
-            }
-        );
-        assert_eq!(simulator.engine.input_mode(), InputMode::Auto);
-    }
 
-    #[test]
-    fn turning_auto_switch_off_commits_the_undetermined_word() {
-        // Arrange
-        let mut simulator = simulator();
-        simulator.run("me");
-        assert_eq!(simulator.committed, "");
-
-        // Act
-        let output = simulator.engine.set_config(EngineConfig::default());
-
-        // Assert
-        assert_eq!(output.commit, "me");
-        assert_eq!(output.preedit, "");
-        assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
-        assert_eq!(simulator.engine.timeout_deadline(), None);
-    }
-
-    #[test]
-    fn changing_the_config_in_direct_input_only_changes_where_henkan_goes() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("{muhenkan}");
-
-        // Act
-        let output = simulator.engine.set_config(EngineConfig {
-            auto_switch: true,
-            ..EngineConfig::default()
-        });
-        let mode_after_config = simulator.engine.input_mode();
-        simulator.run("{henkan}");
-
-        // Assert
-        assert_eq!(output.commit, "");
-        assert_eq!(mode_after_config, InputMode::Direct);
-        assert_eq!(simulator.engine.input_mode(), InputMode::Auto);
-    }
-
-    #[test]
-    fn a_config_change_that_keeps_the_mode_keeps_the_composition() {
-        // Arrange
-        let mut simulator = simulator_with(false);
-        simulator.run("kyou");
-
-        // Act
-        let output = simulator.engine.set_config(EngineConfig {
-            sequence_timeout_ms: 500,
-            ..EngineConfig::default()
-        });
-
-        // Assert
-        assert_eq!(output.commit, "");
-        assert_eq!(output.preedit, "きょう");
-    }
 
     /// 「えもじ」を変換し、2 番目の候補 (「絵文字を探す」) を選んで確定し、絵文字モードに入る。
     const OPEN_EMOJI_SEARCH: &str = "emoji  \n";
@@ -4932,7 +3816,7 @@ pub(crate) mod tests {
     #[test]
     fn emoji_search_is_offered_after_the_word_emoji() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("emoji ");
@@ -4944,7 +3828,7 @@ pub(crate) mod tests {
     #[test]
     fn the_word_emoji_is_still_committed_with_space_and_enter() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("emoji \n");
@@ -4957,7 +3841,7 @@ pub(crate) mod tests {
     #[test]
     fn choosing_emoji_search_opens_the_first_group() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run(OPEN_EMOJI_SEARCH);
@@ -4977,8 +3861,8 @@ pub(crate) mod tests {
     #[test]
     fn typing_in_the_emoji_mode_searches_by_kana_and_english() {
         // Arrange
-        let mut kana = simulator_with(false);
-        let mut english = simulator_with(false);
+        let mut kana = simulator();
+        let mut english = simulator();
 
         // Act
         kana.run(&format!("{OPEN_EMOJI_SEARCH}neko"));
@@ -4996,7 +3880,7 @@ pub(crate) mod tests {
     #[test]
     fn enter_commits_the_selected_emoji_and_leaves_the_emoji_mode() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}neko{{right}}\n"));
@@ -5009,8 +3893,8 @@ pub(crate) mod tests {
     #[test]
     fn shift_arrows_switch_groups_and_arrows_move_in_the_grid() {
         // Arrange
-        let mut simulator = simulator_with(false);
-        let mut wrapped = simulator_with(false);
+        let mut wrapped = simulator();
+        let mut simulator = simulator();
 
         // Act
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}{{sright}}{{right}}{{right}}{{right}}{{left}}"));
@@ -5028,7 +3912,7 @@ pub(crate) mod tests {
     #[test]
     fn switching_groups_clears_the_query() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}neko{{sright}}"));
@@ -5041,7 +3925,7 @@ pub(crate) mod tests {
     #[test]
     fn tab_shows_the_skin_tones_of_the_selected_emoji() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}iine"));
 
         // Act
@@ -5058,7 +3942,7 @@ pub(crate) mod tests {
     #[test]
     fn tab_does_nothing_for_an_emoji_without_skin_tones() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(OPEN_EMOJI_SEARCH);
 
         // Act
@@ -5071,7 +3955,7 @@ pub(crate) mod tests {
     #[test]
     fn escape_closes_the_skin_tones_and_then_the_emoji_mode() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}iine{{tab}}"));
 
         // Act
@@ -5088,7 +3972,7 @@ pub(crate) mod tests {
     #[test]
     fn backspace_on_an_empty_query_leaves_the_emoji_mode() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(&format!("{OPEN_EMOJI_SEARCH}n"));
 
         // Act
@@ -5104,7 +3988,7 @@ pub(crate) mod tests {
     #[test]
     fn typing_with_emoji_search_selected_starts_the_query() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
 
         // Act
         simulator.run("emoji  i");
@@ -5118,7 +4002,7 @@ pub(crate) mod tests {
     #[test]
     fn eisu_leaves_the_emoji_mode_for_direct_input() {
         // Arrange
-        let mut simulator = simulator_with(false);
+        let mut simulator = simulator();
         simulator.run(OPEN_EMOJI_SEARCH);
 
         // Act
@@ -5132,9 +4016,9 @@ pub(crate) mod tests {
     #[test]
     fn leaving_the_conversion_without_enter_commits_the_word_emoji() {
         // Arrange: 「絵文字を探す」を選んだ状態
-        let mut focus_change = simulator_with(false);
-        let mut eisu = simulator_with(false);
-        let mut tab = simulator_with(false);
+        let mut focus_change = simulator();
+        let mut eisu = simulator();
+        let mut tab = simulator();
         for simulator in [&mut focus_change, &mut eisu, &mut tab] {
             simulator.run("emoji  ");
         }
@@ -5154,8 +4038,8 @@ pub(crate) mod tests {
     #[test]
     fn emoji_search_is_offered_only_when_emoji_is_the_whole_conversion() {
         // Arrange
-        let mut sentence = simulator_with(false);
-        let mut resized = simulator_with(false);
+        let mut sentence = simulator();
+        let mut resized = simulator();
 
         // Act
         sentence.run("emojinyuuryoku ");
@@ -5184,21 +4068,779 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn kana_twice_does_not_enter_the_english_check_when_it_is_off() {
-        // Arrange
+    fn a_phrase_forgotten_by_another_process_is_forgotten_here_on_the_next_save() {
+        // Arrange: 別のプロセスが覚えた語を、このプロセスも起動時に読み込んでいる
+        let path = std::env::temp_dir().join(format!("kayoiji-engine-{}-shared", std::process::id())).join("learning.json");
+        let _ = std::fs::remove_dir_all(path.parent().expect("has parent"));
+        Learning::load(&path)
+            .expect("empty")
+            .record_phrase(&words(&[("は", "歯"), ("め", "目")]))
+            .expect("saved");
         let mut simulator = Simulator::new(Engine::new(
-            sample_detector(),
-            Learning::in_memory(),
-            EngineConfig {
-                english_check: false,
-                ..EngineConfig::default()
-            },
+            sample_converter(),
+            Learning::load(&path).expect("loads"),
+            EngineConfig::default(),
         ));
+        simulator.run("hamega \n");
+        assert_eq!(simulator.text, "歯目が");
+        Learning::load(&path).expect("loads").forget_phrase("はめ").expect("saved");
+
+        // Act: このプロセスで別の文を確定して、学習を保存する
+        simulator.clear();
+        simulator.run("ame \nhamega ");
+
+        // Assert
+        assert_eq!(simulator.text, "雨羽目が");
+    }
+
+    #[test]
+    fn learned_spans_are_used_after_a_restart() {
+        // Arrange
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("は", "歯"), ("め", "目")])).expect("recorded");
+        let config = EngineConfig::default();
+        let mut simulator = Simulator::new(Engine::new(sample_converter(), learning, config));
+
+        // Act
+        simulator.run("hamega ");
+
+        // Assert
+        assert_eq!(simulator.text, "歯目が");
+    }
+
+    #[test]
+    fn a_span_dropped_beyond_the_limit_is_no_longer_converted() {
+        // Arrange: 覚えた語が上限に達していて、いちばん古い語が「はめ」
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("は", "歯"), ("め", "目")])).expect("recorded");
+        while learning.phrase_to_drop("これあめ").is_none() {
+            let reading = format!("よみ{}", learning.phrases().count());
+            learning.record_phrase(&words(&[(reading.as_str(), "語"), ("ご", "後")])).expect("recorded");
+        }
+        let config = EngineConfig::default();
+        let mut simulator = Simulator::new(Engine::new(sample_converter(), learning, config));
+        simulator.run("hame ");
+        assert_eq!(simulator.text, "歯目");
+        simulator.run("{enter}");
+
+        // Act: 新しい語を覚える
+        simulator.run("koreame {sright}{sright}{enter}");
+
+        // Assert
+        assert_eq!(simulator.engine.learning.phrase("はめ"), None);
+        simulator.run("hamega ");
+        assert!(simulator.text.ends_with("羽目が"), "{}", simulator.text);
+    }
+
+    #[test]
+    fn a_composition_stays_until_it_is_committed() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("tatoeba");
+
+        // Act: 放置しても、カーソル移動のキーを押しても確定しない
+        simulator.wait(60_000);
+        simulator.run("{left}{right}{up}{down}{tab}{sleft}");
+
+        // Assert
+        assert_eq!(simulator.committed, "");
+        assert_eq!(simulator.engine.preedit(), "たとえば");
+        assert_eq!(simulator.engine.view().mode, Mode::Composing);
+    }
+
+    #[test]
+    fn committing_a_candidate_reports_the_text_and_clears_the_preedit() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyou ");
+        assert_eq!(simulator.engine.preedit(), "今日");
+
+        // Act
+        let output = simulator.engine.handle(Key::Enter, 10_000);
+
+        // Assert
+        assert_eq!(
+            output,
+            Output {
+                consumed: true,
+                commit: "今日".to_string(),
+                preedit: String::new(),
+                focus: None,
+                caret: None,
+                clauses: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_conversion_taken_out_continues_after_it_is_restored() {
+        // Arrange: 変換中に、2 つ目の文節へ移ってある。
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+        simulator.engine.handle(Key::Right, 10_000);
+
+        // Act
+        let composition = simulator.engine.take_composition().expect("a conversion is in progress");
+
+        // Assert: 取り出した後のエンジンは、何も入力していない。
+        assert_eq!(composition.text(), "今日は晴れ");
+        assert_eq!(simulator.engine.preedit(), "");
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+        assert_eq!(simulator.engine.commit_composition(), "");
+
+        // Act
+        let shown = simulator.engine.restore_composition(composition).ok().expect("the engine is idle");
+
+        // Assert: 未確定文字列、選んでいる文節、文節の区切りが、取り出す前のとおりに出る。
+        assert_eq!(
+            shown,
+            Output {
+                consumed: true,
+                commit: String::new(),
+                preedit: "今日は晴れ".to_string(),
+                focus: Some((3, 2)),
+                caret: None,
+                clauses: vec![3, 2],
+            }
+        );
+        assert_eq!(simulator.engine.view().mode, Mode::Converting);
+        assert_eq!(simulator.engine.view().reading, "はれ");
+        assert_eq!(simulator.engine.commit_composition(), "今日は晴れ");
+    }
+
+    #[test]
+    fn nothing_is_taken_out_unless_kana_or_a_conversion_is_in_progress() {
+        // Arrange: 何も入力していないエンジンと、かよいじメニューを出しているエンジン。
+        let mut idle = simulator();
+        let mut menu = simulator();
+        menu.run("{henkan}{henkan}");
+
+        // Act / Assert
+        assert!(idle.engine.take_composition().is_none());
+        assert!(menu.engine.take_composition().is_none());
+        // 取り出さなかった時は、状態を変えない。
+        assert_eq!(menu.engine.view().mode, Mode::Menu);
+    }
+
+    #[test]
+    fn a_correction_cannot_move_a_picked_candidate_to_another_position() {
+        let mut simulator = simulator();
+        let uncorrected = simulator.engine.converter().segments("ひらqがな、ひらあq");
+        assert_eq!(uncorrected[0].reading, "ひらq");
+        simulator.engine.learning.record_pick("ひらq", "ヒラq").unwrap();
+
+        simulator.run("hiraqgana,hiraaq ");
+
+        assert!(simulator.text.starts_with("ヒラq"), "{}", simulator.text);
+    }
+
+    #[test]
+    fn japanese_mode_passes_keys_through_when_nothing_is_typed() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act
+        let space = simulator.engine.handle(Key::Space, 0);
+        let enter = simulator.engine.handle(Key::Enter, 50);
+        let backspace = simulator.engine.handle(Key::Backspace, 100);
+
+        // Assert
+        assert_eq!(space, Output::default());
+        assert_eq!(enter, Output::default());
+        assert_eq!(backspace, Output::default());
+    }
+
+    #[test]
+    fn kana_twice_opens_the_menu_only_when_nothing_is_typed() {
+        // Arrange
+        let mut idle = simulator();
+        let mut composing = simulator();
+        composing.run("kyou");
+
+        // Act
+        idle.run("{henkan}{henkan}");
+        composing.run("{henkan}{henkan}");
+
+        // Assert: 入力中の「かな」は文節の区切りで、続けて押してもメニューは出ない。
+        assert_eq!(idle.engine.view().mode, Mode::Menu);
+        assert_eq!(idle.text, "");
+        assert_eq!(composing.engine.view().mode, Mode::Composing);
+        assert_eq!(composing.text, "きょう");
+    }
+
+    #[test]
+    fn a_slow_second_kana_does_not_open_the_menu() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.engine.handle(Key::Henkan, 1_000);
+
+        // Act
+        simulator.engine.handle(Key::Henkan, 1_001 + DOUBLE_PRESS_MS);
+
+        // Assert
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn a_kana_between_other_keys_is_not_a_double_press() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act: 間に確定を挟んだ
+        simulator.run("{henkan}a{enter}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+        assert_eq!(simulator.text, "あ");
+    }
+
+    #[test]
+    fn a_kana_marked_outside_the_engine_counts_as_the_first_press() {
+        // Arrange: OS が「かな」で入力メソッドを選び直した。その打鍵はエンジンに渡らない
+        let mut simulator = simulator();
+        simulator.engine.set_input_mode(InputMode::Direct);
+        simulator.engine.set_input_mode(InputMode::Japanese);
+        simulator.engine.mark_henkan(1_000);
+
+        // Act
+        simulator.engine.handle(Key::Henkan, 1_200);
+
+        // Assert
+        assert_eq!(simulator.engine.view().mode, Mode::Menu);
+    }
+
+    #[test]
+    fn the_kana_that_returns_from_direct_input_counts_as_the_first_press() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("{muhenkan}");
 
         // Act
         simulator.run("{henkan}{henkan}");
 
         // Assert
         assert_eq!(simulator.engine.input_mode(), InputMode::Japanese);
+        assert_eq!(simulator.engine.view().mode, Mode::Menu);
+    }
+
+    #[test]
+    fn the_menu_offers_other_conversions_of_a_cancelled_input() {
+        // Arrange: 変換を見てから、かなに戻して、入力を取り消した
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+        assert_eq!(simulator.text, "今日は晴れ");
+        simulator.run("{esc}{esc}");
+        assert_eq!(simulator.text, "");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+        let view = simulator.engine.view();
+        simulator.run("{enter}");
+
+        // Assert: 見て捨てた変換は出さない。メニューは未確定文字列を出さない。
+        assert_eq!(view.mode, Mode::Menu);
+        assert_eq!(view.selected, Some(0));
+        assert!(!view.candidates.is_empty());
+        assert!(!view.candidates.contains(&"今日は晴れ".to_string()), "{:?}", view.candidates);
+        assert_eq!(simulator.text, view.candidates[0]);
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn the_menu_corrects_mistyped_keys_of_a_cancelled_input() {
+        // Arrange: 母音を打ちすぎたまま、変換せずに取り消した
+        let mut simulator = simulator();
+        simulator.run("kyouhahareee{esc}");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().candidates[0], "今日は晴れ");
+
+        // Act: 2 つ目を数字で選ぶ
+        let second = simulator.engine.view().candidates[1].clone();
+        simulator.run("2");
+
+        // Assert: 言い直した入力は、次のメニューには出ない。
+        assert_eq!(simulator.text, second);
+        simulator.run("{henkan}{henkan}");
+        assert!(simulator.engine.view().candidates.is_empty());
+    }
+
+    #[test]
+    fn the_menu_without_items_closes_without_passing_the_key() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("{henkan}{henkan}");
+        assert_eq!(simulator.engine.view().mode, Mode::Menu);
+        assert_eq!(simulator.engine.view().selected, None);
+
+        // Act
+        let enter = simulator.engine.handle(Key::Enter, 10_000);
+
+        // Assert
+        assert!(enter.consumed);
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn a_letter_typed_in_the_menu_closes_it_and_starts_an_input() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare{esc}{henkan}{henkan}");
+
+        // Act
+        simulator.run("a");
+
+        // Assert
+        assert_eq!(simulator.engine.view().mode, Mode::Composing);
+        assert_eq!(simulator.text, "あ");
+    }
+
+    #[test]
+    fn a_short_cancelled_input_is_not_remembered() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act
+        simulator.run("me{esc}{henkan}{henkan}");
+
+        // Assert
+        assert!(simulator.engine.view().candidates.is_empty());
+    }
+
+    #[test]
+    fn kana_while_typing_marks_a_boundary_that_words_cannot_cross() {
+        // Arrange
+        let mut unmarked = simulator();
+        let mut marked = simulator();
+
+        // Act
+        unmarked.run("hame ");
+        marked.run("ha{henkan}me ");
+
+        // Assert
+        assert_eq!(unmarked.text, "羽目");
+        assert_eq!(marked.text, "は目");
+        assert_eq!(marked.engine.view().segments, ["は", "目"]);
+    }
+
+    #[test]
+    fn a_boundary_also_splits_the_romaji() {
+        // 「かに」になる打鍵を、「かん」と「い」に分ける。
+        assert_eq!(typed("kani{enter}"), "かに");
+        assert_eq!(typed("kan{henkan}i{enter}"), "かんい");
+        assert_eq!(typed("kan{henkan}i"), "かんい");
+    }
+
+    #[test]
+    fn a_boundary_shows_the_conversion_so_far_and_the_clauses() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ha");
+        let before = simulator.engine.view().live.clone();
+
+        // Act
+        simulator.run("{henkan}");
+        let output = simulator.engine.handle(Key::Char('m'), 10_000);
+        let typing = simulator.engine.view().live.clone();
+        let output_after = simulator.engine.handle(Key::Char('e'), 10_050);
+
+        // Assert: 区切りが無い間は、変換の結果を出さない。
+        assert!(before.is_empty());
+        assert_eq!(typing, ["は", "m"]);
+        assert_eq!(output.preedit, "はm");
+        assert_eq!(simulator.engine.view().live, ["は", "目"]);
+        assert_eq!(output_after.preedit, "はめ");
+        assert_eq!(output_after.clauses, [1, 1]);
+        assert_eq!(output_after.focus, None);
+    }
+
+    #[test]
+    fn backspace_right_after_a_boundary_removes_it() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ha{henkan}");
+        assert!(!simulator.engine.view().live.is_empty());
+
+        // Act
+        simulator.run("{bs}me ");
+
+        // Assert
+        assert_eq!(simulator.text, "羽目");
+    }
+
+    #[test]
+    fn a_boundary_survives_going_back_from_the_conversion() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ha{henkan}me ");
+
+        // Act: かなに戻して、変換し直す
+        simulator.run("{esc}");
+        let live = simulator.engine.view().live.clone();
+        simulator.run(" ");
+
+        // Assert
+        assert_eq!(live, ["は", "目"]);
+        assert_eq!(simulator.text, "は目");
+    }
+
+    #[test]
+    fn deleting_the_text_before_a_boundary_drops_it() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ha{henkan}me");
+
+        // Act: 「め」と区切りと「は」を消して、打ち直す
+        simulator.run("{bs}{bs}{bs}hame ");
+
+        // Assert
+        assert_eq!(simulator.text, "羽目");
+    }
+
+    #[test]
+    fn a_pause_while_typing_is_only_a_hint() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act: 「は」の後で手が止まった
+        simulator.run("ha{wait}me");
+        let live = simulator.engine.view().live.clone();
+        simulator.run(" ");
+
+        // Assert: 語の途中で止まっただけなら、語はつながったまま。未確定文字列は文節に分けない。
+        assert_eq!(live, ["羽目"]);
+        assert_eq!(simulator.text, "羽目");
+    }
+
+    #[test]
+    fn a_pause_in_the_middle_of_a_kana_is_not_a_hint() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act: 「め」の "m" の後で手が止まった
+        simulator.run("ham{wait}e");
+
+        // Assert
+        assert!(simulator.engine.view().live.is_empty());
+    }
+
+    #[test]
+    fn a_pause_is_not_a_hint_when_the_setting_is_off() {
+        // Arrange
+        let mut simulator = simulator_from(EngineConfig {
+            pause_mark_ms: 0,
+            ..EngineConfig::default()
+        });
+
+        // Act
+        simulator.run("ha{wait}me");
+
+        // Assert
+        assert!(simulator.engine.view().live.is_empty());
+    }
+
+    #[test]
+    fn kana_after_a_pause_turns_the_hint_into_a_boundary() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ha{wait}me{bs}");
+
+        // Act
+        simulator.run("{henkan}me ");
+
+        // Assert
+        assert_eq!(simulator.text, "は目");
+    }
+
+    #[test]
+    fn letters_that_are_not_romaji_are_read_as_an_english_word() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act: "google" は「ごおgぇ」になる
+        simulator.run("korewogoogletotaberu");
+        let kana = simulator.text.clone();
+        simulator.run(" ");
+
+        // Assert: 英単語は 1 つの文節になり、前後に空白が入る。
+        assert_eq!(kana, "これをごおgぇとたべる");
+        assert_eq!(simulator.text, "これを google と食べる");
+        simulator.run("{right}");
+        let view = simulator.engine.view();
+        assert_eq!(view.candidates, [" google と", " Google と", " GOOGLE と", "ごおgぇと"]);
+        simulator.run(" \n");
+        assert_eq!(simulator.text, "これを Google と食べる");
+    }
+
+    #[test]
+    fn an_english_word_at_either_end_has_no_space_outside() {
+        assert_eq!(typed("googlewotaberu "), "google を食べる");
+        assert_eq!(typed("korehagoogle "), "これは google");
+        assert_eq!(typed("google "), "google");
+    }
+
+    #[test]
+    fn an_english_word_inside_a_marked_clause_is_shown_while_typing() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act
+        simulator.run("korewo{henkan}googleto{henkan}taberu");
+
+        // Assert
+        assert_eq!(simulator.engine.view().live, ["これを", " google と", "食べる"]);
+        simulator.run(" ");
+        assert_eq!(simulator.text, "これを google と食べる");
+    }
+
+    #[test]
+    fn a_conversion_with_an_english_word_is_not_replaced_or_learned() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("korewogoogleto ");
+
+        // Act
+        let reading = simulator.engine.conversion_reading();
+        simulator.run("\n");
+
+        // Assert
+        assert_eq!(reading, None);
+        assert!(simulator.engine.learning.conversions("googleと").is_empty());
+    }
+
+    #[test]
+    fn kana_while_converting_retypes_the_focused_segment() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}");
+        assert_eq!(simulator.engine.view().reading, "はれ");
+
+        // Act: 「晴れ」を消して、打ち直す
+        let emptied = simulator.engine.handle(Key::Henkan, 10_000);
+        simulator.run("ame");
+        let typing = simulator.engine.handle(Key::Tab, 20_000);
+        simulator.run(" ");
+
+        // Assert
+        assert_eq!(emptied.preedit, "今日は");
+        assert_eq!((emptied.focus, emptied.caret), (Some((3, 0)), Some(3)));
+        assert_eq!(typing.preedit, "今日はあめ");
+        assert_eq!((typing.focus, typing.caret), (Some((3, 2)), Some(5)));
+        assert_eq!(typing.clauses, [3, 2]);
+        assert_eq!(simulator.text, "今日は雨");
+        let view = simulator.engine.view();
+        assert_eq!(view.mode, Mode::Converting);
+        assert_eq!(view.focus, Some(1));
+        simulator.run("\n");
+        assert_eq!(simulator.text, "今日は雨");
+    }
+
+    #[test]
+    fn retyping_a_middle_segment_converts_it_with_the_segments_around_it() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhaamegahare {right}");
+        assert_eq!(simulator.engine.view().segments, ["今日は", "雨が", "晴れ"]);
+
+        // Act
+        simulator.run("{henkan}sakega");
+        let typing = simulator.engine.view();
+        simulator.run(" ");
+
+        // Assert: 打っている間も、前後の文節は表示したまま。
+        assert_eq!(typing.mode, Mode::Composing);
+        assert_eq!(typing.segments, ["今日は", "さけが", "晴れ"]);
+        assert_eq!(typing.focus, Some(1));
+        assert_eq!(simulator.engine.view().segments, ["今日は", "酒が", "晴れ"]);
+        assert_eq!(simulator.engine.view().focus, Some(1));
+    }
+
+    #[test]
+    fn retyping_keeps_the_candidates_chosen_before_the_segment() {
+        // Arrange: 先頭の文節で「京は」を選んである
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+        while simulator.engine.view().segments[0] != "京は" {
+            simulator.run(" ");
+        }
+        simulator.run("{right}");
+
+        // Act
+        simulator.run("{henkan}ame \n");
+
+        // Assert
+        assert_eq!(simulator.text, "京は雨");
+    }
+
+    #[test]
+    fn an_english_word_retyped_after_another_segment_has_a_space_before_it() {
+        assert_eq!(typed("korewotaberu {right}{henkan}google \n"), "これを google");
+    }
+
+    #[test]
+    fn a_long_run_of_letters_that_is_not_romaji_is_left_as_typed() {
+        // Arrange: 英文をそのまま打った。英単語の切り方を調べると、打鍵を待たせる長さ
+        let letters = "thequickbrownfoxjumpsoverthelazydog".repeat(3);
+        let mut simulator = simulator();
+
+        // Act
+        simulator.run(&letters);
+        simulator.run(" ");
+
+        // Assert
+        assert!(!simulator.text.contains(' '), "{}", simulator.text);
+    }
+
+    #[test]
+    fn retyping_keeps_the_boundaries_and_english_words_after_the_segment() {
+        // Arrange: 後ろに、区切りで分けた「は」「め」がある
+        let mut marked = simulator();
+        marked.run("kyouha{henkan}ha{henkan}me ");
+        assert_eq!(marked.text, "今日はは目");
+        let mut english = simulator();
+        english.run("korewogoogletotaberu ");
+
+        // Act: 先頭の文節を打ち直す
+        marked.run("{henkan}kyouha ");
+        english.run("{henkan}korewo ");
+
+        // Assert
+        assert_eq!(marked.text, "今日はは目");
+        assert_eq!(english.text, "これを google と食べる");
+        // かなに戻して変換し直しても、区切りと英単語は残る。
+        marked.run("{esc} ");
+        english.run("{esc} ");
+        assert_eq!(marked.text, "今日はは目");
+        assert_eq!(english.text, "これを google と食べる");
+        english.run("\n");
+        assert!(english.engine.learning.conversions("googleと").is_empty());
+    }
+
+    #[test]
+    fn retyping_next_to_an_english_word_keeps_one_space_between_them() {
+        // 英単語の後ろを英単語に打ち直す。空白は 1 つ。
+        assert_eq!(typed("google{henkan}kore {right}{henkan}string \n"), "google string");
+        // 英単語の後ろを日本語に打ち直す。英単語の後ろに空白が入る。
+        assert_eq!(typed("google{henkan}string {right}{henkan}kore \n"), "google これ");
+    }
+
+    #[test]
+    fn katakana_while_retyping_does_not_read_an_english_word() {
+        assert_eq!(typed("korewotaberu {right}{henkan}google{kata}\n"), "これをゴオgェ");
+    }
+
+    #[test]
+    fn a_pause_hint_after_a_retyped_segment_survives_going_back() {
+        // Arrange: 「は」の後で手が止まった「はめ」の前を打ち直して、かなに戻る
+        let mut simulator = simulator();
+        simulator.run("kore{henkan}ha{wait}me {henkan}sore {esc}");
+
+        // Act
+        let State::Composing(composing) = &simulator.engine.state else {
+            panic!("back to kana");
+        };
+
+        // Assert: 「それ」の後ろの区切りと、「は」の後ろの手がかり。位置は、読みを打鍵列の代わりにしたもののバイト数。
+        assert_eq!(composing.raw, "それはめ");
+        assert_eq!(composing.marks, [Mark { at: 6, hard: true }, Mark { at: 9, hard: false }]);
+    }
+
+    #[test]
+    fn escape_or_an_empty_retype_returns_to_the_conversion() {
+        for keys in ["{esc}", "{bs}", " ", "a{esc}", "a{bs}{bs}"] {
+            // Arrange
+            let mut simulator = simulator();
+            simulator.run("kyouhahare {right}{henkan}");
+
+            // Act
+            simulator.run(keys);
+
+            // Assert
+            let view = simulator.engine.view();
+            assert_eq!(view.mode, Mode::Converting, "{keys}");
+            assert_eq!(simulator.text, "今日は晴れ", "{keys}");
+            assert_eq!(view.focus, Some(1), "{keys}");
+        }
+    }
+
+    #[test]
+    fn an_empty_retype_committed_from_outside_keeps_the_segment() {
+        for keys in ["{muhenkan}", "{other}", "\n"] {
+            // Arrange: 「晴れ」を打ち直し始めて、何も打っていない
+            let mut simulator = simulator();
+            simulator.run("kyouhahare {right}{henkan}");
+
+            // Act
+            simulator.run(keys);
+
+            // Assert
+            assert!(simulator.committed.starts_with("今日は晴れ"), "{keys}: {}", simulator.committed);
+        }
+        // 入力先が切り替わった時も同じ。
+        let mut simulator = simulator();
+        simulator.run("kyouha {henkan}");
+        assert_eq!(simulator.engine.commit_composition(), "今日は");
+    }
+
+    #[test]
+    fn backspace_after_a_pause_deletes_a_character_each_time() {
+        // Arrange: 「か」の後で手が止まった
+        let mut simulator = simulator();
+        simulator.run("ka{wait}ki");
+
+        // Act
+        simulator.run("{bs}{bs}");
+
+        // Assert
+        assert_eq!(simulator.text, "");
+    }
+
+    #[test]
+    fn the_menu_reads_a_cancelled_input_with_its_boundaries() {
+        // Arrange: 区切りが無ければ「かに」になる打鍵を、「かん」「い」に分けて打って、取り消した
+        let mut simulator = simulator();
+        simulator.run("kan{henkan}i{esc}");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().candidates[0], "かんい");
+    }
+
+    #[test]
+    fn enter_while_retyping_commits_what_is_shown() {
+        assert_eq!(typed("kyouhahare {right}{henkan}ame\n"), "今日はあめ");
+    }
+
+    #[test]
+    fn a_composition_taken_out_while_retyping_is_committed_as_shown() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}{henkan}ame");
+
+        // Act
+        let text = simulator.engine.commit_composition();
+
+        // Assert
+        assert_eq!(text, "今日はあめ");
+    }
+
+    #[test]
+    fn going_back_from_a_retyped_conversion_keeps_the_whole_reading() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}{henkan}ame ");
+
+        // Act
+        simulator.run("{esc}");
+
+        // Assert
+        assert_eq!(simulator.text, "きょうはあめ");
+        simulator.run(" ");
+        assert_eq!(simulator.text, "今日は雨");
     }
 }

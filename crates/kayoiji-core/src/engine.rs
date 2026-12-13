@@ -1921,7 +1921,10 @@ impl Engine {
             let picked = segment.selected != 0 || !converted.contains(&(begin, end));
             // 言語モデルが選んだ変換は、言語モデルを止めた後に確定しても、出たままの表記を覚えない。
             let only_picked = self.advised || converting.preferred;
-            if candidate.learnable && !segment.english && (picked || !only_picked) {
+            // 英小文字が残る読みは、英単語かその断片か、かなにならなかった打鍵。英単語の文節の印 (`english`) は、
+            // 伸び縮みや打ち直しで文節を作り直すと外れることがあるので、読みでも確かめる。
+            let latin = segment.english || segment.reading.chars().any(|c| c.is_ascii_lowercase());
+            if candidate.learnable && !latin && (picked || !only_picked) {
                 self.learn_conversion(&segment.reading, &candidate.surface, picked);
             }
             begin = end;
@@ -4809,6 +4812,21 @@ pub(crate) mod tests {
 
         // Assert
         assert!(simulator.engine.learning.conversions("googleと").is_empty());
+    }
+
+    #[test]
+    fn a_fragment_of_an_english_word_left_by_retyping_is_not_learned() {
+        // Arrange: 先頭の文節を英単語の途中まで伸ばしてから、その文節を打ち直す
+        let mut simulator = simulator();
+        simulator.run("korewogoogleto {sright}{henkan}korewo ");
+        let fragment = simulator.engine.view().segments.last().cloned().expect("segments");
+
+        // Act
+        simulator.run("\n");
+
+        // Assert: 「oogleと」のような断片が、読みとして記録されない。
+        assert!(fragment.contains("oogle"), "{fragment}");
+        assert!(simulator.engine.learning.conversions("oogleと").is_empty());
     }
 
     #[test]

@@ -196,6 +196,9 @@ struct ConvertingSegment {
     selected: usize,
     /// 絵文字モードに入る候補 (「絵文字を探す」) の位置。
     emoji_search_at: Option<usize>,
+    /// 英単語にかかる文節。読みが英字のままの単語を含むので、どの候補を選んでも、読みに結び付けて覚えない。
+    /// 候補ごとの印 (`Candidate::learnable`) では、後から足した候補 (カタカナ、絞り込みの漢字) が覚えられてしまう。
+    english: bool,
 }
 
 impl ConvertingSegment {
@@ -1308,7 +1311,7 @@ impl Engine {
                 format!("{}{rest}", kana_reading(word)),
             ];
             surfaces.dedup();
-            // 英単語の表記は、読みに結び付けて覚えない。読みは、英字のままの単語を含んでいる。
+            segment.english = true;
             segment.candidates = surfaces
                 .into_iter()
                 .map(|surface| Candidate {
@@ -1636,6 +1639,7 @@ impl Engine {
             candidates,
             selected: 0,
             emoji_search_at: None,
+            english: false,
         }
     }
 
@@ -1712,11 +1716,7 @@ impl Engine {
         for segment in &mut converting.segments[focus..] {
             let end = begin + segment.reading.chars().count();
             let overlaps = converting.english.iter().any(|(position, word)| begin < position + word.len() && *position < end);
-            if overlaps {
-                for candidate in &mut segment.candidates {
-                    candidate.learnable = false;
-                }
-            }
+            segment.english |= overlaps;
             begin = end;
         }
     }
@@ -1921,7 +1921,7 @@ impl Engine {
             let picked = segment.selected != 0 || !converted.contains(&(begin, end));
             // 言語モデルが選んだ変換は、言語モデルを止めた後に確定しても、出たままの表記を覚えない。
             let only_picked = self.advised || converting.preferred;
-            if candidate.learnable && (picked || !only_picked) {
+            if candidate.learnable && !segment.english && (picked || !only_picked) {
                 self.learn_conversion(&segment.reading, &candidate.surface, picked);
             }
             begin = end;
@@ -4795,6 +4795,20 @@ pub(crate) mod tests {
 
         // Assert
         assert!(simulator.engine.learning.conversions("これをg").is_empty());
+    }
+
+    #[test]
+    fn a_candidate_added_to_an_english_segment_is_not_learned() {
+        // Arrange: 英単語の文節で、カタカナの候補を足して選ぶ
+        let mut simulator = simulator();
+        simulator.run("korewogoogleto {right}{kata}");
+        assert!(simulator.text.ends_with("googleト"), "{}", simulator.text);
+
+        // Act
+        simulator.run("\n");
+
+        // Assert
+        assert!(simulator.engine.learning.conversions("googleと").is_empty());
     }
 
     #[test]

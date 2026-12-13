@@ -1,4 +1,4 @@
-//! 利用者の選択の記録。変換で選んだ表記、区切り直して確定した語、英語・日本語の判定の訂正を覚える。
+//! 利用者の選択の記録。変換で選んだ表記と、区切り直して確定した語を覚える。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -6,8 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-
-use crate::rules::Language;
 
 /// 1 つの読みについて覚えておく表記の数。
 const SURFACES_PER_READING: usize = 8;
@@ -50,7 +48,6 @@ enum Change {
     RetainConversions { reading: String, retain: Retain },
     Phrase(Phrase),
     ForgetPhrase(String),
-    Language { word: String, language: Language, in_flow: bool },
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -65,19 +62,12 @@ pub struct Learning {
     /// 新しく覚えたものが先頭。読みは重複しない。
     #[serde(default)]
     phrases: Vec<Phrase>,
-    #[serde(default)]
-    english_words: BTreeSet<String>,
-    /// `english_words` のうち、日本語の入力が続いている間に訂正されたもの。
-    #[serde(default)]
-    flow_english_words: BTreeSet<String>,
-    #[serde(default)]
-    japanese_words: BTreeSet<String>,
     #[serde(skip)]
     path: Option<PathBuf>,
     /// ファイルに書けていない変更。保存に失敗したら残し、次に記録する時に保存し直す。
     #[serde(skip)]
     pending: Vec<Change>,
-    /// 保存の時に読み直した、ほかのプロセスの記録で、覚えた語か英語・日本語の訂正が変わったかどうか。
+    /// 保存の時に読み直した、ほかのプロセスの記録で、覚えた語が変わったかどうか。
     #[serde(skip)]
     outside_changes: bool,
 }
@@ -160,19 +150,6 @@ impl Learning {
             .collect()
     }
 
-    /// 覚えた単語を `(単語, 言語, 日本語の入力中に訂正されたか)` の組で返す。
-    pub fn languages(&self) -> impl Iterator<Item = (&str, Language, bool)> {
-        let english = self
-            .english_words
-            .iter()
-            .map(|word| (word.as_str(), Language::English, self.flow_english_words.contains(word)));
-        let japanese = self
-            .japanese_words
-            .iter()
-            .map(|word| (word.as_str(), Language::Japanese, false));
-        english.chain(japanese)
-    }
-
     /// 文節で確定した表記を記録する。出たままの表記を確定した時に使う。
     pub fn record_conversion(&mut self, reading: &str, surface: &str) -> io::Result<()> {
         self.record(Change::Conversion {
@@ -219,16 +196,8 @@ impl Learning {
         self.record(Change::ForgetPhrase(reading.to_string()))
     }
 
-    pub fn record_language(&mut self, word: &str, language: Language, in_flow: bool) -> io::Result<()> {
-        self.record(Change::Language {
-            word: word.to_string(),
-            language,
-            in_flow,
-        })
-    }
-
-    /// 保存の時に、ほかのプロセスの記録で、覚えた語 (`phrases`) か英語・日本語の訂正 (`languages`) が
-    /// 変わったかどうかを返し、知らせを消す。変わっていたら、変換器と判定器に覚えさせ直す。
+    /// 保存の時に、ほかのプロセスの記録で、覚えた語 (`phrases`) が変わったかどうかを返し、
+    /// 知らせを消す。変わっていたら、変換器に覚えさせ直す。
     pub fn take_outside_changes(&mut self) -> bool {
         std::mem::take(&mut self.outside_changes)
     }
@@ -305,20 +274,6 @@ impl Learning {
                 self.conversions.retain(|_, surfaces| !surfaces.is_empty());
                 true
             }
-            Change::Language { word, language, in_flow } => match language {
-                Language::English => {
-                    let forgotten = self.japanese_words.remove(word);
-                    let learned = self.english_words.insert(word.clone());
-                    let learned_in_flow = *in_flow && self.flow_english_words.insert(word.clone());
-                    forgotten || learned || learned_in_flow
-                }
-                Language::Japanese => {
-                    let forgotten = self.english_words.remove(word);
-                    let forgotten_in_flow = self.flow_english_words.remove(word);
-                    let learned = self.japanese_words.insert(word.clone());
-                    forgotten || forgotten_in_flow || learned
-                }
-            },
         }
     }
 
@@ -362,16 +317,10 @@ impl Learning {
             fs::write(&temporary, serde_json::to_vec_pretty(&merged).expect("learning serializes"))?;
             fs::rename(&temporary, &path)?;
         }
-        self.outside_changes |= merged.phrases != self.phrases
-            || merged.english_words != self.english_words
-            || merged.flow_english_words != self.flow_english_words
-            || merged.japanese_words != self.japanese_words;
+        self.outside_changes |= merged.phrases != self.phrases;
         self.conversions = merged.conversions;
         self.picked = merged.picked;
         self.phrases = merged.phrases;
-        self.english_words = merged.english_words;
-        self.flow_english_words = merged.flow_english_words;
-        self.japanese_words = merged.japanese_words;
         self.pending.clear();
         Ok(())
     }
@@ -499,49 +448,12 @@ mod tests {
     }
 
     #[test]
-    fn a_word_belongs_to_one_language_at_a_time() {
-        // Arrange
-        let mut learning = Learning::in_memory();
-
-        // Act
-        learning.record_language("nano", Language::Japanese, false).expect("recorded");
-        learning.record_language("nano", Language::English, false).expect("recorded");
-
-        // Assert
-        let languages: Vec<(&str, Language, bool)> = learning.languages().collect();
-        assert_eq!(languages, [("nano", Language::English, false)]);
-    }
-
-    #[test]
-    fn learning_japanese_forgets_the_english_record_made_in_flow() {
-        // Arrange
-        let mut learning = Learning::in_memory();
-        learning.record_language("made", Language::English, true).expect("recorded");
-        assert_eq!(
-            learning.languages().collect::<Vec<_>>(),
-            [("made", Language::English, true)]
-        );
-
-        // Act
-        learning.record_language("made", Language::Japanese, false).expect("recorded");
-        learning.record_language("made", Language::English, false).expect("recorded");
-
-        // Assert
-        assert_eq!(
-            learning.languages().collect::<Vec<_>>(),
-            [("made", Language::English, false)]
-        );
-    }
-
-    #[test]
     fn records_survive_a_reload() {
         // Arrange
         let path = temporary_file("reload");
         let mut learning = Learning::load(&path).expect("missing file is an empty record");
         learning.record_conversion("あめ", "飴").expect("saved");
         learning.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("saved");
-        learning.record_language("sore", Language::Japanese, false).expect("saved");
-        learning.record_language("made", Language::English, true).expect("saved");
 
         // Act
         let reloaded = Learning::load(&path).expect("saved file loads");
@@ -550,10 +462,6 @@ mod tests {
         assert_eq!(reloaded.conversions("あめ"), ["飴"]);
         assert_eq!(reloaded.phrase("かよいじ"), Some("通い路"));
         assert_eq!(reloaded.phrases().next(), Some(words(&[("かよい", "通い"), ("じ", "路")]).as_slice()));
-        assert_eq!(
-            reloaded.languages().collect::<Vec<_>>(),
-            [("made", Language::English, true), ("sore", Language::Japanese, false)]
-        );
     }
 
     #[test]
@@ -669,7 +577,6 @@ mod tests {
         // Act
         first.record_conversion("あめ", "飴").expect("saved");
         second.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("saved");
-        second.record_language("made", Language::English, false).expect("saved");
 
         // Assert: 後から保存した側も、先に保存された分を消さない。読み直した分は、記録にも入る。
         let saved = Learning::load(&path).expect("saved file loads");
@@ -677,7 +584,7 @@ mod tests {
         assert_eq!(saved.phrase("かよいじ"), Some("通い路"));
         assert_eq!(second.conversions("あめ"), ["飴"]);
         assert!(first.phrase("かよいじ").is_none());
-        // 変換の選択は記録から直接引くが、語と訂正は変換器と判定器に覚えさせ直す必要がある。
+        // 変換の選択は記録から直接引くが、語は変換器に覚えさせ直す必要がある。
         assert!(!first.take_outside_changes());
         first.record_conversion("はれ", "晴れ").expect("saved");
         assert!(first.take_outside_changes());

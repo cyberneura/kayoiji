@@ -68,6 +68,8 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
     match stroke.vk {
         VK_SHIFT | VK_CONTROL | VK_MENU | 0xA0..=0xA5 | 0x5B | 0x5C => return Mapped::Modifier,
         VK_KANJI | VK_OEM_AUTO | VK_OEM_ENLW => return Mapped::Toggle,
+        // 押し続けた「変換」は数えない。数えると、2 度押しになってかよいじメニューが出て、項目が進み続ける。
+        VK_CONVERT | VK_DBE_HIRAGANA | VK_IME_ON if stroke.repeat => return Mapped::Modifier,
         VK_CONVERT | VK_DBE_HIRAGANA | VK_IME_ON => return Mapped::Engine(Key::Henkan),
         VK_NONCONVERT | VK_IME_OFF => return Mapped::Engine(Key::Muhenkan),
         _ => {}
@@ -77,7 +79,6 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
     }
     if stroke.control {
         return Mapped::Engine(match stroke.character.map(|c| c.to_ascii_lowercase()) {
-            Some('j') => Key::ForceJapanese,
             Some(';') => Key::ForceEnglish,
             Some('k') => Key::Katakana,
             _ => Key::Other,
@@ -86,7 +87,7 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
     Mapped::Engine(match stroke.vk {
         VK_RETURN => Key::Enter,
         VK_TAB => Key::Tab,
-        VK_SPACE if stroke.shift && mode == Mode::Converting => Key::Up,
+        VK_SPACE if stroke.shift && matches!(mode, Mode::Converting | Mode::Menu) => Key::Up,
         VK_SPACE => Key::Space,
         VK_BACK => Key::Backspace,
         VK_ESCAPE => Key::Escape,
@@ -130,6 +131,18 @@ mod tests {
     }
 
     #[test]
+    fn the_henkan_key_is_the_same_key_in_every_state() {
+        // Arrange: 入力中は文節の区切り、変換中は文節の打ち直し、メニューでは次の項目。意味はエンジンが決める
+        let modes = [Mode::Direct, Mode::Composing, Mode::Converting, Mode::Emoji, Mode::Menu];
+
+        // Act
+        let mapped = modes.map(|mode| translate(KeyStroke::new(VK_CONVERT), mode));
+
+        // Assert
+        assert_eq!(mapped, [Mapped::Engine(Key::Henkan); 5]);
+    }
+
+    #[test]
     fn japanese_keyboard_keys_switch_the_input_mode() {
         assert_eq!(translate(KeyStroke::new(VK_CONVERT), Mode::Direct), Mapped::Engine(Key::Henkan));
         assert_eq!(translate(KeyStroke::new(VK_DBE_HIRAGANA), Mode::Direct), Mapped::Engine(Key::Henkan));
@@ -142,12 +155,13 @@ mod tests {
     }
 
     #[test]
-    fn shift_space_is_the_previous_candidate_only_while_converting() {
+    fn shift_space_is_the_previous_candidate_only_while_choosing() {
         let shift_space = KeyStroke {
             shift: true,
             ..char_key(VK_SPACE, ' ')
         };
         assert_eq!(translate(shift_space, Mode::Converting), Mapped::Engine(Key::Up));
+        assert_eq!(translate(shift_space, Mode::Menu), Mapped::Engine(Key::Up));
         assert_eq!(translate(shift_space, Mode::Composing), Mapped::Engine(Key::Space));
     }
 
@@ -167,10 +181,23 @@ mod tests {
             control: true,
             ..char_key(0, c)
         };
-        assert_eq!(translate(control('j'), Mode::Direct), Mapped::Engine(Key::ForceJapanese));
+        assert_eq!(translate(control('j'), Mode::Direct), Mapped::Engine(Key::Other));
         assert_eq!(translate(control(';'), Mode::Composing), Mapped::Engine(Key::ForceEnglish));
         assert_eq!(translate(control('k'), Mode::Composing), Mapped::Engine(Key::Katakana));
         assert_eq!(translate(control('c'), Mode::Composing), Mapped::Engine(Key::Other));
+    }
+
+    #[test]
+    fn a_held_henkan_key_is_not_counted_again() {
+        // Arrange
+        let held = KeyStroke {
+            repeat: true,
+            ..KeyStroke::new(VK_CONVERT)
+        };
+
+        // Act / Assert
+        assert_eq!(translate(held, Mode::Direct), Mapped::Modifier);
+        assert_eq!(translate(KeyStroke::new(VK_CONVERT), Mode::Direct), Mapped::Engine(Key::Henkan));
     }
 
     #[test]

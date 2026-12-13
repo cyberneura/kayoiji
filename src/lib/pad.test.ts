@@ -35,7 +35,7 @@ describe('keyFromEvent', () => {
   });
 
   it('maps the language shortcuts', () => {
-    expect(keyFromEvent(event('j', { ctrlKey: true }), 'direct')).toEqual({ type: 'force_japanese' });
+    expect(keyFromEvent(event('j', { ctrlKey: true }), 'direct')).toBeNull();
     expect(keyFromEvent(event(';', { ctrlKey: true }), 'composing')).toEqual({ type: 'force_english' });
     expect(keyFromEvent(event('k', { ctrlKey: true }), 'composing')).toEqual({ type: 'katakana' });
     expect(keyFromEvent(event('F10'), 'composing')).toEqual({ type: 'force_english' });
@@ -74,14 +74,33 @@ describe('keyFromEvent', () => {
     expect(keyFromEvent(event(' ', { shiftKey: true }), 'direct')).toEqual({ type: 'space' });
   });
 
-  it('moves the caret with the arrow keys while the English text is empty', () => {
+  it('sends the kana key to the engine in every state', () => {
+    // Arrange
+    const modes = ['direct', 'composing', 'converting', 'emoji', 'menu'] as const;
+
     // Act
-    const empty = keyFromEvent(event('ArrowLeft'), 'checking', '');
-    const typed = keyFromEvent(event('ArrowLeft'), 'checking', 'I has');
+    const keys = modes.map((mode) => keyFromEvent(event('KanaMode', { code: 'Lang1' }), mode));
+    const withShift = keyFromEvent(event('KanaMode', { code: 'Lang1', shiftKey: true }), 'composing');
 
     // Assert
-    expect(empty).toBeNull();
-    expect(typed).toEqual({ type: 'left' });
+    expect(keys).toEqual(modes.map(() => ({ type: 'henkan' })));
+    expect(withShift).toEqual({ type: 'henkan' });
+  });
+
+  it('sends the keys that operate the Kayoiji menu to the engine', () => {
+    // Act
+    const down = keyFromEvent(event('ArrowDown'), 'menu');
+    const up = keyFromEvent(event('ArrowUp'), 'menu');
+    const digit = keyFromEvent(event('2'), 'menu');
+    const enter = keyFromEvent(event('Enter'), 'menu');
+    const escape = keyFromEvent(event('Escape'), 'menu');
+
+    // Assert
+    expect(down).toEqual({ type: 'down' });
+    expect(up).toEqual({ type: 'up' });
+    expect(digit).toEqual({ type: 'char', value: '2' });
+    expect(enter).toEqual({ type: 'enter' });
+    expect(escape).toEqual({ type: 'escape' });
   });
 
   it('does not treat a held letter as a word outside a composition', () => {
@@ -99,7 +118,7 @@ describe('adoptNativeEdit', () => {
   it('continues from a paste made while a response was pending', () => {
     // 'c' の応答を待つ間に、"ab" の後ろへ "XYZ" を貼り付けた。
     const text: PadText = { before: 'ab', preedit: '', after: '' };
-    const passed = { consumed: false, delete_before: 0, commit: '', preedit: '', focus: null };
+    const passed = { consumed: false, commit: '', preedit: '', focus: null, caret: null };
 
     const adopted = adoptNativeEdit(text, 'abXYZ', 5, 5);
 
@@ -111,7 +130,7 @@ describe('adoptNativeEdit', () => {
 
 describe('applyOutput', () => {
   it('shows undetermined letters as preedit without committing', () => {
-    const output = { consumed: true, delete_before: 0, commit: '', preedit: 'tato', focus: null };
+    const output = { consumed: true, commit: '', preedit: 'tato', focus: null, caret: null };
     expect(applyOutput(empty, output, { type: 'char', value: 'o' })).toEqual({
       before: '',
       preedit: 'tato',
@@ -122,7 +141,7 @@ describe('applyOutput', () => {
   it('commits text and then types the key that was not consumed', () => {
     // "kore" を英語として確定し、空白はそのまま入力する。
     const text: PadText = { before: 'a ', preedit: 'kore', after: 'z' };
-    const output = { consumed: false, delete_before: 0, commit: 'kore', preedit: '', focus: null };
+    const output = { consumed: false, commit: 'kore', preedit: '', focus: null, caret: null };
     expect(applyOutput(text, output, { type: 'space' })).toEqual({
       before: 'a kore ',
       preedit: '',
@@ -131,7 +150,7 @@ describe('applyOutput', () => {
   });
 
   it('types the key itself when the engine passes it through', () => {
-    const passed = { consumed: false, delete_before: 0, commit: '', preedit: '', focus: null };
+    const passed = { consumed: false, commit: '', preedit: '', focus: null, caret: null };
     const text: PadText = { before: 'ab', preedit: '', after: '' };
     expect(applyOutput(text, passed, { type: 'char', value: 'c' }).before).toBe('abc');
     expect(applyOutput(text, passed, { type: 'enter' }).before).toBe('ab\n');
@@ -139,27 +158,22 @@ describe('applyOutput', () => {
     expect(applyOutput(text, passed, { type: 'escape' }).before).toBe('ab');
   });
 
-  it('deletes committed characters before rereading a word', () => {
-    // "made " の 5 文字を消して、「まで」を未確定文字列にする。
-    const text: PadText = { before: 'これはmade ', preedit: '', after: '' };
-    const output = { consumed: true, delete_before: 5, commit: '', preedit: 'まで', focus: null };
-    expect(applyOutput(text, output, { type: 'force_japanese' })).toEqual({
-      before: 'これは',
-      preedit: 'まで',
-      after: ''
-    });
+  it('commits the chosen menu item at the caret without a preedit', () => {
+    // Arrange
+    const text: PadText = { before: 'これは', preedit: '', after: 'です' };
+    const output = { consumed: true, commit: '簡単', preedit: '', focus: null, caret: null };
+
+    // Act
+    const applied = applyOutput(text, output, { type: 'enter' });
+
+    // Assert
+    expect(applied).toEqual({ before: 'これは簡単', preedit: '', after: 'です' });
   });
 
   it('counts surrogate pairs as one character', () => {
     const text: PadText = { before: 'a𠮷', preedit: '', after: '' };
-    const passed = { consumed: false, delete_before: 0, commit: '', preedit: '', focus: null };
+    const passed = { consumed: false, commit: '', preedit: '', focus: null, caret: null };
     expect(applyOutput(text, passed, { type: 'backspace' }).before).toBe('a');
-  });
-
-  it('applies a timeout commit without a key', () => {
-    const text: PadText = { before: '', preedit: 'kore', after: '' };
-    const output = { consumed: true, delete_before: 0, commit: 'kore', preedit: '', focus: null };
-    expect(applyOutput(text, output, null)).toEqual({ before: 'kore', preedit: '', after: '' });
   });
 });
 
@@ -181,12 +195,50 @@ describe('preeditSelection', () => {
   });
 });
 
+describe('preeditSelection while typing a clause again', () => {
+  it('puts the caret after the kana being typed instead of selecting them', () => {
+    // Arrange: 「今日は」「はれ」「です」のうち、まん中の文節を打ち直している。
+    const text: PadText = { before: 'x', preedit: '今日ははれです', after: 'y' };
+
+    // Act
+    const selection = preeditSelection(text, [3, 2], 5);
+
+    // Assert
+    expect(selection).toEqual([6, 6]);
+  });
+
+  it('counts the caret in UTF-16 units', () => {
+    // Arrange: 「𠮷」は UTF-16 で 2 単位。
+    const text: PadText = { before: '', preedit: '𠮷野はで', after: '' };
+
+    // Act
+    const selection = preeditSelection(text, [2, 1], 3);
+
+    // Assert
+    expect(selection).toEqual([4, 4]);
+  });
+
+  it('keeps the caret at the start of an emptied clause', () => {
+    // Arrange: 打ち直す文節のかなを全部消した。
+    const text: PadText = { before: 'ab', preedit: '今日はです', after: '' };
+
+    // Act
+    const selection = preeditSelection(text, [3, 0], 3);
+
+    // Assert
+    expect(selection).toEqual([5, 5]);
+  });
+});
+
 describe('commitPreedit', () => {
-  it('keeps the preedit as committed text', () => {
-    expect(commitPreedit({ before: 'a', preedit: 'たとえ', after: 'b' })).toEqual({
-      before: 'aたとえ',
-      preedit: '',
-      after: 'b'
-    });
+  it('replaces the preedit with what the engine committed', () => {
+    // Arrange: 「晴れ」を打ち直し始めて何も打っていないので、表示は「今日は」だけ
+    const text = { before: 'a', preedit: '今日は', after: 'b' };
+
+    // Act
+    const committed = commitPreedit(text, '今日は晴れ');
+
+    // Assert
+    expect(committed).toEqual({ before: 'a今日は晴れ', preedit: '', after: 'b' });
   });
 });

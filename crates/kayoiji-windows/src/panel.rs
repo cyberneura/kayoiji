@@ -1,10 +1,13 @@
 //! 候補ウインドウに描く内容。エンジンの表示内容 (`View`) から、行とその中の欄を作る。
 //! 描くのは Win32 の側 (`tsf::window`) で、ここは OS に依存しないのでテストできる。
 
-use kayoiji_core::engine::{InputMode, Mode, View};
+use kayoiji_core::engine::{Mode, View};
 
 /// 絵文字モードで一度に見せる行の数。macOS の候補ウインドウ (`src/lib/emoji.ts`) と同じ。
 const EMOJI_VISIBLE_ROWS: usize = 6;
+/// 区切りを付けた読みの変換結果を 1 行に並べる時の、文節の間の印。
+const LIVE_SEPARATOR: &str = " | ";
+const COMPOSING_GUIDE: &str = "Space 変換  変換キー 区切り  Enter 確定  Esc 取消";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
@@ -38,33 +41,60 @@ fn cell(text: impl Into<String>, selected: bool) -> Cell {
 /// `view` の時に候補ウインドウに出す内容。出すものが無ければ空。
 pub fn panel(view: &View) -> Panel {
     match view.mode {
-        Mode::Direct | Mode::Checking => Panel::default(),
-        Mode::Composing => Panel {
-            rows: Vec::new(),
-            footer: if view.input_mode == InputMode::Japanese {
-                "Space 変換  Enter 確定  Esc 取消".to_string()
-            } else {
-                "Space 変換  Enter 確定  Esc 英字".to_string()
-            },
-            grid: false,
-        },
+        Mode::Direct => Panel::default(),
+        Mode::Composing => composing_panel(view),
         Mode::Converting => converting_panel(view),
         Mode::Emoji => emoji_panel(view),
+        Mode::Menu => menu_panel(view),
+    }
+}
+
+/// 文節ごとの表記の行。文節が 2 つ以上ある時だけ、どの文節を選んでいるかを示す。
+fn segments_row(view: &View) -> Option<Vec<Cell>> {
+    (view.segments.len() > 1).then(|| {
+        view.segments
+            .iter()
+            .enumerate()
+            .map(|(index, segment)| cell(segment.clone(), view.focus == Some(index)))
+            .collect()
+    })
+}
+
+fn composing_panel(view: &View) -> Panel {
+    let mut rows: Vec<Vec<Cell>> = segments_row(view).into_iter().collect();
+    // 区切りを付けた読みは、変換するとどうなるかを、案内の代わりに見せる。未確定文字列はかなのまま。
+    let footer = if view.live.is_empty() {
+        COMPOSING_GUIDE.to_string()
+    } else {
+        rows.push(vec![cell(view.live.join(LIVE_SEPARATOR), false)]);
+        String::new()
+    };
+    Panel {
+        rows,
+        footer,
+        grid: false,
+    }
+}
+
+fn menu_panel(view: &View) -> Panel {
+    let mut rows: Vec<Vec<Cell>> = view
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(index, item)| vec![cell(format!("{} {item}", index + 1), view.selected == Some(index))])
+        .collect();
+    if rows.is_empty() {
+        rows.push(vec![cell("取り消した入力はありません", false)]);
+    }
+    Panel {
+        rows,
+        footer: "Enter 確定  Esc 閉じる".to_string(),
+        grid: false,
     }
 }
 
 fn converting_panel(view: &View) -> Panel {
-    let mut rows = Vec::new();
-    // 文節が 2 つ以上ある時は、どの文節の候補を選んでいるかを示す。
-    if view.segments.len() > 1 {
-        rows.push(
-            view.segments
-                .iter()
-                .enumerate()
-                .map(|(index, segment)| cell(segment.clone(), view.focus == Some(index)))
-                .collect(),
-        );
-    }
+    let mut rows: Vec<Vec<Cell>> = segments_row(view).into_iter().collect();
     if let Some(query) = &view.narrowing {
         rows.push(vec![cell(format!("絞り込み {query}"), false)]);
     }
@@ -129,11 +159,11 @@ fn emoji_panel(view: &View) -> Panel {
 mod tests {
     use super::*;
     use kayoiji_core::emoji_search::EmojiView;
+    use kayoiji_core::engine::InputMode;
 
     fn view(mode: Mode) -> View {
         View {
             input_mode: InputMode::Japanese,
-            forced: false,
             mode,
             reading: String::new(),
             candidates: Vec::new(),
@@ -144,6 +174,7 @@ mod tests {
             segments: Vec::new(),
             focus: None,
             narrowing: None,
+            live: Vec::new(),
         }
     }
 
@@ -158,6 +189,95 @@ mod tests {
     #[test]
     fn nothing_is_shown_in_direct_input() {
         assert!(panel(&view(Mode::Direct)).is_empty());
+    }
+
+    #[test]
+    fn typing_kana_shows_only_the_key_guide() {
+        // Arrange
+        let view = View {
+            reading: "かな".to_string(),
+            ..view(Mode::Composing)
+        };
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert!(panel.rows.is_empty());
+        assert_eq!(panel.footer, COMPOSING_GUIDE);
+    }
+
+    #[test]
+    fn marked_clauses_show_their_conversion_while_typing() {
+        // Arrange
+        let view = View {
+            reading: "かんいにゅうりょく".to_string(),
+            live: vec!["簡易".to_string(), "入力".to_string()],
+            ..view(Mode::Composing)
+        };
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert_eq!(texts(&panel), [["簡易 | 入力"]]);
+        assert!(!panel.rows[0][0].selected);
+        assert!(panel.footer.is_empty());
+    }
+
+    #[test]
+    fn a_retyped_clause_is_marked_among_the_other_clauses() {
+        // Arrange
+        let view = View {
+            reading: "にゅう".to_string(),
+            segments: vec!["簡易".to_string(), "にゅう".to_string(), "する".to_string()],
+            focus: Some(1),
+            ..view(Mode::Composing)
+        };
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert_eq!(texts(&panel), [["簡易", "にゅう", "する"]]);
+        let selected: Vec<bool> = panel.rows[0].iter().map(|cell| cell.selected).collect();
+        assert_eq!(selected, [false, true, false]);
+        assert_eq!(panel.footer, COMPOSING_GUIDE);
+    }
+
+    #[test]
+    fn menu_items_are_numbered_with_the_selected_one_marked() {
+        // Arrange
+        let view = View {
+            candidates: vec!["簡単に入力".to_string(), "感嘆に入力".to_string()],
+            selected: Some(1),
+            page_count: 1,
+            ..view(Mode::Menu)
+        };
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert_eq!(texts(&panel), [["1 簡単に入力"], ["2 感嘆に入力"]]);
+        assert!(!panel.rows[0][0].selected);
+        assert!(panel.rows[1][0].selected);
+        assert_eq!(panel.footer, "Enter 確定  Esc 閉じる");
+        assert!(!panel.grid);
+    }
+
+    #[test]
+    fn an_empty_menu_says_there_is_nothing_to_restore() {
+        // Arrange
+        let view = view(Mode::Menu);
+
+        // Act
+        let panel = panel(&view);
+
+        // Assert
+        assert_eq!(texts(&panel), [["取り消した入力はありません"]]);
+        assert!(!panel.rows[0][0].selected);
+        assert_eq!(panel.footer, "Enter 確定  Esc 閉じる");
     }
 
     #[test]

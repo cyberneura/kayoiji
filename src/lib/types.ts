@@ -1,56 +1,18 @@
 /**
- * `checking` は、英文チェックで英文を受け取っている状態。`View.reading` がその英文。
  * `emoji` は絵文字モード。`View.candidates` が一覧の絵文字、`View.emoji` がそのほかの内容。
+ * `menu` はかよいじメニュー。`View.candidates` が項目 (取り消した入力の言い直しの候補)。
  */
-export type Mode = 'direct' | 'composing' | 'converting' | 'checking' | 'emoji';
+export type Mode = 'direct' | 'composing' | 'converting' | 'emoji' | 'menu';
 
 /**
- * `japanese` はすべての打鍵を日本語として入力する。`auto` は英語か日本語かを判定しながら入力する。
+ * `japanese` はすべての打鍵を日本語として入力する。
  * `direct` は、入力モードを切り替えるキー以外の打鍵をそのまま通す。
- * `english` は英文チェック。英文を未確定文字列として受け取り、確定するまで入力先に出さない。
  */
-export type InputMode = 'japanese' | 'auto' | 'direct' | 'english';
-
-/** 綴りが誤っている単語と、その訂正候補。Rust 側の `kayoiji_check::spelling::Misspelling` と同じ形。 */
-export interface Misspelling {
-  word: string;
-  /** 英文の先頭からの位置 (UTF-16 の単位)。 */
-  start: number;
-  guesses: string[];
-}
-
-/** 英文の綴りを調べた結果。 */
-export interface Spelling {
-  misspellings: Misspelling[];
-  /** 綴りが誤っている単語を、最初の訂正候補に置き換えた文。置き換える所が無ければ null。 */
-  corrected: string | null;
-  /** 訂正候補をまだ作っていない単語があるかどうか。打鍵が止まると作られる。 */
-  pending: boolean;
-}
-
-/** 言語モデルが作った訂正文と訳。Rust 側の `kayoiji_check::review::Review` と同じ形。 */
-export interface Review {
-  id: number;
-  corrected: string;
-  /** 訂正文が、頼んだ英文と実質的に同じかどうか。同じなら、英文に直す所は無い。 */
-  unchanged: boolean;
-  translation: string;
-}
-
-/**
- * Tab で英文と置き換える訂正案。言語モデルの訂正文があればそれ、無ければ綴りだけを直した文。
- * 直す所が無ければ null。
- */
-export function suggestion(spelling: Spelling | null, review: Review | null): string | null {
-  if (review) return review.unchanged ? null : review.corrected;
-  return spelling?.corrected ?? null;
-}
+export type InputMode = 'japanese' | 'direct';
 
 /** 候補ウインドウに表示する内容。Rust 側の `kayoiji_core::engine::View` と同じ形。 */
 export interface View {
   input_mode: InputMode;
-  /** 次の入力を、判定せずに日本語として始めるかどうか。 */
-  forced: boolean;
   mode: Mode;
   reading: string;
   candidates: string[];
@@ -58,12 +20,14 @@ export interface View {
   page: number;
   page_count: number;
   emoji: EmojiView | null;
-  /** 変換中の文節ごとの表記。 */
+  /** 変換中の文節ごとの表記。文節を打ち直している間は、打っているかなを含む、文節ごとの表示。 */
   segments: string[];
-  /** `segments` の中で、候補を選んでいる文節。 */
+  /** `segments` の中で、候補を選んでいる (または打ち直している) 文節。 */
   focus: number | null;
   /** 絞り込み中の読み (かな)。絞り込んでいなければ null。 */
   narrowing: string | null;
+  /** かなの入力中に区切りを付けた時の、ここまでの読みを変換した結果 (文節ごとの表記)。区切りが無ければ空。 */
+  live: string[];
 }
 
 /** 絵文字モードの内容。Rust 側の `kayoiji_core::emoji_search::EmojiView` と同じ形。 */
@@ -83,10 +47,9 @@ export interface EmojiView {
 }
 
 export interface Settings {
-  sequence_timeout_ms: number;
-  /** 英語か日本語かを判定しながら入力する。false なら、「かな」「英数」キーで切り替える。 */
-  auto_switch: boolean;
-  /** 日本語入力で英語を打ち始めたら (大文字、ローマ字として読めない並び)、直接入力に切り替える。 */
+  /** かなの入力中に打鍵が止まった所を、文節の区切りの手がかりにする。 */
+  pause_marks: boolean;
+  /** 何も入力していない時に英語を打ち始めたら (大文字、英語が続く記号、スペース)、直接入力に切り替える。 */
   leave_japanese_for_english: boolean;
   /** 入力中にテキストパッドを開くキー (`cmd+space` など)。 */
   textpad_shortcut: string;
@@ -124,7 +87,6 @@ export interface AppStatus {
   built_at: number;
   /** その時刻でのこのマシンのタイムゾーンの略称 (`JST`)。OS が持っていなければ null。 */
   built_zone: string | null;
-  rules_path: string;
   /** 起動時に読めなかった利用者のファイルと、その理由。 */
   warnings: string[];
   neural: NeuralStatus;

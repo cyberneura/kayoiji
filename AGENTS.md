@@ -1,19 +1,17 @@
 # Kayoiji
 
-macOS の日本語入力メソッド。「かな」「英数」キーで切り替える日本語入力が既定で、オプションの自動切り替えを
-有効にすると、日本語と英語をキーで切り替えずに入力できる。全体像は `README.md` を読むこと。
+macOS の日本語入力メソッド。技術者・開発者が技術的な文章を書くための日本語入力で、「かな」「英数」キーで
+日本語入力と直接入力を切り替える。全体像は `README.md` を読むこと。
 
 ## 構成
 
-- `crates/kayoiji-core`: OS に依存しないエンジン。判定 (`detector.rs`)、状態機械 (`engine.rs`)、
-  かな漢字変換 (`converter.rs`)、辞書 (`dict.rs`)、判断データベース (`rules.rs`、`data/rules.toml`)
-- `crates/kayoiji-check`: 英文チェックの部品。綴りの検査 (`spelling.rs`) と、言語モデルの補助プロセス
-  (`helper/english-check.swift`) の呼び出し (`review.rs`)
+- `crates/kayoiji-core`: OS に依存しないエンジン。状態機械 (`engine.rs`)、かな漢字変換 (`converter.rs`)、
+  辞書 (`dict.rs`)、英単語の語彙 (`english.rs`)
 - `crates/kayoiji-zenz`: 変換の先頭の候補を言語モデル (zenz) で選び直す補助プロセス。llama.cpp でモデルを動かす。
   モデルの読み込み・下書きの選び直し (`lib.rs`) と、標準入出力で依頼に答える実行ファイル (`main.rs`)
 - `crates/kayoiji-neural`: 補助プロセス `kayoiji-zenz` を呼ぶ側 (`chooser.rs`)、やり取りの形式 (`protocol.rs`)、
   ダウンロードするモデルの取得元 (`model.rs`)。llama.cpp はリンクしない
-- `crates/kayoiji-cli`: 辞書のビルド、動作確認 (`type`、`explain`)、精度の評価 (`evaluate`)
+- `crates/kayoiji-cli`: 辞書のビルド、動作確認 (`type`)、変換の評価 (`evaluate`、`sentences`)
 - `crates/kayoiji-windows`: Windows 版。TSF のテキストサービスの DLL。入力先のプロセスに読み込まれ、
   スレッドごとにエンジンを持つ。候補ウインドウは Win32 と GDI で描く (`tsf/window.rs`)。OS に依存しない
   キーの読み替え (`keys.rs`) と候補ウインドウの内容 (`panel.rs`) はどの OS でもテストする
@@ -36,7 +34,7 @@ macOS の日本語入力メソッド。「かな」「英数」キーで切り�
 
 ```sh
 pnpm data                    # 辞書の元データを取得して data/build に辞書を作る
-pnpm helper                  # 英文チェックと言語モデルの補助プロセスを data/build にビルドする (CMake が要る)。無いとアプリのクレートをビルドできない
+pnpm helper                  # 言語モデルの補助プロセス (kayoiji-zenz) を data/build にビルドする (CMake が要る)。無いとアプリのクレートをビルドできない
 cargo test --workspace
 cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
@@ -49,22 +47,36 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 
 - エンジンの挙動を変えたら、`engine.rs` のテストに打鍵の列 (`Simulator::run`) で場面を足す。
   テストは小さな辞書 (`converter::tests::sample_dictionary`) で動くので、実辞書は要らない
-- エンジンの既定は日本語入力 (`EngineConfig::auto_switch` が false)。判定を通る場面のテストは `simulator()`
-  (自動切り替え)、日本語入力のテストは `simulator_with(false)` で書く。`kayoiji-cli` はいつも自動切り替えで動く
+- エンジンの入力モードは、日本語入力 (`InputMode::Japanese`) と直接入力 (`InputMode::Direct`) だけ。テストは `simulator()` で書く
+- 「かな」(`Key::Henkan`) の意味は、状態で 4 つに分かれる。直接入力では日本語入力にする。何も入力していない時は、
+  `DOUBLE_PRESS_MS` の内の 2 度押しでかよいじメニュー (`Mode::Menu`) を出す (直接入力からの 1 度目も数える)。
+  かなの入力中は文節の区切りを付ける。変換中は候補を選んでいる文節を打ち直す。
+  変換中の絞り込みとかよいじメニューでは、次の候補・項目に進むだけ
+- かよいじメニューの項目は、未確定文字列にせず候補ウインドウにだけ出す (`View::candidates`、`View::selected`)。
+  絵文字モードの検索語と同じ理由。項目は、Esc で取り消した入力を、打ち間違いの補正を広げて変換し直したもの。
+  辞書と補正だけで作るので、言い換えは作れない
+- 文節の区切りは 2 種類ある。「かな」で付けた区切り (hard) は、語がまたげず、ローマ字も区切りごとに読む。
+  打鍵が `EngineConfig::pause_mark_ms` 止まった位置の手がかり (soft) は、またぐ語のコストを上げるだけ
+  (`SOFT_BOUNDARY_COST`)。soft は、かなになっていない打鍵の後では付けない。区切りは、変換から Esc で戻っても残す
+- 区切りがある間は、ここまでの読みを変換した結果を `View::live` に入れる。候補ウインドウは、案内の代わりにこれを出す
+- 打鍵の中の英単語 (ローマ字として読めない英字を `english.fst` の語として読んだもの) で始まる文節は、学習に覚えない (同じ変換のほかの文節は覚える)。
+  言語モデル (zenz) でも置き換えない。`english.fst` が無くても、エンジンは英単語を読まずに動く
+- 文節の打ち直しは、打ち直す前の変換を持ち続ける (`Reentry::original`)。何も打たない Space / Backspace と Esc で、そこへ戻る。
+  変換し直す時は、前の文節の右文脈 ID (`Converter::right_id`) を左の文脈 (`Hints::left`) として渡し、打ち直した文節と
+  後ろだけを変換する。変換し直した後は、打ち直した読みを元の打鍵の代わりに使う (元の打鍵は、もう読みと合わない)
+- 打ち直している間、入力先には `Output::caret` の位置にキャレットを置く。無ければ `Output::focus` を選択する
 - 入力ソースの一覧に並ぶのも、メニューバーのアイコンが決まるのも、OS の入力モード (`Info.plist` の
   `ComponentInputModeDict`) の単位。一覧に Kayoiji を 1 つだけ並べたままアイコンを切り替えるために、
   Google 日本語入力と同じ形にしてある
   - 直接入力は Kayoiji の中のモードにしない。エンジンが直接入力になったら、`imk.rs` が OS の英字の
     キーボード配列を選ぶ (`input_source::select_ascii_layout`)。待ち時間は入れない。「かな」で OS が
     Kayoiji を選び直すと、`mode_selected` がエンジンを「かな」で入るモードにする
-  - 入力モードは日本語入力 (`あ`) と自動切り替え (`通`) の 2 つで、設定 (`auto_switch`) に合う側だけを
-    有効にする (`imk.rs` の `sync_input_mode`、`input_source::keep_one_mode_enabled`)。
-    自動切り替えは入力ソースを追加する画面に出さない (`tsInputModeIsVisibleKey` が false)。
-    隠した入力モードは、有効にしようとしても有効にならない (macOS 27 で確認) ので、自動切り替えでも
-    アイコンは `あ` のまま。`keep_one_mode_enabled` は、有効にした側を一覧を取り直して確かめてから、もう片方を
-    無効にする。入力モードを消さないのは、前の版で自動切り替えだけを有効にした利用者の入力ソースを残すため。`tsVisibleInputModeOrderedArrayKey` にも残す。インストールの
+  - `Info.plist` は入力モードを 2 つ宣言する。日本語入力 (`Japanese`、`あ`) と、使っていない `Auto` (`通`)。
+    アプリは `Japanese` だけを有効にする (`input_source::keep_one_mode_enabled`)。有効にした側を、一覧を取り直して
+    確かめてから、もう片方を無効にする。`Auto` は入力ソースを追加する画面に出さない (`tsInputModeIsVisibleKey` が false)。
+    隠した入力モードは、有効にしようとしても有効にならない (macOS 27 で確認)。`Auto` を消さないのは、`Auto` だけを
+    有効にしている利用者の入力ソースを残すため。`tsVisibleInputModeOrderedArrayKey` にも残す。インストールの
     `input-source enable` が、OS が入力モードを全部認識したかをこの配列で確かめる
-  - 英文チェックに OS の入力モードは無い
 - 「英数」を押すと OS の英字のキーボード配列に切り替わり、以後の打鍵は Kayoiji に届かない。「英数」を
   続けて押す操作は作れない。続けて押す操作は「かな」で作る (`DOUBLE_PRESS_MS`)
 - 入力モードやアイコンを変えた版は、ログインし直すまで、システム設定の一覧やメニューバーに前の内容が残る
@@ -85,8 +97,11 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   テスト用の辞書と実辞書では、付属語の範囲が違う (実辞書は「路」のような接尾語も付属語)
 - キーの動作を変えたら、その動作を説明している 3 か所を合わせる。`README.md` のキー操作の表、
   設定画面の表 (`src/routes/settings`)、候補ウインドウの案内 (`src/routes/overlay`)
-- 判定のしきい値や規則を変えたら、`kayoiji-cli evaluate` を実行して、変更前後の数値を比べる。
-  個別の単語は `kayoiji-cli explain <単語>` で値を見る
+- 変換器やそのコスト (`SOFT_BOUNDARY_COST` など) を変えたら、`kayoiji-cli evaluate` と `kayoiji-cli sentences` を実行して、
+  変更前後の数値を比べる。`sentences` の文 (`crates/kayoiji-cli/data/sentences.tsv`) は、一度に変換した時と、
+  文節の区切りを付けた時の両方を確かめる
+- 技術的な文章で優先する語は `crates/kayoiji-core/data/technical-terms.tsv` に足す。辞書にある読みと表記の組だけが効く。
+  足した語は、その読みのすべての文で先に出るようになるので、`TECHNICAL_TERM_BONUS` と合わせて上の 2 つで確かめる
 - エンジンの挙動は、まず KayoijiPad (`pnpm pad`) で確認する。OS の入力ソースが英字の時だけ内蔵のエンジンが動く
 - 入力メソッドは OS が起動する。`pnpm tauri dev` では入力を試せないので、入力メソッドとしての確認は
   `./scripts/install-macos.sh` で入れ直して行う。入れ直すと利用者の入力環境が変わるので、
@@ -101,22 +116,11 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   入力メソッドと KayoijiPad)。保存はロック (`learning.json.lock`) を取ってから読み直し、そのプロセスの変更
   (`learning.rs` の `Change`) を重ねて書く。変更の種類を足す時は、2 度適用しても結果が変わらないようにする
 - 入力メソッドが起動しないと、選んでも何も打てなくなる。起動を止めてよいのは辞書が開けない時だけで、
-  利用者のファイル (`rules.toml`、`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
-- 入力先の確定済みの文字列を書き換える処理 (Ctrl+J の読み直し) は、書き換える前に入力先の内容と照合する。
-  クリックでのキャレットの移動は、入力メソッドに通知されない
+  利用者のファイル (`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
 - `scripts/install-macos.sh` の入れ替えの部分を変えたら、`scripts/test-install-macos.sh` で、失敗や中断の後に使える版が
   残ることを確かめる (`pnpm tauri build --bundles app` の後に実行する)。スクラッチのディレクトリと偽の道具で動かすので、
   入っている Kayoiji にも OS の入力ソースにも触らない。場面を足す時も、本物の `~/Library` や OS への登録に触らせない。
   管理者の権限で置く道 (`sudo`) は通らないので、そこは実際にインストールして確かめる
-- 英文チェック (`InputMode::English`) は、エンジンが英文を受け取るだけで、綴りの検査 (`kayoiji-check` の
-  `spelling`、OS のスペルチェッカー) と訂正文・訳 (`review`、補助プロセス `helper/english-check.swift`) は
-  アプリ側 (`imk.rs`、KayoijiPad) がエンジンの外で作る。補助プロセスを変えたら、`pnpm helper` の後に
-  `KAYOIJI_ENGLISH_CHECK="$PWD/data/build/english-check-<ターゲット名>" cargo test -p kayoiji-check -- --ignored` で
-  実際の言語モデルを通して確かめる (テストの作業ディレクトリはクレートの場所なので、絶対パスで渡す)
-- 言語モデル (Foundation Models) には、訂正と訳を別々の 1 行の問いで頼み、答えの長さを抑える。
-  構造化出力 (`@Generable`) で 1 度に受け取ると、生成が止まらずに 10 秒以上かかることがあった
-- メインスレッドは補助プロセスを待たない。起動・依頼の書き込み・答えの読み取りは `Reviewer` の中のスレッドが行う。
-  綴りの訂正候補を作る処理 (1 語あたり数十ミリ秒) も打鍵のたびには行わず、打鍵が止まってから行う (`Guesses::Lookup`)
 - 変換の先頭の候補を言語モデル (zenz) で選び直す機能 (設定 `neural_conversion`、既定は無効) は、エンジンの外で作る。
   エンジンは材料を返し (`Engine::conversion_reading`、`Engine::conversions`)、選んだ結果を受け取る (`Engine::prefer_conversion`) だけ。
   いつ頼み、いつ置き換えるかは `kayoiji-core` の `suggest.rs`、補助プロセスとのやり取りは `imk.rs` の `suggest` と `chooser_event`

@@ -1,6 +1,6 @@
 // 入力メニュー (メニューバーの入力ソース) に表示するアイコンを PDF で描く。
 // 使い方: swift scripts/make-menu-icon.swift <出力先の PDF> [描く文字]
-//   swift scripts/make-menu-icon.swift src-tauri/icons/menu-icon.pdf 通              (自動切り替え)
+//   swift scripts/make-menu-icon.swift src-tauri/icons/menu-icon.pdf 通              (使っていない入力モード Auto)
 //   swift scripts/make-menu-icon.swift src-tauri/icons/menu-icon-japanese.pdf あ     (日本語入力)
 import AppKit
 

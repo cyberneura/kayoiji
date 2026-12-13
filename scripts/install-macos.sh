@@ -46,7 +46,7 @@ for file in kayoiji.dict english.fst symbols.dict emoji.dict emoji.json; do
   fi
 done
 
-# 英文チェックと言語モデルの補助プロセス。ソースより古いまま同梱しないように、毎回ビルドする。
+# 言語モデルの補助プロセス。ソースより古いまま同梱しないように、毎回ビルドする。
 pnpm helper
 
 pnpm tauri build --bundles app

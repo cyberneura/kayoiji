@@ -79,12 +79,12 @@ fn raise_above_apps(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
-/// 表示内容を候補ウインドウへ反映する。`anchor` は未確定文字列の先頭の位置。
-/// 候補ウインドウに出すものが無い表示内容かどうか。英文チェックでも、英文を受け取るまでは出さない。
+/// 候補ウインドウに出すものが無い表示内容かどうか。
 pub fn is_hidden(view: &View) -> bool {
-    view.mode == Mode::Direct || (view.mode == Mode::Checking && view.reading.is_empty())
+    view.mode == Mode::Direct
 }
 
+/// 表示内容を候補ウインドウへ反映する。`anchor` は未確定文字列の先頭の位置。
 pub fn update(app: &AppHandle, view: View, anchor: Option<Rect>) -> tauri::Result<()> {
     let overlay = app.state::<Overlay>();
     let Some(window) = app.get_webview_window(LABEL) else {
@@ -93,7 +93,7 @@ pub fn update(app: &AppHandle, view: View, anchor: Option<Rect>) -> tauri::Resul
     *overlay.latest.lock().expect("overlay lock") = view.clone();
     if is_hidden(&view) {
         overlay.wanted.store(false, Ordering::Relaxed);
-        // 空の内容も渡す。候補ウインドウは前の英文と比べて、訂正文と訳を残すかを決めている。
+        // 空の内容も渡す。次に表示する時に、前の内容が一瞬出ないようにする。
         window.hide()?;
         return app.emit_to(LABEL, VIEW_EVENT, &view);
     }

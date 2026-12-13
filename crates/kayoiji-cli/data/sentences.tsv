@@ -1,0 +1,42 @@
+# 技術者・開発者が書く文。打鍵 (ローマ字、{henkan} は「かな」キーの文節の区切り) と、期待する変換 (| で区切って複数)。
+# `kayoiji-cli sentences` が、区切りを付けた時と、区切りを除いて一度に変換した時の両方を確かめる。
+kaigino{henkan}gijirokuwo{henkan}sakuseisite{henkan}kishani{henkan}okuru	会議の議事録を作成して貴社に送る
+sumomomo{henkan}momomo{henkan}momonouti	李も桃も桃のうち|すももも桃も桃のうち|スモモも桃も桃のうち
+tangowo{henkan}googlede{henkan}kensakusuru	単語を google で検索する
+kishano{henkan}kishaga{henkan}kishade{henkan}kishasita	貴社の記者が汽車で帰社した
+henkoubunwo{henkan}komittosite{henkan}pusshusuru	変更分をコミットしてプッシュする
+de-tabe-suno{henkan}sekkeiwo{henkan}minaosu	データベースの設計を見直す
+reigaiga{henkan}hasseisita{henkan}baaino{henkan}shoriwo{henkan}tuikasuru	例外が発生した場合の処理を追加する
+heiretushoride{henkan}kyougouga{henkan}hasseisuru	並列処理で競合が発生する
+kouseikanrino{henkan}rirekiwo{henkan}kakuninsuru	構成管理の履歴を確認する
+houteisikino{henkan}kaiwo{henkan}motomeru	方程式の解を求める
+gyouretuno{henkan}koyuutiwo{henkan}keisansuru	行列の固有値を計算する
+kikaino{henkan}seidowo{henkan}kenshousuru	機械の精度を検証する
+kouseinouna{henkan}kensakukinouwo{henkan}jissousuru	高性能な検索機能を実装する
+jikkoujino{henkan}era-wo{henkan}saigensuru	実行時のエラーを再現する
+kateiwo{henkan}kenshousuru	仮定を検証する|過程を検証する
+sinkino{henkan}kinouwo{henkan}kaihatusuru	新規の機能を開発する
+doukishorito{henkan}hidoukishorino{henkan}tigai	同期処理と非同期処理の違い
+izonkankeiwo{henkan}kousinsuru	依存関係を更新する
+saikikansuude{henkan}kaijouwo{henkan}keisansuru	再帰関数で階乗を計算する
+hairetuno{henkan}yousosuuwo{henkan}shutokusuru	配列の要素数を取得する
+kyoudono{henkan}kaisekiwo{henkan}okonau	強度の解析を行う
+dennatuto{henkan}denryuuno{henkan}kankei	電圧と電流の関係
+kairono{henkan}teikouwo{henkan}sokuteisuru	回路の抵抗を測定する
+shiyoushowo{henkan}kakuninsitekara{henkan}jissousuru	仕様書を確認してから実装する
+kono{henkan}kansuuha{henkan}hukusayouga{henkan}nai	この関数は副作用がない|この関数は副作用が無い
+tesutoga{henkan}toorukotowo{henkan}kakuninsita	テストが通ることを確認した
+kansuuno{henkan}hikisuuni{henkan}katawo{henkan}siteisuru	関数の引数に型を指定する
+hensuuno{henkan}shokitiwo{henkan}setteisuru	変数の初期値を設定する
+kyasshuwo{henkan}mukoukasuru	キャッシュを無効化する
+shoumeishono{henkan}yuukoukigenga{henkan}kireta	証明書の有効期限が切れた
+honbankankyouni{henkan}depuroisuru	本番環境にデプロイする
+seikihyougende{henkan}mojiretuwo{henkan}tikansuru	正規表現で文字列を置換する
+kousinjini{henkan}haitaseigyowo{henkan}okonau	更新時に排他制御を行う
+sindouno{henkan}shuuhasuuwo{henkan}kaisekisuru	振動の周波数を解析する
+ondoto{henkan}aturyokuno{henkan}soukanwo{henkan}siraberu	温度と圧力の相関を調べる
+githubni{henkan}pusshusuru	github にプッシュする
+dockerwo{henkan}kidousuru	docker を起動する
+stringgatano{henkan}hensuu	string 型の変数
+pullrequestwo{henkan}ma-jisuru	pull request をマージする
+API{henkan}wo{henkan}yobidasu	APIを呼び出す

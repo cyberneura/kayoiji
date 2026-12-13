@@ -32,8 +32,7 @@ concurrency:
   cancel-in-progress: false
   queue: max
 
-# test と build は macos-26 (Apple Silicon) で動かす。英文チェックの補助プロセスは Foundation Models を使うので、
-# macOS 26 の SDK が要る。Foundation Models は Apple Silicon でしか動かないので、配布物も Apple Silicon 用だけにする。
+# test と build は macos-26 (Apple Silicon) で動かす。配布物は Apple Silicon 用だけ。
 jobs:
   # 数十分かかるビルドを始める前に、まだリリースしていない、公開済みの最新より新しい版かを確かめる。
   # これが false を返す間は、push で macOS の runner は動かない。PR では動かさない (test だけが動く)。
@@ -83,7 +82,7 @@ jobs:
           release=$(bash scripts/release-decide.sh)
           echo "release=$release" >> "$GITHUB_OUTPUT"
 
-  # リリースのビルドの関門。macOS でしかコンパイルされないコード (InputMethodKit、OS のスペルチェッカー) が
+  # リリースのビルドの関門。macOS でしかコンパイルされないコード (InputMethodKit など) が
   # あるので、ビルドと同じ macOS で動かす。
   test:
     # push と workflow_dispatch では、実際にリリースする版の時だけ動かす。PR では plan が飛ばされるので、
@@ -150,7 +149,7 @@ jobs:
 
       # アプリのクレートは、ビルドした辞書 (tauri.conf.json の resources) と補助プロセス (externalBin) が
       # 無いとビルドできない。
-      - name: Build dictionaries and the helper processes
+      - name: Build dictionaries and the helper process
         run: |
           pnpm data
           pnpm helper
@@ -269,7 +268,7 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Build dictionaries and the helper processes
+      - name: Build dictionaries and the helper process
         run: |
           pnpm data
           pnpm helper

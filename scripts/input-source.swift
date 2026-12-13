@@ -58,8 +58,8 @@ case "enable":
         fail("not an application bundle: \(path)")
     }
     let sources = installedSources(bundleID: bundleID)
-    // 入力ソースの一覧に並ぶのは入力モードごとなので、有効にするのは 1 つだけにする。日本語入力と
-    // 自動切り替えのどちらを有効にするかは設定で決まり、起動した入力メソッドが入れ替える。
+    // 入力ソースの一覧に並ぶのは入力モードごとなので、有効にするのは 1 つだけにする。有効にする側を
+    // そろえるのは、起動した入力メソッド。
     // ここでは、入れ替えた後にどれも有効でなくなった時に、先頭の入力モードを有効にする。
     let modes = declaredModes(bundle)
     let isMode = { (source: TISInputSource) in modes.contains(identifier(source)) }

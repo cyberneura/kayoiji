@@ -2,8 +2,8 @@
 
 use crate::engine::{Engine, Key, Output};
 
-/// `{wait}` で空ける時間。打鍵の間隔のしきい値より十分に長くする。
-const WAIT_MS: u64 = 1000;
+/// `{wait}` で空ける時間。打鍵が止まったとみなす時間 (`EngineConfig::pause_mark_ms`) より長くする。
+const WAIT_MS: u64 = 1500;
 
 pub struct Simulator {
     pub engine: Engine,
@@ -43,19 +43,11 @@ impl Simulator {
         self.apply(output, Some(key));
     }
 
-    /// 時刻を進める。判定中の単語を確定する時刻を過ぎたら、タイマーが発火したものとして扱う。
     fn advance(&mut self, duration_ms: u64) {
         self.time_ms += duration_ms;
-        if self.engine.timeout_deadline().is_some_and(|deadline| self.time_ms > deadline) {
-            let output = self.engine.handle_timeout(self.time_ms);
-            self.apply(output, None);
-        }
     }
 
     fn apply(&mut self, output: Output, key: Option<Key>) {
-        // 読み直す文字列は、いつも確定済みの文字列の末尾にある。
-        let kept = self.committed.strip_suffix(output.reread.as_str()).expect("reread text precedes the caret");
-        self.committed.truncate(kept.len());
         self.committed.push_str(&output.commit);
         if !output.consumed {
             match key {
@@ -74,7 +66,7 @@ impl Simulator {
 
     /// 打鍵の列を順に入力する。空白は変換・区切りのキー、改行は Enter として扱う。
     /// `{enter}` `{esc}` `{bs}` `{tab}` `{up}` `{down}` `{left}` `{right}` `{sleft}` `{sright}` (Shift + 矢印)
-    /// `{henkan}` `{muhenkan}` `{ja}` `{en}` `{kata}` `{other}` で特殊キーを、`{wait}` で打鍵の間隔を空けることを表す。
+    /// `{henkan}` `{muhenkan}` `{en}` `{kata}` `{other}` で特殊キーを、`{wait}` で打鍵の間隔を空けることを表す。
     pub fn run(&mut self, script: &str) {
         let mut rest = script;
         while let Some(c) = rest.chars().next() {
@@ -114,7 +106,6 @@ fn special_key(name: &str) -> Option<Key> {
         "sright" => Key::ShiftRight,
         "henkan" => Key::Henkan,
         "muhenkan" => Key::Muhenkan,
-        "ja" => Key::ForceJapanese,
         "en" => Key::ForceEnglish,
         "kata" => Key::Katakana,
         "other" => Key::Other,

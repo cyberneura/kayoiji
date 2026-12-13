@@ -2,7 +2,7 @@
 //! WebView を入力先のプロセスごとに起こすと重いので、macOS 版の候補ウインドウ (WebView) とは別に作る。
 //!
 //! ウインドウは入力先のスレッドで作り、そのスレッドのメッセージループで描く。フォーカスを奪わないように、
-//! WS_EX_NOACTIVATE で出す。自動切り替えの打鍵の間隔を測るタイマーも、このウインドウで受ける。
+//! WS_EX_NOACTIVATE で出す。
 
 use std::cell::RefCell;
 
@@ -14,8 +14,8 @@ use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, DEFAULT_PITCH, MonitorFromPoint, GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, KillTimer, RegisterClassW, SetTimer, SetWindowPos, ShowWindow,
-    HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, ShowWindow,
+    HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, CS_DROPSHADOW, WS_BORDER,
 };
 use windows_core::{w, PCWSTR};
@@ -25,7 +25,6 @@ use crate::panel::Panel;
 use super::module;
 
 const CLASS_NAME: PCWSTR = w!("KayoijiCandidateWindow");
-const TIMER_ID: usize = 1;
 const PADDING: i32 = 6;
 const LINE_GAP: i32 = 2;
 const FOOTER_GAP: i32 = 4;
@@ -35,8 +34,6 @@ const GRID_CELL: i32 = 30;
 thread_local! {
     /// このスレッドの候補ウインドウに描く内容。ウインドウの手続きから読む。
     static CONTENT: RefCell<Panel> = RefCell::new(Panel::default());
-    /// 打鍵の間隔のタイマーが切れた時に呼ぶ関数。テキストサービスが設定する。
-    static ON_TIMER: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
 }
 
 pub struct CandidateWindow {
@@ -130,19 +127,6 @@ impl CandidateWindow {
         let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
     }
 
-    /// `delay_ms` の後に `on_timer` を呼ぶ。前に設定したタイマーは置き換える。
-    pub fn set_timer(&self, delay_ms: u32, on_timer: Box<dyn Fn()>) {
-        ON_TIMER.with(|slot| *slot.borrow_mut() = Some(on_timer));
-        // SAFETY: このスレッドのウインドウにタイマーを設定する。
-        unsafe { SetTimer(Some(self.hwnd), TIMER_ID, delay_ms, None) };
-    }
-
-    pub fn cancel_timer(&self) {
-        ON_TIMER.with(|slot| slot.borrow_mut().take());
-        // SAFETY: このスレッドのウインドウのタイマーを止める。
-        let _ = unsafe { KillTimer(Some(self.hwnd), TIMER_ID) };
-    }
-
     fn measure(&self, panel: &Panel) -> (i32, i32) {
         // SAFETY: ウインドウの DC で文字の大きさを測り、DC を返す。
         unsafe {
@@ -170,7 +154,6 @@ impl CandidateWindow {
 
 impl Drop for CandidateWindow {
     fn drop(&mut self) {
-        self.cancel_timer();
         // SAFETY: このスレッドで作ったウインドウとフォントを片付ける。
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -235,15 +218,6 @@ extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam:
     match message {
         WM_PAINT => {
             paint(hwnd);
-            LRESULT(0)
-        }
-        WM_TIMER if wparam.0 == TIMER_ID => {
-            // SAFETY: このウインドウのタイマーを止める。1 回だけ呼ぶ。
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_ID) };
-            let on_timer = ON_TIMER.with(|slot| slot.borrow_mut().take());
-            if let Some(on_timer) = on_timer {
-                on_timer();
-            }
             LRESULT(0)
         }
         // SAFETY: ほかのメッセージは既定の手続きに任せる。

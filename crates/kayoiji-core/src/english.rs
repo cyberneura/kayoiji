@@ -1,4 +1,4 @@
-//! 英単語の出現頻度。打鍵列が英語である確からしさを求めるのに使う。
+//! 英単語の出現頻度。打鍵列の中の英単語を見分けるのに使う。
 
 use std::collections::HashMap;
 use std::fs;
@@ -124,6 +124,9 @@ pub(crate) mod tests {
             ("one", 80_000),
             ("area", 5_000),
             ("are", 150_000),
+            ("google", 5_000),
+            ("googled", 9),
+            ("string", 7_000),
         ];
         let bytes = EnglishLexicon::build(words.iter().map(|(word, count)| (word.to_string(), *count)));
         EnglishLexicon::from_bytes(bytes).expect("valid lexicon")

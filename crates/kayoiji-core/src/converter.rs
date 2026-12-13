@@ -14,7 +14,9 @@ use chrono::{Local, NaiveDateTime};
 use crate::dates::date_candidates;
 use crate::dict::Dictionary;
 use crate::emoji::Emoji;
+use crate::english::EnglishLexicon;
 use crate::kana::{is_kana, to_katakana};
+use crate::romaji::{kana_reading, RomajiTable};
 use crate::typo;
 
 /// 文頭・文末の文脈 ID (Mozc の `BOS/EOS`)。
@@ -25,6 +27,24 @@ const UNKNOWN_KANA_COST: i32 = 12000;
 const LITERAL_RUN_COST: i32 = 3000;
 /// 母音の打ちすぎを直すために、辞書で引けた語の一部を変える時の追加コスト。
 const PARTIAL_WORD_EDIT_COST: i32 = 3000;
+const TECHNICAL_TERMS_TSV: &str = include_str!("../data/technical-terms.tsv");
+/// 技術的な文章で優先する語 (`technical-terms.tsv`) から引くコスト。同じ読みで、よく使われる順が近い語
+/// (「再起」と「再帰」、「制度」と「精度」) の順を入れ替える大きさにする。大きくすると、技術の話題でない文まで変わる。
+const TECHNICAL_TERM_BONUS: i32 = 1200;
+/// 利用者が打鍵を止めた位置 (`Hints::soft`) をまたぐ語に足すコスト。語の途中で手が止まることもあるので、
+/// 禁止はしない。
+const SOFT_BOUNDARY_COST: i32 = 2500;
+/// 打鍵の中の英単語として読む語の、長さの下限と上限 (文字数)。
+const ENGLISH_WORD_CHARS: std::ops::RangeInclusive<usize> = 3..=20;
+/// 英単語として読む語の、出現確率の常用対数の下限。これより珍しい綴りは、語の断片や誤りが多い。
+const ENGLISH_WORD_MIN_LOG_PROBABILITY: f64 = -7.5;
+/// 英単語を探す打鍵列の長さの上限 (バイト数)。英文をそのまま打ったような長い打鍵列では、分け方を調べる時間が
+/// 打鍵を待たせる。
+const ENGLISH_RAW_MAX: usize = 80;
+/// 打鍵の 1 つの位置について試す英単語の数。
+const ENGLISH_WORD_TRIES: usize = 8;
+/// 取り消した入力の補正の候補として、1 つの読みから取る変換の数。
+const CORRECTION_CONVERSIONS: usize = 2;
 /// 最良経路からこのコスト以上離れた経路は候補にしない。
 const NBEST_COST_WINDOW: i32 = 9000;
 /// N-best 探索で取り出す経路の上限。長い読みで探索が終わらなくなるのを防ぐ。
@@ -91,6 +111,48 @@ pub struct Conversion {
     pub cost: i32,
 }
 
+/// 変換の前提。利用者が付けた区切りと、読みの直前にある語。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Hints {
+    /// 語がまたげない位置 (読みの先頭からの文字数)。ここで文節も区切る。
+    pub hard: Vec<usize>,
+    /// またぐ語にコストを足す位置。語がここで切れた時は、文節も区切る。
+    pub soft: Vec<usize>,
+    /// 読みの直前にある語の右文脈 ID (`Converter::right_id`)。無ければ、読みは文頭から始まる。
+    pub left: Option<u16>,
+}
+
+impl Hints {
+    fn crosses(positions: &[usize], begin: usize, end: usize) -> usize {
+        positions.iter().filter(|&&position| begin < position && position < end).count()
+    }
+
+    fn breaks_at(&self, position: usize) -> bool {
+        self.hard.contains(&position) || self.soft.contains(&position)
+    }
+
+    /// `from` 文字目より後ろの読みに対する前提。直前の語は引き継がない。
+    pub fn tail(&self, from: usize) -> Hints {
+        let shift = |positions: &[usize]| -> Vec<usize> {
+            positions.iter().filter(|&&position| position > from).map(|position| position - from).collect()
+        };
+        Hints {
+            hard: shift(&self.hard),
+            soft: shift(&self.soft),
+            left: None,
+        }
+    }
+}
+
+/// 打鍵の中の英単語を、英字のまま読みに残したもの (`Converter::anglicize`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anglicized {
+    /// 英単語を英字のまま残した読み。
+    pub reading: String,
+    /// 英単語と、読みの中での始まりの位置 (文字数)。
+    pub words: Vec<(usize, String)>,
+}
+
 #[derive(Clone, Copy)]
 enum Surface {
     Entry(u32),
@@ -120,15 +182,42 @@ struct Lattice<'a> {
     offsets: Vec<usize>,
     nodes: Vec<Node>,
     ends_at: Vec<Vec<usize>>,
+    hints: Hints,
+}
+
+/// 技術的な文章で優先する語の、辞書の中での番号。
+fn technical_terms(dictionary: &Dictionary) -> HashSet<u32> {
+    let mut terms = HashSet::new();
+    for line in TECHNICAL_TERMS_TSV.lines().filter(|line| !line.starts_with('#')) {
+        let Some((reading, surface)) = line.split_once('\t') else {
+            continue;
+        };
+        if let Some(range) = dictionary.lookup(reading) {
+            terms.extend(range.indices().filter(|&index| dictionary.entry(index).surface == surface));
+        }
+    }
+    terms
 }
 
 impl<'a> Lattice<'a> {
     /// `mid_sentence` が true なら、読みが文頭だけでなく名詞の直後にも置かれうるものとして評価する。
     fn build(
         dictionary: &'a Dictionary,
+        technical: &HashSet<u32>,
         phrases: Option<&'a Phrases>,
         reading: &'a str,
         mid_sentence: bool,
+    ) -> Self {
+        Self::build_with(dictionary, technical, phrases, reading, mid_sentence, &Hints::default())
+    }
+
+    fn build_with(
+        dictionary: &'a Dictionary,
+        technical: &HashSet<u32>,
+        phrases: Option<&'a Phrases>,
+        reading: &'a str,
+        mid_sentence: bool,
+        hints: &Hints,
     ) -> Self {
         let chars: Vec<char> = reading.chars().collect();
         let mut offsets: Vec<usize> = reading.char_indices().map(|(offset, _)| offset).collect();
@@ -145,15 +234,15 @@ impl<'a> Lattice<'a> {
         let mut position = 0;
         while position < length {
             if !is_kana(chars[position]) {
-                let run_end = (position..length)
-                    .find(|&index| is_kana(chars[index]))
+                let run_end = (position + 1..length)
+                    .find(|&index| is_kana(chars[index]) || hints.hard.contains(&index))
                     .unwrap_or(length);
                 begins_at[position].push(Node {
                     begin: position,
                     end: run_end,
                     lid: unknown_id,
                     rid: unknown_id,
-                    cost: LITERAL_RUN_COST,
+                    cost: LITERAL_RUN_COST + Hints::crosses(&hints.soft, position, run_end) as i32 * SOFT_BOUNDARY_COST,
                     surface: Surface::Literal,
                     best: i32::MAX,
                 });
@@ -163,6 +252,10 @@ impl<'a> Lattice<'a> {
             let start_offset = offsets[position];
             dictionary.common_prefix_search(&reading[start_offset..], |matched, range| {
                 let end = byte_to_char[&(start_offset + matched)];
+                if Hints::crosses(&hints.hard, position, end) > 0 {
+                    return;
+                }
+                let crossing = Hints::crosses(&hints.soft, position, end) as i32 * SOFT_BOUNDARY_COST;
                 for index in range.indices() {
                     let entry = dictionary.entry(index);
                     begins_at[position].push(Node {
@@ -170,7 +263,7 @@ impl<'a> Lattice<'a> {
                         end,
                         lid: entry.lid,
                         rid: entry.rid,
-                        cost: entry.cost as i32,
+                        cost: entry.cost as i32 + crossing - if technical.contains(&index) { TECHNICAL_TERM_BONUS } else { 0 },
                         surface: Surface::Entry(index),
                         best: i32::MAX,
                     });
@@ -195,12 +288,15 @@ impl<'a> Lattice<'a> {
                     let Some(phrase) = phrases.words.get(&reading[start_offset..offsets[end]]) else {
                         continue;
                     };
+                    if Hints::crosses(&hints.hard, position, end) > 0 {
+                        continue;
+                    }
                     begins_at[position].push(Node {
                         begin: position,
                         end,
                         lid: phrase.lid,
                         rid: phrase.rid,
-                        cost: phrase.cost,
+                        cost: phrase.cost + Hints::crosses(&hints.soft, position, end) as i32 * SOFT_BOUNDARY_COST,
                         surface: Surface::Phrase,
                         best: i32::MAX,
                     });
@@ -216,6 +312,7 @@ impl<'a> Lattice<'a> {
             offsets,
             nodes: Vec::new(),
             ends_at: (0..=length).map(|_| Vec::new()).collect(),
+            hints: hints.clone(),
         };
         lattice.forward(begins_at, mid_sentence);
         lattice
@@ -228,7 +325,7 @@ impl<'a> Lattice<'a> {
         for (position, starting) in begins_at.into_iter().enumerate() {
             let mut best_by_rid: HashMap<u16, i32> = HashMap::new();
             if position == 0 {
-                best_by_rid.insert(BOUNDARY_ID, 0);
+                best_by_rid.insert(self.hints.left.unwrap_or(BOUNDARY_ID), 0);
                 if mid_sentence {
                     // 助詞や助動詞は文頭への連接コストが大きい。直前に名詞がある場合も候補に入れる。
                     best_by_rid.insert(self.dictionary.unknown_id(), 0);
@@ -373,7 +470,7 @@ impl<'a> Lattice<'a> {
         for &index in path {
             let node = &self.nodes[index];
             match segments.last_mut() {
-                Some((reading, surface)) if self.is_function(node) => {
+                Some((reading, surface)) if self.is_function(node) && !self.hints.breaks_at(node.begin) => {
                     reading.push_str(self.node_reading(node));
                     surface.push_str(self.surface(node));
                 }
@@ -416,6 +513,9 @@ pub struct Converter {
     /// 読みから記号や顔文字を引く辞書。
     symbols: Option<Arc<Dictionary>>,
     emoji: Option<Arc<Emoji>>,
+    english: Option<Arc<EnglishLexicon>>,
+    /// 技術的な文章で優先する語の、辞書の中での番号。
+    technical: HashSet<u32>,
     phrases: Phrases,
     now: Box<dyn Fn() -> NaiveDateTime + Send + Sync>,
 }
@@ -423,9 +523,11 @@ pub struct Converter {
 impl Converter {
     pub fn new(dictionary: Arc<Dictionary>) -> Self {
         Self {
+            technical: technical_terms(&dictionary),
             dictionary,
             symbols: None,
             emoji: None,
+            english: None,
             phrases: Phrases::default(),
             now: Box::new(|| Local::now().naive_local()),
         }
@@ -448,7 +550,7 @@ impl Converter {
         let reading: String = words.iter().map(|(reading, _)| reading.as_str()).collect();
         let surface: String = words.iter().map(|(_, surface)| surface.as_str()).collect();
         // 辞書だけで変換した時の最良の経路に、文頭・文末への連接を含めて勝つコストにする。
-        let lattice = Lattice::build(&self.dictionary, None, &reading, false);
+        let lattice = Lattice::build(&self.dictionary, &self.technical, None, &reading, false);
         let rival = lattice.nbest(1).into_iter().next();
         let rival_ends_with_particle = rival.as_ref().is_some_and(|(_, path)| {
             path.last().is_some_and(|&index| {
@@ -500,7 +602,7 @@ impl Converter {
                 function: self.dictionary.is_function(entry.lid),
             }]);
         }
-        let lattice = Lattice::build(&self.dictionary, None, reading, false);
+        let lattice = Lattice::build(&self.dictionary, &self.technical, None, reading, false);
         let Some((_, path)) = lattice
             .nbest(WORD_PATHS)
             .into_iter()
@@ -611,6 +713,12 @@ impl Converter {
         self
     }
 
+    /// 打鍵の中の英単語を見分けるための語彙を渡す。
+    pub fn with_english(mut self, english: Arc<EnglishLexicon>) -> Self {
+        self.english = Some(english);
+        self
+    }
+
     pub fn emoji(&self) -> Option<&Arc<Emoji>> {
         self.emoji.as_ref()
     }
@@ -623,10 +731,15 @@ impl Converter {
 
     /// 読み全体を変換した結果を、コストの小さい順に返す。
     pub fn convert(&self, reading: &str, limit: usize) -> Vec<Conversion> {
+        self.convert_with(reading, limit, &Hints::default())
+    }
+
+    /// 区切りと直前の語を前提にした `convert`。
+    pub fn convert_with(&self, reading: &str, limit: usize, hints: &Hints) -> Vec<Conversion> {
         if reading.is_empty() {
             return Vec::new();
         }
-        let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), reading, false);
+        let lattice = Lattice::build_with(&self.dictionary, &self.technical, Some(&self.phrases), reading, false, hints);
         lattice
             .nbest(limit)
             .into_iter()
@@ -643,7 +756,7 @@ impl Converter {
         if reading.is_empty() {
             return None;
         }
-        Lattice::build(&self.dictionary, None, reading, false).open_cost()
+        Lattice::build(&self.dictionary, &self.technical, None, reading, false).open_cost()
     }
 
     /// 読みが文の途中 (名詞の直後) にも置かれうるものとして求めた `open_cost`。
@@ -652,7 +765,7 @@ impl Converter {
         if reading.is_empty() {
             return None;
         }
-        Lattice::build(&self.dictionary, None, reading, true).open_cost()
+        Lattice::build(&self.dictionary, &self.technical, None, reading, true).open_cost()
     }
 
     /// 元の読みより、打鍵を直すコストを足しても辞書で自然に読める時だけ補正する。
@@ -665,7 +778,7 @@ impl Converter {
         if known && alternatives.iter().all(|alternative| !alternative.vowel_edits.is_empty()) {
             return original;
         }
-        let original_lattice = Lattice::build(&self.dictionary, Some(&self.phrases), &original, false);
+        let original_lattice = Lattice::build(&self.dictionary, &self.technical, Some(&self.phrases), &original, false);
         let Some((mut best_cost, path)) = original_lattice.nbest(1).pop() else {
             return original;
         };
@@ -700,7 +813,7 @@ impl Converter {
                     }
                 }
             }
-            let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), &alternative.reading, false);
+            let lattice = Lattice::build(&self.dictionary, &self.technical, Some(&self.phrases), &alternative.reading, false);
             let Some((cost, path)) = lattice.nbest(1).pop() else {
                 continue;
             };
@@ -748,12 +861,157 @@ impl Converter {
         best.cloned().unwrap_or(original)
     }
 
+    /// `reading` を `surface` と変換した時の、最後の語の右文脈 ID。その後ろに続く読みを変換する時の
+    /// 前提 (`Hints::left`) にする。辞書の語で作れない表記には `None`。
+    pub fn right_id(&self, reading: &str, surface: &str) -> Option<u16> {
+        let last = self.words(reading, surface)?.pop()?;
+        self.word_entry(&last.reading, &last.surface).map(|entry| entry.rid)
+    }
+
+    /// 打鍵 `raw` の中の、ローマ字として読めない所を英単語として読む。「ごおgぇで」になる `googlede` を
+    /// 「google」と「で」に分ける。英単語が無いか、英単語にしても変換が良くならなければ `None`。
+    ///
+    /// 英単語の候補は、読めない英字を含む語彙の語。前後がかなとして読める分け方のうち、変換のコストが
+    /// 最小のものを選ぶ。`googled` と「え」に分けるより、`google` と「で」の方が日本語として自然になる。
+    pub fn anglicize(&self, raw: &str) -> Option<Anglicized> {
+        if raw.len() > ENGLISH_RAW_MAX {
+            return None;
+        }
+        self.anglicize_rest(raw, &mut HashMap::new())
+    }
+
+    /// `anglicize` の本体。`raw` は元の打鍵列の後ろの部分で、`known` は、後ろの部分の長さごとの結果。
+    /// 英単語の切り方を変えても、同じ後ろの部分が何度も現れるので、1 度だけ調べる。
+    fn anglicize_rest(&self, raw: &str, known: &mut HashMap<usize, Option<Anglicized>>) -> Option<Anglicized> {
+        if let Some(found) = known.get(&raw.len()) {
+            return found.clone();
+        }
+        let found = self.anglicize_uncached(raw, known);
+        known.insert(raw.len(), found.clone());
+        found
+    }
+
+    fn anglicize_uncached(&self, raw: &str, known: &mut HashMap<usize, Option<Anglicized>>) -> Option<Anglicized> {
+        let english = self.english.as_ref()?;
+        let segments = RomajiTable::global().parse(raw).finalize();
+        let mut offset = 0;
+        let mut starts = Vec::new();
+        let mut stray = None;
+        for segment in &segments {
+            if !segment.converted && segment.raw.bytes().all(|b| b.is_ascii_lowercase()) {
+                stray = Some(offset);
+                break;
+            }
+            // 大文字や記号より後ろは、打ったままの文字として扱われている。かなは、もう読みになっている
+            // (文節を打ち直した変換から戻った打鍵列)。
+            if !segment.converted && !segment.raw.chars().all(is_kana) {
+                return None;
+            }
+            starts.push(offset);
+            offset += segment.raw.len();
+        }
+        let stray = stray?;
+        starts.push(stray);
+        let cost = |reading: &str, hard: Vec<usize>| -> Option<i32> {
+            let hints = Hints { hard, ..Hints::default() };
+            let lattice = Lattice::build_with(&self.dictionary, &self.technical, Some(&self.phrases), reading, false, &hints);
+            lattice.nbest(1).pop().map(|(cost, _)| cost)
+        };
+        let mut words: Vec<(f64, usize, usize)> = Vec::new();
+        for &start in &starts {
+            for end in stray + 1..=raw.len().min(start + ENGLISH_WORD_CHARS.end()) {
+                if !ENGLISH_WORD_CHARS.contains(&(end - start)) || !raw[start..].is_char_boundary(end - start) {
+                    continue;
+                }
+                if let Some(probability) = english.word_log_probability(&raw[start..end]) {
+                    if probability >= ENGLISH_WORD_MIN_LOG_PROBABILITY {
+                        words.push((probability, start, end));
+                    }
+                }
+            }
+        }
+        words.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut best: Option<(i32, Anglicized)> = None;
+        for &(_, start, end) in words.iter().take(ENGLISH_WORD_TRIES) {
+            let head = kana_reading(&raw[..start]);
+            let word = &raw[start..end];
+            let at = head.chars().count();
+            // 残りにも英単語があれば、同じように読む。
+            let rest = self.anglicize_rest(&raw[end..], known);
+            let (tail, tail_words) = match rest {
+                Some(rest) => (rest.reading, rest.words),
+                None => (kana_reading(&raw[end..]), Vec::new()),
+            };
+            let shift = at + word.len();
+            let mut words = vec![(at, word.to_string())];
+            words.extend(tail_words.into_iter().map(|(position, word)| (position + shift, word)));
+            // 残りに読めない英字が残る分け方は使わない。
+            let known: usize = words.iter().map(|(_, word)| word.len()).sum();
+            let reading = format!("{head}{word}{tail}");
+            if reading.chars().filter(char::is_ascii_alphabetic).count() != known {
+                continue;
+            }
+            let hard = words.iter().map(|(position, _)| *position).filter(|&position| position > 0).collect();
+            let Some(cost) = cost(&reading, hard) else {
+                continue;
+            };
+            if best.as_ref().is_none_or(|(best, _)| cost < *best) {
+                best = Some((cost, Anglicized { reading, words }));
+            }
+        }
+        let (anglicized_cost, anglicized) = best?;
+        let original = cost(&kana_reading(raw), Vec::new()).unwrap_or(i32::MAX);
+        (anglicized_cost < original).then_some(anglicized)
+    }
+
+    /// 取り消された入力の、言い直しの候補。打鍵の補正 (母音の打ちすぎ、余分な促音や英字) を、変換の時よりも
+    /// 広く試す。変換の時は元の読みより確かに良い時しか補正しないが、ここでは利用者が元の変換を捨てている。
+    /// コストの小さい順。`rejected` (利用者が見て捨てた変換) は返さない。
+    pub fn corrections(&self, raw: &str, rejected: &[String], limit: usize) -> Vec<Conversion> {
+        let original = kana_reading(raw);
+        let mut found: Vec<Conversion> = Vec::new();
+        let mut readings = vec![(original.clone(), 0)];
+        readings.extend(typo::alternatives(raw, &original).into_iter().map(|alternative| (alternative.reading, alternative.cost)));
+        for (reading, correction_cost) in readings {
+            for conversion in self.convert(&reading, CORRECTION_CONVERSIONS) {
+                let cost = conversion.cost + correction_cost;
+                if rejected.contains(&conversion.surface) {
+                    continue;
+                }
+                match found.iter_mut().find(|known| known.surface == conversion.surface) {
+                    Some(known) => known.cost = known.cost.min(cost),
+                    None => found.push(Conversion { surface: conversion.surface, cost }),
+                }
+            }
+        }
+        found.sort_by_key(|conversion| conversion.cost);
+        found.truncate(limit);
+        found
+    }
+
     /// 読みを変換して、文節に区切る。
     pub fn segments(&self, reading: &str) -> Vec<Segment> {
+        self.segments_with(reading, &Hints::default())
+    }
+
+    /// 読みを変換した結果の、文節ごとの読みと表記。候補は作らない。入力中の表示に使う。
+    pub fn clauses_with(&self, reading: &str, hints: &Hints) -> Vec<(String, String)> {
         if reading.is_empty() {
             return Vec::new();
         }
-        let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), reading, false);
+        let lattice = Lattice::build_with(&self.dictionary, &self.technical, Some(&self.phrases), reading, false, hints);
+        match lattice.nbest(1).into_iter().next() {
+            Some((_, path)) => lattice.bunsetsu(&path),
+            None => vec![(reading.to_string(), reading.to_string())],
+        }
+    }
+
+    /// 区切りと直前の語を前提にした `segments`。
+    pub fn segments_with(&self, reading: &str, hints: &Hints) -> Vec<Segment> {
+        if reading.is_empty() {
+            return Vec::new();
+        }
+        let lattice = Lattice::build_with(&self.dictionary, &self.technical, Some(&self.phrases), reading, false, hints);
         let Some((_, path)) = lattice.nbest(1).into_iter().next() else {
             return vec![self.segment(reading, None)];
         };
@@ -766,11 +1024,11 @@ impl Converter {
 
     /// 読み全体の変換を `surface` にした時の文節。`surface` は `convert` が返した表記で、
     /// 変換の上位 `limit` 件に無ければ `None`。
-    pub fn segments_of(&self, reading: &str, surface: &str, limit: usize) -> Option<Vec<Segment>> {
+    pub fn segments_of(&self, reading: &str, surface: &str, limit: usize, hints: &Hints) -> Option<Vec<Segment>> {
         if reading.is_empty() {
             return None;
         }
-        let lattice = Lattice::build(&self.dictionary, Some(&self.phrases), reading, false);
+        let lattice = Lattice::build_with(&self.dictionary, &self.technical, Some(&self.phrases), reading, false, hints);
         let (_, path) = lattice
             .nbest(limit)
             .into_iter()
@@ -1264,8 +1522,8 @@ pub(crate) mod tests {
         let converter = sample_converter();
 
         // Act
-        let segments = converter.segments_of("きょうははれ", "京は腫れ", 10).expect("listed");
-        let unlisted = converter.segments_of("きょうははれ", "今日歯晴れ", 1);
+        let segments = converter.segments_of("きょうははれ", "京は腫れ", 10, &Hints::default()).expect("listed");
+        let unlisted = converter.segments_of("きょうははれ", "今日歯晴れ", 1, &Hints::default());
 
         // Assert
         let first: Vec<(&str, &str)> = segments

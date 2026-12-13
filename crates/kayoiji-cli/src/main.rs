@@ -1,6 +1,7 @@
 //! 辞書のビルドと、ターミナルからのエンジンの動作確認。
 
 mod evaluate;
+mod sentences;
 #[cfg(feature = "zenz")]
 mod zenz;
 
@@ -11,17 +12,15 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use kayoiji_core::converter::Converter;
-use kayoiji_core::detector::Context;
 use kayoiji_core::dict::{write_replacing, Dictionary, DictionaryBuilder};
 use kayoiji_core::emoji;
 use kayoiji_core::engine::{Engine, EngineConfig};
 use kayoiji_core::english::EnglishLexicon;
 use kayoiji_core::learning::Learning;
 use kayoiji_core::resources::{open_engine, DICTIONARY_FILE, ENGLISH_FILE, SYMBOLS_FILE};
-use kayoiji_core::rules::RuleSet;
 use kayoiji_core::simulate::Simulator;
 
-pub const ENGLISH_SOURCE: &str = "english/enwiki-2023-04-13.txt";
+const ENGLISH_SOURCE: &str = "english/enwiki-2023-04-13.txt";
 
 /// 英単語の頻度表から採用する最小の出現回数。これより少ない語は、綴りの誤りや
 /// 英語以外の語がほとんどを占める。
@@ -50,26 +49,20 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
-    /// 打鍵の列を入力した結果を表示する。`{enter}` `{esc}` `{ja}` `{wait}` などが使える。
+    /// 打鍵の列を入力した結果を表示する。`{enter}` `{esc}` `{henkan}` `{wait}` などが使える。
     Type {
         script: String,
         /// 打鍵の間隔 (ミリ秒)。
         #[arg(long, default_value_t = 50)]
         interval: u64,
     },
-    /// 打鍵列を 1 文字ずつ伸ばしながら、判定に使う値を表示する。
-    Explain { words: Vec<String> },
-    /// 英語・日本語の判定と変換の精度を、実データで測る。
+    /// 変換の精度を、Mozc の評価データで測る。
     Evaluate {
         #[arg(long, default_value = "data/raw")]
         raw: PathBuf,
-        /// 評価に使う単語の数 (英語・日本語それぞれ、頻度の高い順)。
-        #[arg(long, default_value_t = 20000)]
-        words: usize,
-        /// 誤判定の例を表示する数。
-        #[arg(long, default_value_t = 40)]
-        examples: usize,
     },
+    /// 技術者・開発者が書く文を、一度に変換できるか、文節の区切りを付ければ変換できるかを確かめる。
+    Sentences,
     /// ニューラルかな漢字変換のモデル (zenz) を、辞書だけの変換と比べる。読みを渡すと、その読みだけを変換する。
     /// モデルと評価データは `scripts/fetch-zenz.sh` で取得する。
     #[cfg(feature = "zenz")]
@@ -131,14 +124,8 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
-        Command::Explain { words } => {
-            let engine = load_engine(&cli.data)?;
-            for word in words {
-                explain(&engine, &word);
-            }
-            Ok(())
-        }
-        Command::Evaluate { raw, words, examples } => evaluate::run(&cli.data, &raw, words, examples),
+        Command::Evaluate { raw } => evaluate::run(&cli.data, &raw),
+        Command::Sentences => sentences::run(&cli.data),
         #[cfg(feature = "zenz")]
         Command::Zenz {
             reading,
@@ -173,40 +160,12 @@ fn main() -> io::Result<()> {
     }
 }
 
-/// このコマンドは判定の動作を調べるためのものなので、エンジンは自動切り替えで開く。
 pub fn load_engine(data: &Path) -> io::Result<Engine> {
-    let config = EngineConfig {
-        auto_switch: true,
-        ..EngineConfig::default()
-    };
-    open_engine(data, RuleSet::standard(), Learning::in_memory(), config)
-}
-
-fn explain(engine: &Engine, word: &str) {
-    let detector = engine.detector();
-    let number = |value: Option<f64>| value.map_or("     -".to_string(), |v| format!("{v:6.2}"));
-    println!("{word}");
-    println!("  typed          kana         strict  en-prefix  en-word  japanese  in-flow  mid-word      at-space  in-flow");
-    for end in 1..=word.len() {
-        let typed = &word[..end];
-        let e = detector.explain(typed);
-        println!(
-            "  {typed:<14} {:<12} {:<6}  {}     {}   {}   {}  {:<12}  {:<8}  {:?}",
-            format!("{}{}", e.kana, e.pending),
-            e.strict,
-            number(e.english_prefix),
-            number(e.english_word),
-            number(e.japanese),
-            number(e.japanese_in_flow),
-            format!("{:?}", detector.evaluate_prefix(typed, Context::Neutral)),
-            format!("{:?}", detector.evaluate_word(typed, Context::Neutral)),
-            detector.evaluate_word(typed, Context::AfterJapanese),
-        );
-    }
+    open_engine(data, Learning::in_memory(), EngineConfig::default())
 }
 
 /// 英単語の頻度表 (`単語 出現回数` の行) から、英小文字だけの単語を読む。
-pub fn read_english_counts(path: &Path) -> io::Result<Vec<(String, u64)>> {
+fn read_english_counts(path: &Path) -> io::Result<Vec<(String, u64)>> {
     let mut words = Vec::new();
     for line in BufReader::new(File::open(path)?).lines() {
         let line = line?;

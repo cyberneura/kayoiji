@@ -105,10 +105,14 @@
   function release(reason: string) {
     enqueue(async () => {
       const reset = await invoke<{ committed: string; view: View }>('pad_reset', { reason });
+      // 確定した文字列が表示と違う時 (何も打っていない文節の打ち直し) は、テキストエリアにも出す。出さないと、
+      // 次の打鍵で、テキストエリアに残っている表示の側が正しい内容として取り込まれる。
+      const shown = reset.committed === text.preedit;
       text = commitPreedit(text, reset.committed);
       focus = null;
       caret = null;
       view = reset.view;
+      if (!shown) render();
     });
   }
 

@@ -1699,6 +1699,26 @@ impl Engine {
         for segment in self.converter.segments_with(&tail, &hints) {
             converting.segments.push(self.learned(segment));
         }
+        // 作り直した文節にも、英単語の空白と、覚えない扱いを付け直す。
+        let english: Vec<(usize, String)> = converting
+            .english
+            .iter()
+            .filter(|(position, _)| *position >= before)
+            .map(|(position, word)| (position - before, word.clone()))
+            .collect();
+        self.space_english(&mut converting.segments[focus..], &english, focus > 0);
+        // 伸び縮みで英単語の途中から始まるようになった文節は、英単語の候補にならない。それも覚えない。
+        let mut begin = before;
+        for segment in &mut converting.segments[focus..] {
+            let end = begin + segment.reading.chars().count();
+            let overlaps = converting.english.iter().any(|(position, word)| begin < position + word.len() && *position < end);
+            if overlaps {
+                for candidate in &mut segment.candidates {
+                    candidate.learnable = false;
+                }
+            }
+            begin = end;
+        }
     }
 
     fn handle_converting(&mut self, mut converting: Converting, key: Key, time_ms: u64) -> Step {
@@ -4746,6 +4766,35 @@ pub(crate) mod tests {
         // Assert: 「それ」の後ろの区切りと、「は」の後ろの手がかり。位置は、読みを打鍵列の代わりにしたもののバイト数。
         assert_eq!(composing.raw, "それはめ");
         assert_eq!(composing.marks, [Mark { at: 6, hard: true }, Mark { at: 9, hard: false }]);
+    }
+
+    #[test]
+    fn resizing_a_segment_keeps_an_english_word_spaced_and_unlearned() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("korewogoogletotaberu ");
+
+        // Act: 先頭の文節を縮めると、後ろの文節は変換し直される
+        simulator.run("{sleft}");
+        let shown = simulator.text.clone();
+        simulator.run("\n");
+
+        // Assert
+        assert!(shown.contains(" google と"), "{shown}");
+        assert!(simulator.engine.learning.conversions("googleと").is_empty());
+    }
+
+    #[test]
+    fn a_segment_resized_into_an_english_word_is_not_learned() {
+        // Arrange: 「これを」を伸ばして、英単語の途中までを文節にする
+        let mut simulator = simulator();
+        simulator.run("korewogoogleto ");
+
+        // Act
+        simulator.run("{sright}\n");
+
+        // Assert
+        assert!(simulator.engine.learning.conversions("これをg").is_empty());
     }
 
     #[test]

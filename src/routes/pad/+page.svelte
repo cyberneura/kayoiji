@@ -108,11 +108,13 @@
       // 確定した文字列が表示と違う時 (何も打っていない文節の打ち直し) は、テキストエリアにも出す。出さないと、
       // 次の打鍵で、テキストエリアに残っている表示の側が正しい内容として取り込まれる。
       const shown = reset.committed === text.preedit;
+      // 利用者がテキストエリアを直接編集していたら (貼り付けなど)、その内容を残す。こちらの内容で上書きしない。
+      const edited = textarea !== undefined && textarea.value !== text.before + text.preedit + text.after;
       text = commitPreedit(text, reset.committed);
       focus = null;
       caret = null;
       view = reset.view;
-      if (!shown) render();
+      if (!shown && !edited) render();
     });
   }
 

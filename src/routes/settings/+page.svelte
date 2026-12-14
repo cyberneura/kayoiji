@@ -29,7 +29,7 @@
   ];
   const menuKeys = [
     ['↑ ↓ / Space / かな', '項目を選ぶ'],
-    ['Enter / 1 - 9', '選んだ項目を確定する'],
+    ['Enter / 1 - 9', '選んだ項目を確定する (最後に確定した入力は、かなに戻す)'],
     ['Esc / Backspace', 'メニューを閉じる'],
     ['文字のキー', 'メニューを閉じて、その文字の入力を始める']
   ];
@@ -273,7 +273,8 @@
       </dl>
       <h3 class="mt-2 text-sm font-medium">かよいじメニュー (何も入力していない時に「かな」を 2 度押す)</h3>
       <p class="text-xs text-gray-500 dark:text-gray-400">
-        Esc で取り消した入力の、打ち間違いを直した変換と、ほかの変換を出します。
+        Esc で取り消した入力の、打ち間違いを直した変換と、ほかの変換を出します。最後に確定した入力 (読みが 3
+        文字以上) も出て、選ぶとかなに戻ります。Space で変換し直せます。
       </p>
       <dl class="flex flex-col gap-1">
         {#each menuKeys as [key, description]}

@@ -1,6 +1,6 @@
 /**
  * `emoji` は絵文字モード。`View.candidates` が一覧の絵文字、`View.emoji` がそのほかの内容。
- * `menu` はかよいじメニュー。`View.candidates` が項目 (取り消した入力の言い直しの候補)。
+ * `menu` はかよいじメニュー。`View.candidates` が項目 (取り消した入力の言い直しの候補と、最後に確定した入力のかな)。
  */
 export type Mode = 'direct' | 'composing' | 'converting' | 'emoji' | 'menu';
 
@@ -17,6 +17,8 @@ export interface View {
   reading: string;
   candidates: string[];
   selected: number | null;
+  /** かよいじメニューの `candidates` の中で、選ぶとかなの入力に戻る項目 (最後に確定した入力) の位置。 */
+  recall: number | null;
   page: number;
   page_count: number;
   emoji: EmojiView | null;

@@ -111,6 +111,15 @@ pub struct Conversion {
     pub cost: i32,
 }
 
+/// 取り消された入力の、言い直しの候補 (`Converter::corrections`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Corrected {
+    pub surface: String,
+    /// この表記に変換した読み。打鍵の補正を反映している。
+    pub reading: String,
+    pub cost: i32,
+}
+
 /// 変換の前提。利用者が付けた区切りと、読みの直前にある語。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hints {
@@ -967,9 +976,9 @@ impl Converter {
     /// 取り消された入力の、言い直しの候補。打鍵の補正 (母音の打ちすぎ、余分な促音や英字) を、変換の時よりも
     /// 広く試す。変換の時は元の読みより確かに良い時しか補正しないが、ここでは利用者が元の変換を捨てている。
     /// コストの小さい順。`rejected` (利用者が見て捨てた変換) は返さない。
-    pub fn corrections(&self, raw: &str, rejected: &[String], limit: usize) -> Vec<Conversion> {
+    pub fn corrections(&self, raw: &str, rejected: &[String], limit: usize) -> Vec<Corrected> {
         let original = kana_reading(raw);
-        let mut found: Vec<Conversion> = Vec::new();
+        let mut found: Vec<Corrected> = Vec::new();
         let mut readings = vec![(original.clone(), 0)];
         readings.extend(typo::alternatives(raw, &original).into_iter().map(|alternative| (alternative.reading, alternative.cost)));
         for (reading, correction_cost) in readings {
@@ -979,8 +988,16 @@ impl Converter {
                     continue;
                 }
                 match found.iter_mut().find(|known| known.surface == conversion.surface) {
-                    Some(known) => known.cost = known.cost.min(cost),
-                    None => found.push(Conversion { surface: conversion.surface, cost }),
+                    Some(known) if cost < known.cost => {
+                        known.cost = cost;
+                        known.reading.clone_from(&reading);
+                    }
+                    Some(_) => {}
+                    None => found.push(Corrected {
+                        surface: conversion.surface,
+                        reading: reading.clone(),
+                        cost,
+                    }),
                 }
             }
         }

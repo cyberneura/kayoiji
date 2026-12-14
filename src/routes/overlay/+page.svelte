@@ -12,6 +12,7 @@
     reading: '',
     candidates: [],
     selected: null,
+    recall: null,
     page: 0,
     page_count: 0,
     emoji: null,
@@ -112,7 +113,7 @@
     </div>
   {:else if view.mode === 'menu'}
     <div class="border-b border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400">
-      かよいじメニュー: 取り消した入力の言い直し
+      かよいじメニュー
     </div>
     <ol data-annotate="kayoiji-menu-items" class="flex flex-col py-1">
       {#each view.candidates as candidate, index}
@@ -123,15 +124,22 @@
         >
           <span class="w-3 text-xs opacity-60">{index + 1}</span>
           <span>{candidate}</span>
+          {#if index === view.recall}
+            <span data-annotate="kayoiji-menu-recall" class="ml-auto pl-2 text-xs opacity-60">かなに戻す</span>
+          {/if}
         </li>
       {:else}
-        <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">取り消した入力はありません</li>
+        <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">
+          取り消した入力も、確定した入力もありません
+        </li>
       {/each}
     </ol>
     <div
       class="flex items-center gap-2 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
     >
-      {#if view.candidates.length > 0}<span>Enter 確定</span>{/if}
+      {#if view.candidates.length > 0}
+        <span>{view.selected === view.recall ? 'Enter かなに戻す' : 'Enter 確定'}</span>
+      {/if}
       <span>Esc 閉じる</span>
     </div>
   {:else if view.mode === 'emoji'}

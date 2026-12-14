@@ -40,6 +40,9 @@ const CANCELLED_INPUTS: usize = 3;
 const CANCELLED_MIN_CHARS: usize = 3;
 /// かよいじメニューに出す、取り消した入力 1 つあたりの言い直しの候補の数。
 const CORRECTIONS_PER_INPUT: usize = 4;
+/// 確定した入力として覚える、読みの長さの下限 (文字数)。これより短い入力は打ち直す方が速く、覚えると、
+/// 句読点や助詞だけの確定が、戻したい長い入力を上書きする。
+const RECALLED_MIN_CHARS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -176,6 +179,8 @@ pub struct View {
     pub candidates: Vec<String>,
     /// `candidates` の中で選択されている位置。
     pub selected: Option<usize>,
+    /// かよいじメニューの `candidates` の中で、選ぶとかなの入力に戻る項目 (最後に確定した入力) の位置。
+    pub recall: Option<usize>,
     pub page: usize,
     pub page_count: usize,
     pub emoji: Option<EmojiView>,
@@ -508,6 +513,8 @@ struct Composing {
     live: Vec<String>,
     /// この入力で、利用者が見てかなに戻した変換。
     rejected: Vec<String>,
+    /// かよいじメニューで確定した入力から戻したまま、まだ打鍵が無い。
+    restored: bool,
 }
 
 impl Composing {
@@ -583,6 +590,56 @@ impl Composing {
     fn last_piece(&self) -> &str {
         pieces(&self.raw, &self.marks).last().map_or("", |(_, piece)| piece)
     }
+
+    /// 今のまま確定した時に、確定した入力として覚える打鍵列と区切り。
+    fn recalled(self) -> Recalled {
+        match self.reentry {
+            None => Recalled {
+                raw: self.raw,
+                marks: self.marks,
+            },
+            // 何も打っていない打ち直しは、打ち直す前の変換で確定する。
+            Some(reentry) if self.raw.is_empty() => Recalled {
+                raw: reentry.original.raw,
+                marks: reentry.original.marks,
+            },
+            // 打ち直している文節の打鍵は、前後の文節の打鍵とつながらない。変換し直した時と同じく、読みを打鍵列の代わりにして、
+            // 打ち直した文節を前後の文節とつなげない。
+            Some(reentry) => {
+                let original = &reentry.original;
+                let readings = |segments: &[ConvertingSegment]| -> String {
+                    segments.iter().map(|segment| segment.reading.as_str()).collect()
+                };
+                let mut raw = readings(reentry.before());
+                let before_chars = raw.chars().count();
+                let after_start = before_chars + original.segments[original.focus].reading.chars().count();
+                let mut ends: Vec<usize> = Vec::new();
+                for (_, piece) in pieces(&self.raw, &self.marks) {
+                    ends.push(raw.len());
+                    raw.push_str(&kana_reading(piece));
+                }
+                ends.push(raw.len());
+                let typed_end = raw.chars().count();
+                raw.push_str(&readings(reentry.after()));
+                // 前後の文節に付いていた区切りは、打ち直した文節の長さに合わせてずらす。
+                let moved = original.hints.hard.iter().filter_map(|&position| {
+                    if position < before_chars {
+                        Some(position)
+                    } else {
+                        (position > after_start).then(|| typed_end + position - after_start)
+                    }
+                });
+                ends.extend(moved.filter_map(|position| raw.char_indices().nth(position).map(|(offset, _)| offset)));
+                ends.retain(|&at| at > 0 && at < raw.len());
+                ends.sort_unstable();
+                ends.dedup();
+                Recalled {
+                    marks: ends.into_iter().map(|at| Mark { at, hard: true }).collect(),
+                    raw,
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -598,13 +655,40 @@ struct Cancelled {
     raw: String,
     /// 取り消す前に、利用者が見てかなに戻した変換。言い直しの候補には出さない。
     rejected: Vec<String>,
+    /// 最後に確定した入力 (`Engine::recalled`) より後に取り消した。かよいじメニューで、その入力より先に並べる。
+    recent: bool,
+}
+
+/// 最後に確定した入力。かよいじメニューで、かなの入力に戻せる。
+#[derive(Debug, Clone)]
+struct Recalled {
+    raw: String,
+    marks: Vec<Mark>,
 }
 
 /// かよいじメニュー。
 #[derive(Debug)]
 struct Menu {
-    items: Vec<String>,
+    items: Vec<MenuItem>,
     selected: usize,
+}
+
+#[derive(Debug)]
+enum MenuItem {
+    /// 取り消した入力の言い直し。選ぶと、この表記を確定する。`reading` は、この表記に変換した読み。
+    Correction { surface: String, reading: String },
+    /// 最後に確定した入力。選ぶと、かなの入力中に戻る。
+    Recall(Recalled),
+}
+
+impl MenuItem {
+    /// 候補ウインドウに出す文字列。確定した入力は、かなの入力中と同じ表示にする。
+    fn label(&self) -> String {
+        match self {
+            Self::Correction { surface, .. } => surface.clone(),
+            Self::Recall(recalled) => displayed_pieces(&recalled.raw, &recalled.marks).concat(),
+        }
+    }
 }
 
 /// エンジンから取り出した、入力中の未確定文字列 (`Engine::take_composition`)。
@@ -634,6 +718,8 @@ pub struct Engine {
     menu: Option<Menu>,
     /// 取り消した入力。新しいものが先頭。
     cancelled: Vec<Cancelled>,
+    /// 最後に確定した入力。
+    recalled: Option<Recalled>,
     /// 何も入力していない時に、最後に「かな」が押された時刻。2 度押しを見分ける。
     last_henkan_ms: Option<u64>,
     /// 変換の先頭の候補を、外 (言語モデル) で選び直しているかどうか (`Engine::set_advised`)。
@@ -656,6 +742,7 @@ impl Engine {
             emoji_search: None,
             menu: None,
             cancelled: Vec::new(),
+            recalled: None,
             last_henkan_ms: None,
             advised: false,
             learning_revision: 0,
@@ -694,8 +781,7 @@ impl Engine {
         if mode == self.input_mode {
             return self.output(step);
         }
-        step.commit = self.composition_text();
-        self.reset();
+        step.commit = self.settle();
         self.input_mode = mode;
         self.output(step)
     }
@@ -703,7 +789,20 @@ impl Engine {
     /// 未確定文字列を、表示されているとおりに確定する。入力先が切り替わる時に呼ぶ。
     /// 戻り値は、入力先に確定する文字列。
     pub fn commit_composition(&mut self) -> String {
+        self.settle()
+    }
+
+    /// 未確定文字列を、表示されているとおりに確定して、最初の状態に戻す。戻り値は、確定する文字列。
+    fn settle(&mut self) -> String {
         let text = self.composition_text();
+        match std::mem::replace(&mut self.state, State::Idle) {
+            State::Converting(converting) => self.remember_committed(Recalled {
+                raw: converting.raw,
+                marks: converting.marks,
+            }),
+            State::Composing(composing) => self.remember_committed(composing.recalled()),
+            State::Idle => {}
+        }
         self.reset();
         text
     }
@@ -778,6 +877,7 @@ impl Engine {
             reading: String::new(),
             candidates: Vec::new(),
             selected: None,
+            recall: None,
             page: 0,
             page_count: 0,
             emoji: None,
@@ -798,8 +898,9 @@ impl Engine {
         if let Some(menu) = &self.menu {
             return View {
                 mode: Mode::Menu,
-                candidates: menu.items.clone(),
+                candidates: menu.items.iter().map(MenuItem::label).collect(),
                 selected: (!menu.items.is_empty()).then_some(menu.selected),
+                recall: menu.items.iter().position(|item| matches!(item, MenuItem::Recall(_))),
                 page_count: 1,
                 ..idle
             };
@@ -869,7 +970,7 @@ impl Engine {
             };
         }
         if self.menu.is_some() {
-            if let Some(output) = self.handle_menu(key) {
+            if let Some(output) = self.handle_menu(key, time_ms) {
                 return output;
             }
         }
@@ -911,23 +1012,38 @@ impl Engine {
         self.last_henkan_ms = Some(time_ms);
     }
 
-    /// かよいじメニューを出す。項目は、取り消した入力の言い直しの候補。新しく取り消したものが先。
+    /// かよいじメニューを出す。項目は、取り消した入力の言い直しの候補と、最後に確定した入力。新しい入力のものが先。
     fn open_menu(&mut self) {
-        let mut items: Vec<String> = Vec::new();
+        let mut items: Vec<MenuItem> = Vec::new();
+        // 最後に確定した入力より先に並べる項目の数。取り消した入力は新しいものが先頭なので、先に並べる項目が前に固まる。
+        let mut recent = 0;
         for cancelled in &self.cancelled {
-            for conversion in self.converter.corrections(&cancelled.raw, &cancelled.rejected, CORRECTIONS_PER_INPUT) {
-                if !items.contains(&conversion.surface) {
-                    items.push(conversion.surface);
+            for corrected in self.converter.corrections(&cancelled.raw, &cancelled.rejected, CORRECTIONS_PER_INPUT) {
+                let known = items
+                    .iter()
+                    .any(|item| matches!(item, MenuItem::Correction { surface, .. } if *surface == corrected.surface));
+                if !known {
+                    items.push(MenuItem::Correction {
+                        surface: corrected.surface,
+                        reading: corrected.reading,
+                    });
+                    recent += usize::from(cancelled.recent);
                 }
             }
         }
-        items.truncate(self.config.candidates_per_page.max(1));
+        let limit = self.config.candidates_per_page.max(1);
+        // 言い直しの候補が多くても、確定した入力の項目は残す。項目を 1 つしか出せない時は、新しい入力のものを出す。
+        items.truncate(limit - usize::from(self.recalled.is_some() && limit > 1));
+        if let Some(recalled) = self.recalled.clone() {
+            items.insert(recent.min(items.len()), MenuItem::Recall(recalled));
+        }
+        items.truncate(limit);
         self.menu = Some(Menu { items, selected: 0 });
     }
 
     /// かよいじメニューの打鍵。矢印や Space で選び、Enter か数字で確定する。打鍵を処理し終えたら出力を返す。
     /// `None` なら、メニューを閉じた上で、打鍵を普段どおりに処理する。
-    fn handle_menu(&mut self, key: Key) -> Option<Output> {
+    fn handle_menu(&mut self, key: Key, time_ms: u64) -> Option<Output> {
         let menu = self.menu.as_mut().expect("the menu is open");
         let count = menu.items.len();
         let chosen = match key {
@@ -952,12 +1068,32 @@ impl Engine {
             }
             _ => None,
         };
-        let menu = self.menu.take().expect("the menu is open");
+        let mut menu = self.menu.take().expect("the menu is open");
         let index = chosen?;
-        let text = menu.items[index].clone();
-        // 言い直した入力は、もう候補に出さない。
-        self.cancelled.clear();
-        Some(self.output(Step::commit(text)))
+        match menu.items.swap_remove(index) {
+            MenuItem::Correction { surface, reading } => {
+                // 言い直した入力は、もう候補に出さない。
+                self.cancelled.clear();
+                // 取り消した打鍵ではなく、確定した表記の読みを覚える。打鍵のままだと、補正する前のかなに戻る。
+                self.remember_committed(Recalled {
+                    raw: reading,
+                    marks: Vec::new(),
+                });
+                Some(self.output(Step::commit(surface)))
+            }
+            MenuItem::Recall(recalled) => {
+                let mut composing = Composing {
+                    raw: recalled.raw,
+                    marks: recalled.marks,
+                    last_key_ms: Some(time_ms),
+                    restored: true,
+                    ..Composing::default()
+                };
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
+                Some(self.output(Step::consume()))
+            }
+        }
     }
 
     /// 絵文字モードの打鍵。文字で検索語を打ち、矢印で選び、Enter で確定する。
@@ -1088,6 +1224,7 @@ impl Engine {
     }
 
     fn handle_composing(&mut self, mut composing: Composing, key: Key, time_ms: u64) -> Step {
+        let restored = std::mem::take(&mut composing.restored);
         match key {
             Key::Char(c) => {
                 if self.paused(&composing, time_ms) {
@@ -1123,6 +1260,7 @@ impl Engine {
             Key::Enter => {
                 let text = composing.committed_text();
                 self.state = State::Idle;
+                self.remember_committed(composing.recalled());
                 Step::commit(text)
             }
             Key::Backspace => {
@@ -1150,8 +1288,12 @@ impl Engine {
             }
             Key::Escape if composing.reentry.is_some() => self.cancel_reentry(composing),
             // Esc は、入力の取り消し。かよいじメニューで言い直せるように、取り消した入力を覚えておく。
+            // 確定した入力から戻しただけの入力は、確定した入力として残っているので覚えない。覚えると、入力先に
+            // 確定済みの表記が、言い直しの先頭に出る。
             Key::Escape => {
-                self.remember_cancelled(composing);
+                if !restored {
+                    self.remember_cancelled(composing);
+                }
                 Step::consume()
             }
             Key::ForceEnglish if composing.reentry.is_some() => {
@@ -1169,6 +1311,7 @@ impl Engine {
                 // ショートカットは入力先のもの。表示されているとおりに確定してから渡す。
                 let text = composing.settled_text();
                 self.reset();
+                self.remember_committed(composing.recalled());
                 Step::commit_and_pass(text)
             }
         }
@@ -1209,9 +1352,21 @@ impl Engine {
             Cancelled {
                 raw,
                 rejected: composing.rejected,
+                recent: true,
             },
         );
         self.cancelled.truncate(CANCELLED_INPUTS);
+    }
+
+    /// 確定した入力を覚える。かよいじメニューで、かなの入力に戻せる。
+    fn remember_committed(&mut self, recalled: Recalled) {
+        if marked_reading(&recalled.raw, &recalled.marks).chars().count() < RECALLED_MIN_CHARS {
+            return;
+        }
+        self.recalled = Some(recalled);
+        for cancelled in &mut self.cancelled {
+            cancelled.recent = false;
+        }
     }
 
     /// 打鍵列から、変換する読みと前提を作る。「かな」キーの区切りごとにローマ字として読み、読めない所は
@@ -1795,6 +1950,7 @@ impl Engine {
                     reentry: None,
                     live: Vec::new(),
                     rejected,
+                    restored: false,
                 };
                 self.refresh_live(&mut composing);
                 self.state = State::Composing(composing);
@@ -1943,6 +2099,11 @@ impl Engine {
         self.state = State::Idle;
         if opens_emoji_search {
             self.emoji_search = self.converter.emoji().cloned().map(EmojiSearch::new);
+        } else {
+            self.remember_committed(Recalled {
+                raw: converting.raw,
+                marks: converting.marks,
+            });
         }
         Step::commit(text)
     }
@@ -4385,10 +4546,12 @@ pub(crate) mod tests {
         let second = simulator.engine.view().candidates[1].clone();
         simulator.run("2");
 
-        // Assert: 言い直した入力は、次のメニューには出ない。
+        // Assert: 言い直した入力は、次のメニューに言い直しとしては出ない。確定した入力として、かなに戻せる。
         assert_eq!(simulator.text, second);
         simulator.run("{henkan}{henkan}");
-        assert!(simulator.engine.view().candidates.is_empty());
+        let view = simulator.engine.view();
+        assert_eq!(view.candidates.len(), 1);
+        assert_eq!(view.recall, Some(0));
     }
 
     #[test]
@@ -4431,6 +4594,260 @@ pub(crate) mod tests {
 
         // Assert
         assert!(simulator.engine.view().candidates.is_empty());
+    }
+
+    #[test]
+    fn the_menu_brings_back_the_last_committed_input_as_kana() {
+        // Arrange: 変換して確定した
+        let mut simulator = simulator();
+        simulator.run("kyouhahare \n");
+        assert_eq!(simulator.text, "今日は晴れ");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+        let view = simulator.engine.view();
+        simulator.run("{enter}");
+
+        // Assert: 確定した文字列は入力先に残り、かなが未確定文字列に戻る。
+        assert_eq!(view.candidates, ["きょうははれ"]);
+        assert_eq!(view.recall, Some(0));
+        assert_eq!(simulator.engine.view().mode, Mode::Composing);
+        assert_eq!(simulator.committed, "今日は晴れ");
+        assert_eq!(simulator.text, "今日は晴れきょうははれ");
+
+        // Act: Space で変換し直す
+        simulator.run(" ");
+
+        // Assert
+        assert_eq!(simulator.engine.view().mode, Mode::Converting);
+        assert_eq!(simulator.text, "今日は晴れ今日は晴れ");
+    }
+
+    #[test]
+    fn an_input_committed_as_kana_is_brought_back_with_its_boundaries() {
+        // Arrange: 区切りが無ければ「かに」になる打鍵を、「かん」「い」に分けて打って、かなのまま確定した
+        let mut simulator = simulator();
+        simulator.run("kan{henkan}i\n");
+        assert_eq!(simulator.text, "かんい");
+
+        // Act
+        simulator.run("{henkan}{henkan}{enter}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().reading, "かんい");
+        assert_eq!(simulator.text, "かんいかんい");
+    }
+
+    #[test]
+    fn short_and_english_commits_do_not_replace_the_remembered_input() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare \n");
+
+        // Act: 読みが 2 文字の入力と、かなの入力中と変換中に英字のまま確定した入力
+        simulator.run("ame \ngithub{en}nihongo {en}");
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.committed, "今日は晴れ雨githubnihongo");
+        assert_eq!(simulator.engine.view().candidates, ["きょうははれ"]);
+    }
+
+    #[test]
+    fn a_converted_input_is_brought_back_with_its_boundaries() {
+        // Arrange: 区切りが無ければ「今日羽目」になる読みを、「きょうは」「め」に分けて変換して確定した
+        let mut simulator = simulator();
+        simulator.run("kyouha{henkan}me \n");
+        assert_eq!(simulator.text, "今日は目");
+
+        // Act
+        simulator.run("{henkan}{henkan}{enter}");
+        let view = simulator.engine.view();
+        simulator.run(" ");
+
+        // Assert: 区切りがあるので、ここまでの読みを変換した結果も出る。
+        assert_eq!(view.reading, "きょうはめ");
+        assert!(!view.live.is_empty());
+        assert_eq!(simulator.text, "今日は目今日は目");
+    }
+
+    #[test]
+    fn an_input_committed_by_a_shortcut_or_by_leaving_japanese_input_is_remembered() {
+        // Arrange
+        let mut shortcut = simulator();
+        let mut direct = simulator();
+
+        // Act: かなの入力中に、ショートカットを押したものと、「英数」を押したもの
+        shortcut.run("kyouhahare{other}{henkan}{henkan}");
+        direct.run("kyouhahare{muhenkan}{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(shortcut.committed, "きょうははれ");
+        assert_eq!(shortcut.engine.view().candidates, ["きょうははれ"]);
+        assert_eq!(direct.committed, "きょうははれ");
+        assert_eq!(direct.engine.view().candidates, ["きょうははれ"]);
+    }
+
+    #[test]
+    fn an_input_committed_by_leaving_the_input_target_is_remembered() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare ");
+
+        // Act
+        let committed = simulator.engine.commit_composition();
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(committed, "今日は晴れ");
+        assert_eq!(simulator.engine.view().candidates, ["きょうははれ"]);
+    }
+
+    #[test]
+    fn an_input_committed_while_retyping_a_clause_is_remembered_by_its_reading() {
+        // Arrange: 「晴れ」の文節を「あめ」に打ち直して、かなのまま確定した
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}{henkan}ame\n");
+        assert_eq!(simulator.text, "今日はあめ");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().candidates, ["きょうはあめ"]);
+    }
+
+    #[test]
+    fn boundaries_typed_while_retyping_a_clause_come_back() {
+        // Arrange: 「晴れ」の文節を、「は」「め」に分けて打ち直して、かなのまま確定した
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}{henkan}ha{henkan}me\n");
+        assert_eq!(simulator.text, "今日ははめ");
+
+        // Act
+        simulator.run("{henkan}{henkan}{enter} ");
+
+        // Assert: 区切りが無ければ「羽目」になる。
+        assert_eq!(simulator.engine.view().segments, ["今日は", "は", "目"]);
+    }
+
+    #[test]
+    fn a_conversion_committed_while_retyping_nothing_is_remembered_whole() {
+        // Arrange: 文節を打ち直し始めて、何も打たずに確定した
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {henkan}\n");
+        assert_eq!(simulator.text, "今日は晴れ");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().candidates, ["きょうははれ"]);
+    }
+
+    #[test]
+    fn cancelling_a_brought_back_input_leaves_the_menu_as_it_was() {
+        // Arrange: かなに戻してすぐ取り消したものと、1 文字打ってから取り消したもの
+        let mut untouched = simulator();
+        let mut edited = simulator();
+        untouched.run("kyouhahare \n{henkan}{henkan}{enter}{esc}");
+        edited.run("kyouhahare \n{henkan}{henkan}{enter}a{esc}");
+
+        // Act
+        untouched.run("{henkan}{henkan}");
+        edited.run("{henkan}{henkan}");
+
+        // Assert: 戻しただけの入力は、言い直しにしない。確定済みの表記が、もう 1 度確定されてしまう。
+        assert_eq!(untouched.text, "今日は晴れ");
+        assert_eq!(untouched.engine.view().candidates, ["きょうははれ"]);
+        let view = edited.engine.view();
+        assert!(view.candidates.len() > 1, "{:?}", view.candidates);
+        assert_eq!(view.recall, Some(view.candidates.len() - 1));
+    }
+
+    #[test]
+    fn a_chosen_correction_is_remembered_by_the_reading_it_was_converted_from() {
+        // Arrange: 母音を打ちすぎた入力を取り消して、言い直しを確定した
+        let mut simulator = simulator();
+        simulator.run("kyouhahareee{esc}{henkan}{henkan}{enter}");
+        assert_eq!(simulator.text, "今日は晴れ");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert: 打ったままの「きょうははれええ」ではない。
+        let view = simulator.engine.view();
+        assert_eq!(view.candidates, ["きょうははれ"]);
+        assert_eq!(view.recall, Some(0));
+    }
+
+    #[test]
+    fn the_menu_lists_the_newer_input_first() {
+        // Arrange: 確定した後に別の入力を取り消したものと、取り消した後に別の入力を確定したもの
+        let mut cancelled_later = simulator();
+        cancelled_later.run("nihongo \nkyouhahare{esc}");
+        let mut committed_later = simulator();
+        committed_later.run("kyouhahare{esc}nihongo \n");
+
+        // Act
+        cancelled_later.run("{henkan}{henkan}");
+        committed_later.run("{henkan}{henkan}");
+
+        // Assert
+        let view = cancelled_later.engine.view();
+        assert_eq!(view.candidates[0], "今日は晴れ");
+        assert_eq!(view.candidates.last().map(String::as_str), Some("にほんご"));
+        assert_eq!(view.recall, Some(view.candidates.len() - 1));
+        let view = committed_later.engine.view();
+        assert_eq!(view.candidates[0], "にほんご");
+        assert_eq!(view.candidates[1], "今日は晴れ");
+        assert_eq!(view.recall, Some(0));
+
+        // Act: 最後の項目を、↑ で選んで確定する
+        cancelled_later.run("{up}{enter}");
+
+        // Assert
+        assert_eq!(cancelled_later.engine.view().mode, Mode::Composing);
+        assert_eq!(cancelled_later.text, "日本語にほんご");
+    }
+
+    #[test]
+    fn the_last_committed_input_stays_in_a_full_menu() {
+        // Arrange: 項目は 2 つまで。取り消した入力の言い直しは、2 つ以上ある
+        let mut simulator = simulator_from(EngineConfig {
+            candidates_per_page: 2,
+            ..EngineConfig::default()
+        });
+        simulator.run("nihongo \nkyouhahareee{esc}");
+
+        // Act
+        simulator.run("{henkan}{henkan}");
+
+        // Assert
+        let view = simulator.engine.view();
+        assert_eq!(view.candidates, ["今日は晴れ", "にほんご"]);
+        assert_eq!(view.recall, Some(1));
+    }
+
+    #[test]
+    fn a_menu_of_one_item_shows_the_newest_input() {
+        // Arrange: 項目は 1 つまで
+        let config = EngineConfig {
+            candidates_per_page: 1,
+            ..EngineConfig::default()
+        };
+        let mut cancelled_later = simulator_from(config.clone());
+        let mut committed_later = simulator_from(config);
+
+        // Act
+        cancelled_later.run("nihongo \nkyouhahareee{esc}{henkan}{henkan}");
+        committed_later.run("kyouhahareee{esc}nihongo \n{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(cancelled_later.engine.view().candidates, ["今日は晴れ"]);
+        assert_eq!(cancelled_later.engine.view().recall, None);
+        assert_eq!(committed_later.engine.view().candidates, ["にほんご"]);
+        assert_eq!(committed_later.engine.view().recall, Some(0));
     }
 
     #[test]

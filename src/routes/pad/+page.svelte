@@ -24,6 +24,7 @@
     reading: '',
     candidates: [],
     selected: null,
+    recall: null,
     page: 0,
     page_count: 0,
     emoji: null,
@@ -228,12 +229,21 @@
             >
               <span class="text-xs opacity-60">{index + 1}</span>
               <span>{candidate}</span>
+              {#if index === view.recall}
+                <span data-annotate="panel-kayoiji-menu-recall" class="text-xs opacity-60">かなに戻す</span>
+              {/if}
             </li>
           {:else}
-            <li class="text-gray-500 dark:text-gray-400">取り消した入力はありません</li>
+            <li class="text-gray-500 dark:text-gray-400">取り消した入力も、確定した入力もありません</li>
           {/each}
           <li class="text-xs text-gray-500 dark:text-gray-400">
-            {view.candidates.length > 0 ? 'Enter 確定  Esc 閉じる' : 'Esc 閉じる'}
+            {#if view.candidates.length === 0}
+              Esc 閉じる
+            {:else if view.selected === view.recall}
+              Enter かなに戻す  Esc 閉じる
+            {:else}
+              Enter 確定  Esc 閉じる
+            {/if}
           </li>
         </ol>
       {:else if reentry}

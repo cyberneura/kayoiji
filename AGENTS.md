@@ -101,6 +101,11 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
 - 打鍵の文字は、Shift を反映した `characters` から取る (`imk.rs` の `key_press`)。
   `charactersIgnoringModifiers` は、入力メソッドに届く時には Shift も無視した小文字になっている
 - メニューバーのアイコンは `scripts/make-menu-icon.swift` で作る
+- 字種を変えるキー (`Settings::conversion_shortcuts`) は、入力中と変換中だけエンジンに渡す (`src-tauri/src/keys.rs` の
+  `conversion_key`)。AppKit のアプリは、未確定文字列があっても、メニューのキーを入力メソッドより先に処理する
+  (`NSApplication` に合成した打鍵を送って確認)。メニューにある Cmd のキーは入力メソッドに届かないので、設定で Ctrl のキーも選べる
+- `Key::Symbols` の候補 (`Converter::symbols`) は学習に覚えない (`learnable` が false)。覚えると、その読みの
+  ふだんの変換の先頭が記号になる
 - 変換の学習は 2 種類ある。文節ごとに選んだ候補 (`Learning::conversions`) は、エンジンが候補の先頭に
   置くだけで、読みが文節と一致する時にしか効かない。区切り直して覚えた語 (`Learning::phrases`) は、
   変換器のラティスに入る (`Converter::learn_phrase`) ので、文の途中や助詞の前でも効く。

@@ -19,7 +19,12 @@
     ['1 - 9', '候補を番号で選ぶ'],
     ['/', '日本語の入力中: 「・」を入力する。変換中: 候補を別の読みで絞り込む (Enter で選ぶ、Esc でやめる)'],
     ['Cmd + Space', 'テキストパッドを開く (キーは設定で変えられる)。Cmd + Enter で入力先に送る'],
-    ['Ctrl + K / F7', 'カタカナにする'],
+    ['Cmd + I / Ctrl + K / F7', 'カタカナにする (Cmd + I は設定で変えられる)'],
+    ['Cmd + U', 'ひらがなにする (キーは設定で変えられる)'],
+    [
+      'Cmd + O',
+      '候補を記号・絵文字・顔文字だけにする。無ければ何も変わらない (キーは設定で変えられる)'
+    ],
     [
       'Esc',
       'かなの入力中: 入力を取り消す (かよいじメニューで言い直せる)。変換中: かなに戻る。文節の打ち直し中: 打ち直す前の変換に戻る'
@@ -50,6 +55,21 @@
       ? [status.settings.textpad_shortcut, ...textpadShortcuts]
       : textpadShortcuts
   );
+
+  const conversionShortcuts = [
+    { setting: 'katakana_shortcut', label: 'カタカナにする', choices: ['cmd+i', 'ctrl+i', 'ctrl+shift+i'] },
+    { setting: 'hiragana_shortcut', label: 'ひらがなにする', choices: ['cmd+u', 'ctrl+u', 'ctrl+shift+u'] },
+    {
+      setting: 'symbols_shortcut',
+      label: '記号・絵文字・顔文字だけにする',
+      choices: ['cmd+o', 'ctrl+o', 'ctrl+shift+o']
+    }
+  ] as const;
+
+  /** 選択肢。`settings.toml` に書いた一覧に無いキーも、選んだままにできるように足す。 */
+  function withCurrent(choices: readonly string[], current: string): string[] {
+    return current === '' || choices.includes(current) ? [...choices] : [current, ...choices];
+  }
 
   async function refresh() {
     status = await invoke<AppStatus>('app_status');
@@ -173,6 +193,29 @@
           </span>
         </div>
       </label>
+
+      <div class="flex flex-col gap-2">
+        <span>入力中の文字の種類を変えるキー</span>
+        {#each conversionShortcuts as { setting, label, choices }}
+          <label class="flex items-center gap-3">
+            <select
+              data-annotate="input-{setting}"
+              class="w-44 rounded border border-gray-300 bg-white px-2 py-1 font-mono dark:border-gray-600 dark:bg-gray-700"
+              bind:value={status.settings[setting]}
+              onchange={save}
+            >
+              {#each withCurrent(choices, status.settings[setting]) as shortcut}
+                <option value={shortcut}>{shortcut}</option>
+              {/each}
+              <option value="">使わない</option>
+            </select>
+            <span>{label}</span>
+          </label>
+        {/each}
+        <span class="text-xs text-gray-500 dark:text-gray-400">
+          かなの入力中は全体に、変換中は候補を選んでいる文節に効きます。アプリのメニューに同じキー (Cmd+O の「開く」など) があると、アプリのメニューが先に動いて、Kayoiji には届かないことがあります。その時は ctrl のキーを選んでください。一覧に無い組み合わせは settings.toml の katakana_shortcut、hiragana_shortcut、symbols_shortcut に書けます。
+        </span>
+      </div>
 
       <div class="flex flex-col gap-2">
         <label class="flex items-start gap-2">

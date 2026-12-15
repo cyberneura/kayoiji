@@ -69,6 +69,15 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
     }
 }
 
+/// 打鍵が、入力中の文字列の字種を変えるキー (`Settings::conversion_shortcuts`) なら、エンジンに渡すキー。
+/// 入力中でなければ `None`。Cmd+O などは、アプリのショートカットとして入力先に通す。
+pub fn conversion_key(press: KeyPress, mode: Mode, shortcuts: &[(Shortcut, Key)]) -> Option<Key> {
+    if !matches!(mode, Mode::Composing | Mode::Converting) {
+        return None;
+    }
+    shortcuts.iter().find(|(shortcut, _)| matches(press, shortcut)).map(|&(_, key)| key)
+}
+
 /// 打鍵が、設定したキーの組み合わせかどうか。
 pub fn matches(press: KeyPress, shortcut: &Shortcut) -> bool {
     let modifiers = press.command == shortcut.command
@@ -120,6 +129,27 @@ mod tests {
             ..character('E')
         };
         assert!(matches(press, &shortcut));
+    }
+
+    #[test]
+    fn conversion_shortcuts_work_only_while_typing() {
+        // Arrange
+        let shortcuts = kayoiji_core::settings::Settings::default().conversion_shortcuts().expect("valid");
+        let command = |c| KeyPress {
+            command: true,
+            ..character(c)
+        };
+        let key = |press, mode| conversion_key(press, mode, &shortcuts);
+
+        // Act / Assert
+        assert_eq!(key(command('i'), Mode::Composing), Some(Key::Katakana));
+        assert_eq!(key(command('u'), Mode::Converting), Some(Key::Hiragana));
+        assert_eq!(key(command('o'), Mode::Converting), Some(Key::Symbols));
+        assert_eq!(key(character('i'), Mode::Composing), None);
+        assert_eq!(key(command('v'), Mode::Composing), None);
+        for mode in [Mode::Direct, Mode::Emoji, Mode::Menu] {
+            assert_eq!(key(command('o'), mode), None);
+        }
     }
 
     #[test]

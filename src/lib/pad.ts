@@ -24,7 +24,9 @@ export type PadKey =
   | { type: 'henkan' }
   | { type: 'muhenkan' }
   | { type: 'force_english' }
-  | { type: 'katakana' };
+  | { type: 'katakana' }
+  | { type: 'hiragana' }
+  | { type: 'symbols' };
 
 /** エンジンの出力。`commit`、`preedit` の順に適用する。 */
 export interface PadOutput {
@@ -57,6 +59,18 @@ export function keyFromEvent(event: KeyInfo, mode: Mode): PadKey | null {
   // 「変換」「かな」と「無変換」「英数」。修飾キーより先に見て、どの状態でもエンジンに渡す。
   if (event.code === 'Convert' || event.code === 'Lang1') return { type: 'henkan' };
   if (event.code === 'NonConvert' || event.code === 'Lang2') return { type: 'muhenkan' };
+  // KayoijiPad には設定が無いので、入力メソッドの既定のキーだけを使う。
+  const typing = mode === 'composing' || mode === 'converting';
+  if (typing && event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
+    switch (event.key) {
+      case 'i':
+        return { type: 'katakana' };
+      case 'u':
+        return { type: 'hiragana' };
+      case 'o':
+        return { type: 'symbols' };
+    }
+  }
   if (event.metaKey || event.altKey) return null;
   if (event.ctrlKey) {
     switch (event.key) {

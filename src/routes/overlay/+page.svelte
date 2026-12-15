@@ -38,6 +38,7 @@
   let textpadKey = $state('');
   // 変換中に出す、字種を変えるキーの案内。使わない設定のキーは出さない。
   let conversionKeys = $state<string[]>([]);
+  let composingConversionKeys = $state<string[]>([]);
 
   // 設定は変わることがあるので、入力を始めるたびに読み直す。
   async function loadKeys() {
@@ -52,12 +53,26 @@
       ]
         .filter(([shortcut]) => shortcut !== '')
         .map(([shortcut, label]) => `${shortcutLabel(shortcut)} ${label}`);
+      composingConversionKeys = [
+        [hiragana_shortcut, 'ひらがな'],
+        [katakana_shortcut, 'カタカナ'],
+        [symbols_shortcut, '漢字以外']
+      ]
+        .filter(([shortcut]) => shortcut !== '')
+        .map(([shortcut, label]) => {
+          const key = [...new Set(shortcutLabel(shortcut).split('+'))]
+            .join('+')
+            .replace(/\bCmd\b/g, '⌘')
+            .replace(/\+[A-Z]$/, (letter) => letter.toLowerCase());
+          return `${key} ${label}`;
+        });
     } catch {
       textpadKey = '';
       conversionKeys = [];
+      composingConversionKeys = [];
     }
-    // 案内が増えて幅が変わる。表示中なら大きさを測り直す。
-    if (view.mode === 'composing') await fit();
+    // 案内が増えて大きさが変わるので、表示中なら測り直す。
+    if (view.mode === 'composing' || (view.mode === 'converting' && view.narrowing === null)) await fit();
   }
 
   function show(next: View) {
@@ -183,12 +198,21 @@
         {/each}
       </div>
     {:else}
-      <div class="flex items-center gap-2 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
-        <span>Space 変換</span>
-        <span>かな 文節の区切り</span>
-        <span>Enter 確定</span>
-        <span>Esc 取消</span>
-        {#if textpadKey}<span>{textpadKey} テキストパッド</span>{/if}
+      <div class="flex flex-col gap-1 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
+        <div class="flex items-center gap-2">
+          <span>Space 変換</span>
+          <span>かな 文節の区切り</span>
+          <span>Enter 確定</span>
+          <span>Esc 取消</span>
+          {#if textpadKey}<span>{textpadKey} テキストパッド</span>{/if}
+        </div>
+        {#if composingConversionKeys.length > 0}
+          <div class="flex items-center gap-2">
+            {#each composingConversionKeys as key}
+              <span>{key}</span>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
   {/if}

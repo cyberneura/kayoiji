@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KeyHint from '$lib/KeyHint.svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
   import { onMount, tick } from 'svelte';
@@ -107,7 +108,15 @@
       class="flex items-center justify-between gap-4 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
     >
       <span>{view.reading}</span>
-      <span>{view.narrowing !== null ? 'Enter 選択  Esc 戻る' : '/ 絞り込み  かな 打ち直す'}</span>
+      <span class="flex items-center gap-2">
+        {#if view.narrowing !== null}
+          <KeyHint key="Enter" label="選択" />
+          <KeyHint key="Esc" label="戻る" />
+        {:else}
+          <KeyHint key="/" label="絞り込み" />
+          <KeyHint key="かな" label="打ち直す" />
+        {/if}
+      </span>
       <span>{view.page + 1}/{Math.max(view.page_count, 1)}</span>
     </div>
   {:else if view.mode === 'menu'}
@@ -131,8 +140,8 @@
     <div
       class="flex items-center gap-2 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
     >
-      {#if view.candidates.length > 0}<span>Enter 確定</span>{/if}
-      <span>Esc 閉じる</span>
+      {#if view.candidates.length > 0}<KeyHint key="Enter" label="確定" />{/if}
+      <KeyHint key="Esc" label="閉じる" />
     </div>
   {:else if view.mode === 'emoji'}
     <EmojiGrid {view} />
@@ -149,8 +158,8 @@
         {/each}
       </div>
       <div class="flex items-center gap-2 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
-        <span>Space 変換し直す</span>
-        <span>Esc 戻る</span>
+        <KeyHint key="Space" label="変換し直す" />
+        <KeyHint key="Esc" label="戻る" />
       </div>
     {:else if view.live.length > 0}
       <!-- 文節の区切りを付けた入力は、案内の代わりに、ここまでの変換の結果を出す。 -->
@@ -162,11 +171,11 @@
       </div>
     {:else}
       <div class="flex items-center gap-2 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
-        <span>Space 変換</span>
-        <span>かな 文節の区切り</span>
-        <span>Enter 確定</span>
-        <span>Esc 取消</span>
-        {#if textpadKey}<span>{textpadKey} テキストパッド</span>{/if}
+        <KeyHint key="Space" label="変換" />
+        <KeyHint key="かな" label="文節の区切り" />
+        <KeyHint key="Enter" label="確定" />
+        <KeyHint key="Esc" label="取消" />
+        {#if textpadKey}<KeyHint key={textpadKey} label="テキストパッド" />{/if}
       </div>
     {/if}
   {/if}

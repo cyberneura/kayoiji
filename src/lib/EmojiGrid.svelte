@@ -1,4 +1,5 @@
 <script lang="ts">
+  import KeyHint from './KeyHint.svelte';
   import { visibleRows } from '$lib/emoji';
   import type { View } from '$lib/types';
 
@@ -48,10 +49,10 @@
     {/if}
     <div class="flex items-center gap-2 text-gray-500 dark:text-gray-400">
       <span class="min-w-0 flex-1 truncate">{emoji.name}</span>
-      <span>Shift+←→ 分類</span>
-      <span>Tab 肌の色</span>
-      <span>Enter 確定</span>
-      <span>Esc やめる</span>
+      <KeyHint key="Shift+←→" label="分類" />
+      <KeyHint key="Tab" label="肌の色" />
+      <KeyHint key="Enter" label="確定" />
+      <KeyHint key="Esc" label="やめる" />
     </div>
   </div>
 {/if}

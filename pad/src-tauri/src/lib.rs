@@ -52,6 +52,8 @@ enum PadKey {
     Muhenkan,
     ForceEnglish,
     Katakana,
+    Hiragana,
+    Symbols,
 }
 
 impl From<PadKey> for Key {
@@ -73,6 +75,8 @@ impl From<PadKey> for Key {
             PadKey::Muhenkan => Key::Muhenkan,
             PadKey::ForceEnglish => Key::ForceEnglish,
             PadKey::Katakana => Key::Katakana,
+            PadKey::Hiragana => Key::Hiragana,
+            PadKey::Symbols => Key::Symbols,
         }
     }
 }

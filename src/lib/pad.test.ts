@@ -41,6 +41,15 @@ describe('keyFromEvent', () => {
     expect(keyFromEvent(event('F10'), 'composing')).toEqual({ type: 'force_english' });
   });
 
+  it('maps the conversion shortcuts only while typing', () => {
+    const command = { metaKey: true };
+    expect(keyFromEvent(event('i', command), 'composing')).toEqual({ type: 'katakana' });
+    expect(keyFromEvent(event('u', command), 'converting')).toEqual({ type: 'hiragana' });
+    expect(keyFromEvent(event('o', command), 'converting')).toEqual({ type: 'symbols' });
+    expect(keyFromEvent(event('o', command), 'direct')).toBeNull();
+    expect(keyFromEvent(event('o', { metaKey: true, shiftKey: true }), 'converting')).toBeNull();
+  });
+
   it('leaves shortcuts and named keys to the text area', () => {
     expect(keyFromEvent(event('c', { metaKey: true }), 'composing')).toBeNull();
     expect(keyFromEvent(event('a', { altKey: true }), 'direct')).toBeNull();

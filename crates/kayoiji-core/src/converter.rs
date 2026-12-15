@@ -111,6 +111,15 @@ pub struct Conversion {
     pub cost: i32,
 }
 
+/// 取り消された入力の、言い直しの候補 (`Converter::corrections`)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Corrected {
+    pub surface: String,
+    /// この表記に変換した読み。打鍵の補正を反映している。
+    pub reading: String,
+    pub cost: i32,
+}
+
 /// 変換の前提。利用者が付けた区切りと、読みの直前にある語。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hints {
@@ -967,9 +976,9 @@ impl Converter {
     /// 取り消された入力の、言い直しの候補。打鍵の補正 (母音の打ちすぎ、余分な促音や英字) を、変換の時よりも
     /// 広く試す。変換の時は元の読みより確かに良い時しか補正しないが、ここでは利用者が元の変換を捨てている。
     /// コストの小さい順。`rejected` (利用者が見て捨てた変換) は返さない。
-    pub fn corrections(&self, raw: &str, rejected: &[String], limit: usize) -> Vec<Conversion> {
+    pub fn corrections(&self, raw: &str, rejected: &[String], limit: usize) -> Vec<Corrected> {
         let original = kana_reading(raw);
-        let mut found: Vec<Conversion> = Vec::new();
+        let mut found: Vec<Corrected> = Vec::new();
         let mut readings = vec![(original.clone(), 0)];
         readings.extend(typo::alternatives(raw, &original).into_iter().map(|alternative| (alternative.reading, alternative.cost)));
         for (reading, correction_cost) in readings {
@@ -979,8 +988,16 @@ impl Converter {
                     continue;
                 }
                 match found.iter_mut().find(|known| known.surface == conversion.surface) {
-                    Some(known) => known.cost = known.cost.min(cost),
-                    None => found.push(Conversion { surface: conversion.surface, cost }),
+                    Some(known) if cost < known.cost => {
+                        known.cost = cost;
+                        known.reading.clone_from(&reading);
+                    }
+                    Some(_) => {}
+                    None => found.push(Corrected {
+                        surface: conversion.surface,
+                        reading: reading.clone(),
+                        cost,
+                    }),
                 }
             }
         }
@@ -1078,15 +1095,8 @@ impl Converter {
         }
         push(&mut candidates, reading.to_string(), true);
         push(&mut candidates, to_katakana(reading), true);
-        if let Some(emoji) = &self.emoji {
-            let keywords: Vec<String> = std::iter::once(reading.to_string())
-                .chain(candidates.iter().take(EMOJI_KEYWORD_CANDIDATES).map(|candidate| candidate.surface.clone()))
-                .collect();
-            for keyword in keywords {
-                for text in emoji.lookup(&keyword) {
-                    push(&mut candidates, text.to_string(), true);
-                }
-            }
+        for text in self.emoji_for(reading, &candidates) {
+            push(&mut candidates, text, true);
         }
         for candidate in &supplements[leading_supplements..] {
             push(&mut candidates, candidate.surface.clone(), candidate.learnable);
@@ -1095,6 +1105,43 @@ impl Converter {
             reading: reading.to_string(),
             candidates,
         }
+    }
+
+    /// 読みと、候補の上位の表記をキーワードにした絵文字。
+    fn emoji_for(&self, reading: &str, candidates: &[Candidate]) -> Vec<String> {
+        let Some(emoji) = &self.emoji else {
+            return Vec::new();
+        };
+        std::iter::once(reading)
+            .chain(candidates.iter().take(EMOJI_KEYWORD_CANDIDATES).map(|candidate| candidate.surface.as_str()))
+            .flat_map(|keyword| emoji.lookup(keyword))
+            .map(|text| text.to_string())
+            .collect()
+    }
+
+    /// 1 つの文節の候補のうち、記号・絵文字・顔文字だけ。並びは `segment` と同じ。
+    ///
+    /// 覚えない候補にする。覚えると、記号を 1 度選んだだけで、その読みのふだんの変換の先頭が記号になる。
+    pub fn symbols(&self, reading: &str) -> Vec<Candidate> {
+        let candidates = self.segment(reading, None).candidates;
+        // 顔文字や丸付き数字は文字や数字を含むので、表記だけでは見分けられない。
+        let mut known: HashSet<String> = self.emoji_for(reading, &candidates).into_iter().collect();
+        known.extend(circled_number(reading).map(String::from));
+        if let Some(symbols) = &self.symbols {
+            if let Some(range) = symbols.lookup(reading) {
+                known.extend(symbols.entries(range).map(|entry| entry.surface.to_string()));
+            }
+        }
+        // 記号の辞書の表記は、漢字を含んでも残す (顔文字の「艸」、「々」)。
+        let symbolic = |surface: &str| !surface.chars().any(|c| is_kanji(c) || c.is_alphanumeric());
+        candidates
+            .into_iter()
+            .filter(|candidate| known.contains(&candidate.surface) || symbolic(&candidate.surface))
+            .map(|candidate| Candidate {
+                learnable: false,
+                ..candidate
+            })
+            .collect()
     }
 
     /// かな漢字変換では出ない候補。日付・時刻、丸付き数字と、読みに一致する記号・顔文字。
@@ -1188,6 +1235,7 @@ pub(crate) mod tests {
             ("まで", 2, 2, 1800, "まで"),
             ("と", 2, 2, 850, "と"),
             ("め", 1, 1, 4000, "目"),
+            ("やじるし", 1, 1, 5000, "→"),
             ("かね", 1, 1, 5300, "鐘"),
             ("みぎ", 1, 1, 3400, "右"),
             ("はめ", 1, 1, 3000, "羽目"),
@@ -1234,6 +1282,7 @@ pub(crate) mod tests {
             ("かお", "(^o^)"),
             ("かお", "(^^)"),
             ("1", "⚀"),
+            ("てれ", "(*´艸｀*)"),
         ]
         .into_iter()
         .enumerate()
@@ -1371,6 +1420,20 @@ pub(crate) mod tests {
         // Assert: 「日本語」の漢字を含む候補を残し、候補に無い漢字を後ろに足す。
         let surfaces: Vec<&str> = narrowed.iter().map(|c| c.surface.as_str()).collect();
         assert_eq!(surfaces, ["今日", "2026年11月25日", "11月25日", "日", "本", "語"]);
+    }
+
+    #[test]
+    fn symbols_keep_the_symbol_dictionary_even_with_kanji_and_drop_words() {
+        // Arrange
+        let converter = sample_converter();
+
+        // Act
+        let face = converter.symbols("てれ");
+        let rain = converter.symbols("あめ");
+
+        // Assert
+        assert_eq!(surfaces(&Segment { reading: String::new(), candidates: face }), ["(*´艸｀*)"]);
+        assert!(rain.is_empty());
     }
 
     #[test]

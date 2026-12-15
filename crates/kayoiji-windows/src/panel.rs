@@ -81,14 +81,18 @@ fn menu_panel(view: &View) -> Panel {
         .candidates
         .iter()
         .enumerate()
-        .map(|(index, item)| vec![cell(format!("{} {item}", index + 1), view.selected == Some(index))])
+        .map(|(index, item)| {
+            let note = if view.recall == Some(index) { "  かなに戻す" } else { "" };
+            vec![cell(format!("{} {item}{note}", index + 1), view.selected == Some(index))]
+        })
         .collect();
     if rows.is_empty() {
-        rows.push(vec![cell("取り消した入力はありません", false)]);
+        rows.push(vec![cell("取り消した入力も、確定した入力もありません", false)]);
     }
+    let enter = if view.selected.is_some() && view.selected == view.recall { "かなに戻す" } else { "確定" };
     Panel {
         rows,
-        footer: "Enter 確定  Esc 閉じる".to_string(),
+        footer: format!("Enter {enter}  Esc 閉じる"),
         grid: false,
     }
 }
@@ -168,6 +172,7 @@ mod tests {
             reading: String::new(),
             candidates: Vec::new(),
             selected: None,
+            recall: None,
             page: 0,
             page_count: 0,
             emoji: None,
@@ -267,6 +272,30 @@ mod tests {
     }
 
     #[test]
+    fn the_menu_item_that_goes_back_to_kana_is_noted() {
+        // Arrange
+        let menu = View {
+            candidates: vec!["今日は晴れ".to_string(), "にほんご".to_string()],
+            selected: Some(0),
+            recall: Some(1),
+            page_count: 1,
+            ..view(Mode::Menu)
+        };
+        let recalling = View {
+            selected: Some(1),
+            ..menu.clone()
+        };
+
+        // Act
+        let (first, second) = (panel(&menu), panel(&recalling));
+
+        // Assert: Enter の案内は、選んでいる項目に合わせる。
+        assert_eq!(texts(&first), [["1 今日は晴れ"], ["2 にほんご  かなに戻す"]]);
+        assert_eq!(first.footer, "Enter 確定  Esc 閉じる");
+        assert_eq!(second.footer, "Enter かなに戻す  Esc 閉じる");
+    }
+
+    #[test]
     fn an_empty_menu_says_there_is_nothing_to_restore() {
         // Arrange
         let view = view(Mode::Menu);
@@ -275,7 +304,7 @@ mod tests {
         let panel = panel(&view);
 
         // Assert
-        assert_eq!(texts(&panel), [["取り消した入力はありません"]]);
+        assert_eq!(texts(&panel), [["取り消した入力も、確定した入力もありません"]]);
         assert!(!panel.rows[0][0].selected);
         assert_eq!(panel.footer, "Enter 確定  Esc 閉じる");
     }

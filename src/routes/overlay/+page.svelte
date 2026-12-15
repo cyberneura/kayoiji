@@ -13,6 +13,7 @@
     reading: '',
     candidates: [],
     selected: null,
+    recall: null,
     page: 0,
     page_count: 0,
     emoji: null,
@@ -36,21 +37,47 @@
   }
 
   let textpadKey = $state('');
+  // 変換中に出す、字種を変えるキーの案内。使わない設定のキーは出さない。
+  let conversionKeys = $state<string[]>([]);
+  let composingConversionKeys = $state<string[]>([]);
 
   // 設定は変わることがあるので、入力を始めるたびに読み直す。
-  async function loadTextpadKey() {
+  async function loadKeys() {
     try {
       const status = await invoke<AppStatus>('app_status');
       textpadKey = shortcutLabel(status.settings.textpad_shortcut);
+      const { katakana_shortcut, hiragana_shortcut, symbols_shortcut } = status.settings;
+      conversionKeys = [
+        [katakana_shortcut, 'カナ'],
+        [hiragana_shortcut, 'かな'],
+        [symbols_shortcut, '記号']
+      ]
+        .filter(([shortcut]) => shortcut !== '')
+        .map(([shortcut, label]) => `${shortcutLabel(shortcut)} ${label}`);
+      composingConversionKeys = [
+        [hiragana_shortcut, 'ひらがな'],
+        [katakana_shortcut, 'カタカナ'],
+        [symbols_shortcut, '漢字以外']
+      ]
+        .filter(([shortcut]) => shortcut !== '')
+        .map(([shortcut, label]) => {
+          const key = [...new Set(shortcutLabel(shortcut).split('+'))]
+            .join('+')
+            .replace(/\bCmd\b/g, '⌘')
+            .replace(/\+[A-Z]$/, (letter) => letter.toLowerCase());
+          return `${key} ${label}`;
+        });
     } catch {
       textpadKey = '';
+      conversionKeys = [];
+      composingConversionKeys = [];
     }
-    // 案内が増えて幅が変わる。表示中なら大きさを測り直す。
-    if (view.mode === 'composing') await fit();
+    // 案内が増えて大きさが変わるので、表示中なら測り直す。
+    if (view.mode === 'composing' || (view.mode === 'converting' && view.narrowing === null)) await fit();
   }
 
   function show(next: View) {
-    if (next.mode === 'composing' && view.mode !== 'composing') loadTextpadKey();
+    if (next.mode === 'composing' && view.mode !== 'composing') loadKeys();
     view = next;
     // 隠した後に届く空の内容では、大きさを報告しない。次の打鍵で表示が求められた後に報告が届くと、
     // 案内だけのウインドウが一瞬出る。
@@ -117,11 +144,14 @@
           <KeyHint key="かな" label="打ち直す" />
         {/if}
       </span>
+      {#if view.narrowing === null && conversionKeys.length > 0}
+        <span data-annotate="conversion-keys">{conversionKeys.join('  ')}</span>
+      {/if}
       <span>{view.page + 1}/{Math.max(view.page_count, 1)}</span>
     </div>
   {:else if view.mode === 'menu'}
     <div class="border-b border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400">
-      かよいじメニュー: 取り消した入力の言い直し
+      かよいじメニュー
     </div>
     <ol data-annotate="kayoiji-menu-items" class="flex flex-col py-1">
       {#each view.candidates as candidate, index}
@@ -132,15 +162,22 @@
         >
           <span class="w-3 text-xs opacity-60">{index + 1}</span>
           <span>{candidate}</span>
+          {#if index === view.recall}
+            <span data-annotate="kayoiji-menu-recall" class="ml-auto pl-2 text-xs opacity-60">かなに戻す</span>
+          {/if}
         </li>
       {:else}
-        <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">取り消した入力はありません</li>
+        <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">
+          取り消した入力も、確定した入力もありません
+        </li>
       {/each}
     </ol>
     <div
       class="flex items-center gap-2 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
     >
-      {#if view.candidates.length > 0}<KeyHint key="Enter" label="確定" />{/if}
+      {#if view.candidates.length > 0}
+        <KeyHint key="Enter" label={view.selected === view.recall ? 'かなに戻す' : '確定'} />
+      {/if}
       <KeyHint key="Esc" label="閉じる" />
     </div>
   {:else if view.mode === 'emoji'}
@@ -170,12 +207,21 @@
         {/each}
       </div>
     {:else}
-      <div class="flex items-center gap-2 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
-        <KeyHint key="Space" label="変換" />
-        <KeyHint key="かな" label="文節の区切り" />
-        <KeyHint key="Enter" label="確定" />
-        <KeyHint key="Esc" label="取消" />
-        {#if textpadKey}<KeyHint key={textpadKey} label="テキストパッド" />{/if}
+      <div class="flex flex-col gap-1 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
+        <div class="flex items-center gap-2">
+          <KeyHint key="Space" label="変換" />
+          <KeyHint key="かな" label="文節の区切り" />
+          <KeyHint key="Enter" label="確定" />
+          <KeyHint key="Esc" label="取消" />
+          {#if textpadKey}<KeyHint key={textpadKey} label="テキストパッド" />{/if}
+        </div>
+        {#if composingConversionKeys.length > 0}
+          <div class="flex items-center gap-2">
+            {#each composingConversionKeys as key}
+              <span>{key}</span>
+            {/each}
+          </div>
+        {/if}
       </div>
     {/if}
   {/if}

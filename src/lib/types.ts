@@ -1,6 +1,6 @@
 /**
  * `emoji` は絵文字モード。`View.candidates` が一覧の絵文字、`View.emoji` がそのほかの内容。
- * `menu` はかよいじメニュー。`View.candidates` が項目 (取り消した入力の言い直しの候補)。
+ * `menu` はかよいじメニュー。`View.candidates` が項目 (取り消した入力の言い直しの候補と、最後に確定した入力のかな)。
  */
 export type Mode = 'direct' | 'composing' | 'converting' | 'emoji' | 'menu';
 
@@ -17,6 +17,8 @@ export interface View {
   reading: string;
   candidates: string[];
   selected: number | null;
+  /** かよいじメニューの `candidates` の中で、選ぶとかなの入力に戻る項目 (最後に確定した入力) の位置。 */
+  recall: number | null;
   page: number;
   page_count: number;
   emoji: EmojiView | null;
@@ -53,6 +55,12 @@ export interface Settings {
   leave_japanese_for_english: boolean;
   /** 入力中にテキストパッドを開くキー (`cmd+space` など)。 */
   textpad_shortcut: string;
+  /** 入力中にカタカナにするキー。空なら使わない。 */
+  katakana_shortcut: string;
+  /** 入力中にひらがなにするキー。空なら使わない。 */
+  hiragana_shortcut: string;
+  /** 入力中に、候補を記号・絵文字・顔文字だけにするキー。空なら使わない。 */
+  symbols_shortcut: string;
   /** 変換の先頭の候補を、言語モデルで選び直す。モデルは、利用者が別にダウンロードする。 */
   neural_conversion: boolean;
   /** ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。 */

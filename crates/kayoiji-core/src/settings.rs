@@ -4,7 +4,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use crate::engine::EngineConfig;
+use crate::engine::{EngineConfig, Key};
 use crate::shortcut::Shortcut;
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,12 @@ pub struct Settings {
     pub leave_japanese_for_english: bool,
     /// 入力中にテキストパッド (文章を書いてから入力先へ流し込むエディター) を開くキー。
     pub textpad_shortcut: String,
+    /// 入力中にカタカナにするキー。空なら使わない。
+    pub katakana_shortcut: String,
+    /// 入力中にひらがなにするキー。空なら使わない。
+    pub hiragana_shortcut: String,
+    /// 入力中に、候補を記号・絵文字・顔文字だけにするキー。空なら使わない。
+    pub symbols_shortcut: String,
     /// 変換の先頭の候補を、言語モデル (zenz) で選び直す。モデルは、利用者が別にダウンロードする。
     pub neural_conversion: bool,
     /// ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。
@@ -29,6 +35,9 @@ impl Default for Settings {
             pause_marks: true,
             leave_japanese_for_english: false,
             textpad_shortcut: "cmd+space".to_string(),
+            katakana_shortcut: "cmd+i".to_string(),
+            hiragana_shortcut: "cmd+u".to_string(),
+            symbols_shortcut: "cmd+o".to_string(),
             neural_conversion: false,
             secure_input_notice: true,
         }
@@ -63,11 +72,25 @@ impl Settings {
 
     pub fn validate(&self) -> Result<(), String> {
         self.textpad_shortcut()?;
+        self.conversion_shortcuts()?;
         Ok(())
     }
 
     pub fn textpad_shortcut(&self) -> Result<Shortcut, String> {
         self.textpad_shortcut.parse()
+    }
+
+    /// 入力中の文字列の字種を変えるキーと、エンジンに渡すキー。使わないものは含めない。
+    pub fn conversion_shortcuts(&self) -> Result<Vec<(Shortcut, Key)>, String> {
+        [
+            (&self.katakana_shortcut, Key::Katakana),
+            (&self.hiragana_shortcut, Key::Hiragana),
+            (&self.symbols_shortcut, Key::Symbols),
+        ]
+        .into_iter()
+        .filter(|(text, _)| !text.is_empty())
+        .map(|(text, key)| Ok((text.parse()?, key)))
+        .collect()
     }
 
     pub fn engine_config(&self) -> EngineConfig {
@@ -101,6 +124,9 @@ mod tests {
             pause_marks: false,
             leave_japanese_for_english: true,
             textpad_shortcut: "cmd+shift+e".to_string(),
+            katakana_shortcut: "ctrl+i".to_string(),
+            hiragana_shortcut: String::new(),
+            symbols_shortcut: "ctrl+o".to_string(),
             neural_conversion: true,
             secure_input_notice: false,
         };
@@ -147,12 +173,35 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_conversion_shortcut_is_not_used() {
+        // Arrange
+        let settings = Settings {
+            katakana_shortcut: "ctrl+i".to_string(),
+            hiragana_shortcut: String::new(),
+            ..Settings::default()
+        };
+
+        // Act
+        let shortcuts = settings.conversion_shortcuts().expect("valid");
+
+        // Assert
+        let expected = [("ctrl+i", Key::Katakana), ("cmd+o", Key::Symbols)];
+        assert_eq!(shortcuts, expected.map(|(text, key)| (text.parse().expect("valid"), key)));
+        assert!(settings.validate().is_ok());
+    }
+
+    #[test]
     fn an_unreadable_shortcut_is_rejected() {
         let unreadable_shortcut = Settings {
             textpad_shortcut: "e".to_string(),
             ..Settings::default()
         };
         assert!(unreadable_shortcut.validate().is_err());
+        let unreadable_conversion_shortcut = Settings {
+            symbols_shortcut: "o".to_string(),
+            ..Settings::default()
+        };
+        assert!(unreadable_conversion_shortcut.validate().is_err());
         assert!(Settings::default().validate().is_ok());
     }
 }

@@ -90,6 +90,10 @@ pub enum Key {
     /// 入力中の日本語を、打鍵したままの英字に戻す。
     ForceEnglish,
     Katakana,
+    /// ひらがなにする。
+    Hiragana,
+    /// 候補を、記号・絵文字・顔文字だけにする。
+    Symbols,
     /// カーソル移動やショートカットなど、入力位置が変わりうる操作。
     Other,
 }
@@ -295,6 +299,15 @@ fn marked_reading(raw: &str, marks: &[Mark]) -> String {
     pieces(raw, marks).into_iter().map(|(_, piece)| kana_reading(piece)).collect()
 }
 
+/// 読みから作る表記。`Words` のほかは、英単語として読まず、文節にも区切らない。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Words,
+    Katakana,
+    Hiragana,
+    Symbols,
+}
+
 /// 変換する読みと、その前提。
 struct Plan {
     reading: String,
@@ -402,7 +415,9 @@ impl Converting {
             }
             let group = &self.segments[group_start..=index];
             let merged = self.converted_ends.iter().any(|&converted| begin < converted && converted < end);
-            if group.len() > 1 || merged {
+            // 覚えない候補 (Cmd+O の記号など) を選んだ文節を含む範囲は、語としても覚えない。
+            let learnable = group.iter().all(|segment| segment.candidates[segment.selected].learnable);
+            if (group.len() > 1 || merged) && learnable {
                 groups.push((group, merged));
             }
             group_start = index + 1;
@@ -1154,7 +1169,9 @@ impl Engine {
                 self.emoji_search = None;
                 Step::pass()
             }
-            Key::Henkan | Key::Muhenkan | Key::ForceEnglish | Key::Katakana => Step::consume(),
+            Key::Henkan | Key::Muhenkan | Key::ForceEnglish | Key::Katakana | Key::Hiragana | Key::Symbols => {
+                Step::consume()
+            }
         };
         self.output(step)
     }
@@ -1254,9 +1271,19 @@ impl Engine {
                 Step::consume()
             }
             Key::Space if composing.raw.is_empty() => self.cancel_reentry(composing),
-            Key::Space => self.begin_conversion(composing, false),
-            Key::Katakana if composing.raw.is_empty() => self.cancel_reentry(composing),
-            Key::Katakana => self.begin_conversion(composing, true),
+            Key::Space => self.begin_conversion(composing, Form::Words),
+            Key::Katakana | Key::Hiragana | Key::Symbols if composing.raw.is_empty() => self.cancel_reentry(composing),
+            Key::Katakana => self.begin_conversion(composing, Form::Katakana),
+            Key::Hiragana => self.begin_conversion(composing, Form::Hiragana),
+            Key::Symbols => {
+                let reading = marked_reading(&composing.raw, &composing.marks);
+                if self.converter.symbols(&reading).is_empty() {
+                    composing.restored = restored;
+                    self.state = State::Composing(composing);
+                    return Step::consume();
+                }
+                self.begin_conversion(composing, Form::Symbols)
+            }
             Key::Enter => {
                 let text = composing.committed_text();
                 self.state = State::Idle;
@@ -1478,11 +1505,11 @@ impl Engine {
         }
     }
 
-    fn begin_conversion(&mut self, composing: Composing, katakana: bool) -> Step {
+    fn begin_conversion(&mut self, composing: Composing, form: Form) -> Step {
         if composing.reentry.is_some() {
-            return self.convert_reentry(composing, katakana);
+            return self.convert_reentry(composing, form);
         }
-        let plan = if katakana {
+        let plan = if form != Form::Words {
             Plan {
                 reading: marked_reading(&composing.raw, &composing.marks),
                 hints: Hints::default(),
@@ -1491,38 +1518,40 @@ impl Engine {
         } else {
             self.plan(&composing.raw, &composing.marks, true)
         };
-        let mut segments: Vec<ConvertingSegment> = if katakana {
-            // カタカナにする時は、文節に区切らずに全体を 1 つとして扱う。
+        let mut segments: Vec<ConvertingSegment> = if form != Form::Words {
+            // 字種を決めて変換する時は、文節に区切らずに全体を 1 つとして扱う。
             let mut segment = self.learned(self.converter.segment(&plan.reading, None));
-            select_katakana(&mut segment);
+            self.select_form(&mut segment, form);
             vec![segment]
         } else {
             let converted = self.converter.segments_with(&plan.reading, &plan.hints);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
         self.space_english(&mut segments, &plan.english, false);
-        let converted_ends = if katakana { Vec::new() } else { segment_ends(&segments) };
+        let converted_ends = if form != Form::Words { Vec::new() } else { segment_ends(&segments) };
         let mut converting = Converting {
             raw: composing.raw,
             marks: composing.marks,
             segments,
             focus: 0,
             converted_ends,
-            untouched: !katakana && plan.english.is_empty(),
+            untouched: form == Form::Words && plan.english.is_empty(),
             hints: plan.hints,
             english: plan.english,
             narrowing: None,
             preferred: false,
             rejected: composing.rejected,
         };
-        self.offer_emoji_search(&mut converting);
+        if form != Form::Symbols {
+            self.offer_emoji_search(&mut converting);
+        }
         self.state = State::Converting(converting);
         Step::consume()
     }
 
     /// 打ち直した文節と、その後ろの文節を変換し直す。前の文節は、選んだ表記のまま残して、変換の前提にする。
     /// 後ろの文節に付いていた区切りと英単語は、打ち直した文節の長さに合わせてずらして引き継ぐ。
-    fn convert_reentry(&mut self, composing: Composing, katakana: bool) -> Step {
+    fn convert_reentry(&mut self, composing: Composing, form: Form) -> Step {
         let reentry = composing.reentry.expect("re-entering a segment");
         let original = &reentry.original;
         let chars = |segments: &[ConvertingSegment]| -> usize {
@@ -1532,8 +1561,8 @@ impl Engine {
         let before_chars = chars(&before);
         let after_start = before_chars + original.segments[original.focus].reading.chars().count();
         let after: String = reentry.after().iter().map(|segment| segment.reading.as_str()).collect();
-        let mut plan = if katakana {
-            // カタカナにする文節は、英単語として読まない。
+        let mut plan = if form != Form::Words {
+            // 字種を決めて変換する文節は、英単語として読まない。
             Plan {
                 reading: marked_reading(&composing.raw, &composing.marks),
                 hints: Hints::default(),
@@ -1561,9 +1590,9 @@ impl Engine {
         plan.hints.left = before
             .last()
             .and_then(|segment| self.converter.right_id(&segment.reading, segment.surface()));
-        let mut tail: Vec<ConvertingSegment> = if katakana {
+        let mut tail: Vec<ConvertingSegment> = if form != Form::Words {
             let mut segment = self.learned(self.converter.segment(&plan.reading[..plan.reading.len() - after.len()], None));
-            select_katakana(&mut segment);
+            self.select_form(&mut segment, form);
             let rest = self.converter.segments_with(&after, &plan.hints.tail(typed));
             std::iter::once(segment).chain(rest.into_iter().map(|segment| self.learned(segment))).collect()
         } else {
@@ -1630,7 +1659,9 @@ impl Engine {
             rejected: reentry.original.rejected,
             raw,
         };
-        self.offer_emoji_search(&mut converting);
+        if form != Form::Symbols {
+            self.offer_emoji_search(&mut converting);
+        }
         self.state = State::Converting(converting);
         Step::consume()
     }
@@ -1798,6 +1829,23 @@ impl Engine {
         }
     }
 
+    /// 文節の候補から、`form` の表記を選ぶ。`Form::Symbols` では、ほかの候補を除く。記号が無ければ何も変えない。
+    fn select_form(&self, segment: &mut ConvertingSegment, form: Form) {
+        match form {
+            Form::Words => {}
+            Form::Katakana => select_surface(segment, to_katakana(&segment.reading)),
+            Form::Hiragana => select_surface(segment, segment.reading.clone()),
+            Form::Symbols => {
+                let symbols = self.converter.symbols(&segment.reading);
+                if !symbols.is_empty() {
+                    segment.candidates = symbols;
+                    segment.selected = 0;
+                    segment.emoji_search_at = None;
+                }
+            }
+        }
+    }
+
     /// 変換が「えもじ」の 1 文節だけなら、単語の「絵文字」の次に、絵文字モードに入る候補を置く。
     /// 文節がほかにもある時は置かない。絵文字は、確定した文字列の後ろにしか入れられない。
     fn offer_emoji_search(&self, converting: &mut Converting) {
@@ -1957,8 +2005,13 @@ impl Engine {
                 Step::consume()
             }
             Key::ForceEnglish => Step::commit(converting.raw),
-            Key::Katakana => {
-                select_katakana(converting.focused());
+            Key::Katakana | Key::Hiragana | Key::Symbols => {
+                let form = match key {
+                    Key::Katakana => Form::Katakana,
+                    Key::Hiragana => Form::Hiragana,
+                    _ => Form::Symbols,
+                };
+                self.select_form(converting.focused(), form);
                 self.state = State::Converting(converting);
                 Step::consume()
             }
@@ -2038,7 +2091,9 @@ impl Engine {
                 converting.finish_narrowing();
                 return self.handle_converting(converting, key, time_ms);
             }
-            Key::ForceEnglish | Key::Katakana => {
+            // 記号が無ければ、絞り込みも続ける。
+            Key::Symbols if self.converter.symbols(&converting.segments[converting.focus].reading).is_empty() => {}
+            Key::ForceEnglish | Key::Katakana | Key::Hiragana | Key::Symbols => {
                 converting.narrowing = None;
                 return self.handle_converting(converting, key, time_ms);
             }
@@ -2269,14 +2324,13 @@ fn segment_spans(segments: &[ConvertingSegment]) -> Vec<(usize, &str)> {
         .collect()
 }
 
-/// 文節の候補から、読みをカタカナにしたものを選ぶ。
-fn select_katakana(segment: &mut ConvertingSegment) {
-    let katakana = to_katakana(&segment.reading);
-    segment.selected = match segment.candidates.iter().position(|candidate| candidate.surface == katakana) {
+/// 文節の候補から `surface` を選ぶ。無ければ末尾に足す。
+fn select_surface(segment: &mut ConvertingSegment, surface: String) {
+    segment.selected = match segment.candidates.iter().position(|candidate| candidate.surface == surface) {
         Some(index) => index,
         None => {
             segment.candidates.push(Candidate {
-                surface: katakana,
+                surface,
                 learnable: true,
             });
             segment.candidates.len() - 1
@@ -3425,6 +3479,109 @@ pub(crate) mod tests {
 
         // Assert
         assert_eq!(simulator.text, "こーひー");
+    }
+
+    const NEKO_EMOJI: [&str; 3] = ["🐱", "🐈", "😺"];
+
+    #[test]
+    fn hiragana_key_selects_the_hiragana_of_the_focused_segment() {
+        assert_eq!(typed("tatoeba{hira}"), "たとえば");
+        assert_eq!(typed("kyouhahare {right}{hira}"), "今日ははれ");
+        assert_eq!(typed("kyouhahare {right}{kata}{hira}\n"), "今日ははれ");
+        assert_eq!(typed("kyou /nihongo{hira}"), "きょう");
+    }
+
+    #[test]
+    fn symbols_key_leaves_only_symbols_and_emoji() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("neko ");
+        assert!(simulator.engine.view().candidates.iter().any(|candidate| candidate == "ねこ"));
+
+        // Act
+        simulator.run("{sym}");
+
+        // Assert
+        let view = simulator.engine.view();
+        assert_eq!(view.candidates, NEKO_EMOJI);
+        assert_eq!(simulator.text, NEKO_EMOJI[0]);
+
+        // かなの入力中からも、同じ候補になる。
+        simulator.run("{esc}{sym}");
+        assert_eq!(simulator.engine.view().candidates, NEKO_EMOJI);
+    }
+
+    #[test]
+    fn symbols_key_changes_nothing_without_symbols() {
+        let mut simulator = simulator();
+        simulator.run("tatoeba{sym}");
+        assert_eq!(simulator.text, "たとえば");
+        assert_eq!(simulator.engine.view().mode, Mode::Composing);
+
+        simulator.run(" ");
+        let before = simulator.engine.view();
+        simulator.run("{sym}");
+        assert_eq!(simulator.engine.view(), before);
+    }
+
+    #[test]
+    fn a_symbol_chosen_with_the_symbols_key_does_not_lead_the_next_conversion() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("neko ");
+        let usual = simulator.text.clone();
+        simulator.run("{esc}{esc}");
+        simulator.clear();
+
+        // Act
+        simulator.run("neko{sym}\n");
+        assert_eq!(simulator.committed, NEKO_EMOJI[0]);
+        simulator.clear();
+        simulator.run("neko ");
+
+        // Assert
+        assert_eq!(simulator.text, usual);
+    }
+
+    #[test]
+    fn symbols_key_without_symbols_keeps_narrowing_and_a_brought_back_input() {
+        // Arrange
+        let mut narrowing = simulator();
+        narrowing.run("tatoeba /tato");
+        let mut brought_back = simulator();
+        brought_back.run("kyouhahare \n{henkan}{henkan}{enter}");
+
+        // Act
+        narrowing.run("{sym}");
+        brought_back.run("{sym}{esc}{henkan}{henkan}");
+
+        // Assert
+        assert_eq!(narrowing.engine.view().narrowing.as_deref(), Some("たと"));
+        // 戻しただけの入力は、記号のキーを押した後に取り消しても、言い直しにしない。
+        assert_eq!(brought_back.engine.view().candidates, ["きょうははれ"]);
+    }
+
+    #[test]
+    fn a_resegmented_span_with_a_symbol_is_not_learned_as_a_word() {
+        // Arrange: 「め」「やじるし」の 2 文節を、変換を始めた時は 1 文節だったことにする (区切り直した範囲になる)。
+        // 「→」は、テスト用の辞書では「やじるし」の語でもある。
+        let mut simulator = simulator();
+        simulator.run("meyajirushi {right}");
+        let regrouped = |simulator: &mut Simulator| {
+            let State::Converting(converting) = &mut simulator.engine.state else {
+                panic!("not converting");
+            };
+            converting.converted_ends = vec![5];
+            converting.regrouped()
+        };
+        assert_eq!(regrouped(&mut simulator).len(), 1, "the span is learned without the symbols key");
+
+        // Act
+        simulator.run("{sym}");
+
+        // Assert
+        assert_eq!(simulator.text, "目→");
+        assert!(regrouped(&mut simulator).is_empty());
     }
 
     #[test]

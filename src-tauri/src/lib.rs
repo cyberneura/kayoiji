@@ -15,6 +15,8 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
+#[cfg(target_os = "macos")]
+use kayoiji_core::engine::Key;
 use kayoiji_core::engine::Engine;
 use kayoiji_core::learning::Learning;
 use kayoiji_core::resources::open_engine;
@@ -158,6 +160,14 @@ pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
         .expect("settings lock")
         .textpad_shortcut()
         .ok()
+}
+
+/// 入力中の文字列の字種を変えるキー。
+#[cfg(target_os = "macos")]
+pub(crate) fn conversion_shortcuts(app: &AppHandle) -> Vec<(Shortcut, Key)> {
+    let state = app.state::<AppState>();
+    let settings = state.settings.lock().expect("settings lock");
+    settings.conversion_shortcuts().unwrap_or_default()
 }
 
 /// セキュア入力で日本語入力に切り替えられない間、画面に知らせる設定かどうか。

@@ -476,10 +476,13 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     // このコントローラーへ戻ってくることがある。
     let prepared = RUNTIME.with(|runtime| {
         let runtime = runtime.borrow();
-        let mut engine = runtime.as_ref()?.engine.lock().expect("engine lock");
+        let runtime = runtime.as_ref()?;
+        let shortcuts = crate::conversion_shortcuts(&runtime.app);
+        let mut engine = runtime.engine.lock().expect("engine lock");
         // この先には、エンジンに渡さずに戻る打鍵がある。どの打鍵でも、言語モデルの答えで変換を置き換えられる時間を終わらせる。
         engine.touch();
-        Some(translate(press, engine.view().mode))
+        let mode = engine.view().mode;
+        Some(keys::conversion_key(press, mode, &shortcuts).unwrap_or_else(|| translate(press, mode)))
     });
     let Some(key) = prepared else {
         return false;

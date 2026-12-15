@@ -55,6 +55,12 @@ export interface Settings {
   leave_japanese_for_english: boolean;
   /** 入力中にテキストパッドを開くキー (`cmd+space` など)。 */
   textpad_shortcut: string;
+  /** 入力中にカタカナにするキー。空なら使わない。 */
+  katakana_shortcut: string;
+  /** 入力中にひらがなにするキー。空なら使わない。 */
+  hiragana_shortcut: string;
+  /** 入力中に、候補を記号・絵文字・顔文字だけにするキー。空なら使わない。 */
+  symbols_shortcut: string;
   /** 変換の先頭の候補を、言語モデルで選び直す。モデルは、利用者が別にダウンロードする。 */
   neural_conversion: boolean;
   /** ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。 */

@@ -36,21 +36,32 @@
   }
 
   let textpadKey = $state('');
+  // 変換中に出す、字種を変えるキーの案内。使わない設定のキーは出さない。
+  let conversionKeys = $state<string[]>([]);
 
   // 設定は変わることがあるので、入力を始めるたびに読み直す。
-  async function loadTextpadKey() {
+  async function loadKeys() {
     try {
       const status = await invoke<AppStatus>('app_status');
       textpadKey = shortcutLabel(status.settings.textpad_shortcut);
+      const { katakana_shortcut, hiragana_shortcut, symbols_shortcut } = status.settings;
+      conversionKeys = [
+        [katakana_shortcut, 'カナ'],
+        [hiragana_shortcut, 'かな'],
+        [symbols_shortcut, '記号']
+      ]
+        .filter(([shortcut]) => shortcut !== '')
+        .map(([shortcut, label]) => `${shortcutLabel(shortcut)} ${label}`);
     } catch {
       textpadKey = '';
+      conversionKeys = [];
     }
     // 案内が増えて幅が変わる。表示中なら大きさを測り直す。
     if (view.mode === 'composing') await fit();
   }
 
   function show(next: View) {
-    if (next.mode === 'composing' && view.mode !== 'composing') loadTextpadKey();
+    if (next.mode === 'composing' && view.mode !== 'composing') loadKeys();
     view = next;
     // 隠した後に届く空の内容では、大きさを報告しない。次の打鍵で表示が求められた後に報告が届くと、
     // 案内だけのウインドウが一瞬出る。
@@ -109,6 +120,9 @@
     >
       <span>{view.reading}</span>
       <span>{view.narrowing !== null ? 'Enter 選択  Esc 戻る' : '/ 絞り込み  かな 打ち直す'}</span>
+      {#if view.narrowing === null && conversionKeys.length > 0}
+        <span data-annotate="conversion-keys">{conversionKeys.join('  ')}</span>
+      {/if}
       <span>{view.page + 1}/{Math.max(view.page_count, 1)}</span>
     </div>
   {:else if view.mode === 'menu'}

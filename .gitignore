@@ -6,7 +6,6 @@ node_modules
 /data/raw
 /data/build
 /src-tauri/gen/schemas
-/pad/src-tauri/gen/schemas
 /textpad/src-tauri/gen/schemas
 .env
 .env.*

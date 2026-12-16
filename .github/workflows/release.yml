@@ -2,7 +2,7 @@ name: Release
 
 # リリースするかは、main の src-tauri/tauri.conf.json の版で決まる。まだリリースしていない版 (しかも公開済みの
 # 最新より新しい版) が main に載るとリリースし、リリース済みの版のままなら、何度 push しても何もしない。
-# 版は PR の中で上げてマージする (Cargo.toml の workspace、package.json、src-tauri と pad の tauri.conf.json)。
+# 版は PR の中で上げてマージする (Cargo.toml の workspace、package.json、src-tauri の tauri.conf.json)。
 #
 # 実行するかを決めるのは差分ではなく「この版はリリース済みか」。squash、rebase、直接の push で差分は変わっても、
 # 結果は変わらない。パスのフィルターを付けないのも同じ理由で、思わぬ形で載った版の上げを見逃さないため。
@@ -105,15 +105,14 @@ jobs:
           # テキストパッドのチャットのエンジン (vendor/beckwell-ai-chat) は submodule
           submodules: true
 
-      # 版は 4 か所に書いてある。どれかを上げ忘れると、tauri.conf.json の版でリリースしたアプリの中に古い版が残る。
+      # 版は 3 か所に書いてある。どれかを上げ忘れると、tauri.conf.json の版でリリースしたアプリの中に古い版が残る。
       - name: Check that every version agrees
         run: |
           cargo_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           npm_version=$(node -p "require('./package.json').version")
           app_version=$(node -p "require('./src-tauri/tauri.conf.json').version")
-          pad_version=$(node -p "require('./pad/src-tauri/tauri.conf.json').version")
-          echo "Cargo.toml ${cargo_version}, package.json ${npm_version}, tauri.conf.json ${app_version}, pad ${pad_version}"
-          if [ "$cargo_version" != "$app_version" ] || [ "$npm_version" != "$app_version" ] || [ "$pad_version" != "$app_version" ]; then
+          echo "Cargo.toml ${cargo_version}, package.json ${npm_version}, tauri.conf.json ${app_version}"
+          if [ "$cargo_version" != "$app_version" ] || [ "$npm_version" != "$app_version" ]; then
             echo "::error::the versions do not agree"
             exit 1
           fi

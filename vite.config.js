@@ -30,7 +30,6 @@ export default defineConfig(async () => ({
       : undefined,
     watch: {
       // Rust のソース・ビルドの出力・辞書のデータが変わっても、画面を読み込み直さない。
-      // 読み込み直すと、KayoijiPad で入力している途中の状態が消える。
       ignored: ["**/src-tauri/**", "**/crates/**", "**/target/**", "**/data/**", "**/_issues/**", "**/build/**"],
     },
   },

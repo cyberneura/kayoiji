@@ -39,7 +39,7 @@
   let textpadKey = $state('');
   // 変換中に出す、字種を変えるキーの案内。使わない設定のキーは出さない。
   let conversionKeys = $state<string[]>([]);
-  let composingConversionKeys = $state<string[]>([]);
+  let composingConversionKeys = $state<{ key: string; label: string }[]>([]);
 
   // 設定は変わることがあるので、入力を始めるたびに読み直す。
   async function loadKeys() {
@@ -63,9 +63,8 @@
         .map(([shortcut, label]) => {
           const key = [...new Set(shortcutLabel(shortcut).split('+'))]
             .join('+')
-            .replace(/\bCmd\b/g, '⌘')
             .replace(/\+[A-Z]$/, (letter) => letter.toLowerCase());
-          return `${key} ${label}`;
+          return { key, label };
         });
     } catch {
       textpadKey = '';
@@ -217,8 +216,8 @@
         </div>
         {#if composingConversionKeys.length > 0}
           <div class="flex items-center gap-2">
-            {#each composingConversionKeys as key}
-              <span>{key}</span>
+            {#each composingConversionKeys as { key, label }}
+              <KeyHint {key} {label} />
             {/each}
           </div>
         {/if}

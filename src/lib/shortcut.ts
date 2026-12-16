@@ -1,6 +1,6 @@
 const NAMES: Record<string, string> = {
-  cmd: 'Cmd',
-  command: 'Cmd',
+  cmd: '⌘',
+  command: '⌘',
   shift: 'Shift',
   opt: 'Option',
   option: 'Option',
@@ -12,7 +12,7 @@ const NAMES: Record<string, string> = {
   enter: 'Enter'
 };
 
-/** 設定のキーの組み合わせ (`cmd+space`) を、案内に出す形 (`Cmd+Space`) にする。 */
+/** 設定のキーの組み合わせ (`cmd+space`) を、案内に出す形 (`⌘+Space`) にする。 */
 export function shortcutLabel(shortcut: string): string {
   return shortcut
     .split('+')

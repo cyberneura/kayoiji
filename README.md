@@ -542,29 +542,13 @@ Windows の入力方式 (TSF のテキストサービス) として動く。エ�
 `settings.toml`、`learning.json`。設定画面はまだ無いので、`settings.toml` を直接書く
 (`pause_marks = false` で、入力が止まった所を文節の区切りの手がかりにしない)。
 
-## KayoijiPad
-
-エンジンを、入力メソッドとして入れずに試すためのアプリ。テキストエリアとコピーボタンだけがある。
-
-```sh
-pnpm pad          # 開発モードで起動する
-pnpm pad:build    # target/release/bundle/macos/KayoijiPad.app を作る
-```
-
-- OS の入力ソースが英字の時は、テキストエリアの打鍵を内蔵のエンジンで処理する。未確定文字列は選択範囲として表示する
-  (変換中は、候補を選んでいる文節だけを選択する)
-- 入力モードは、コピーボタンの隣のボタンに出る (`あ` = 日本語入力 / `A` = 直接入力)。クリックでも切り替わる。
-  macOS で他の IME を入れていると、「英数」「かな」キーは OS の入力ソースの切り替えに使われるので、このボタンを使う
-- OS の入力メソッド (Kayoiji 本体を含む) が有効な時は、入力を OS に任せる。入力メソッドとして入れた Kayoiji の確認にも使える
-- 選んだ候補は、起動している間だけ覚える。入力メソッド本体の学習内容には書き込まない
-
 ## 開発
 
 必要なもの: Rust、Node.js、pnpm、Xcode のコマンドラインツール (`swift`)、CMake (言語モデルの補助プロセスが使う
 llama.cpp のビルドに使う)。
 
 入力メソッドは OS が起動するので、`pnpm tauri dev` では入力を試せない (設定画面と候補ウインドウの
-画面だけが動く)。入力メソッドとしての動作を試す時は `./scripts/install-macos.sh` で入れ直す。エンジンの動作は KayoijiPad と CLI で確認できる。
+画面だけが動く)。入力メソッドとしての動作を試す時は `./scripts/install-macos.sh` で入れ直す。エンジンの動作は CLI で確認できる。
 
 ```sh
 cargo test --workspace     # ユニットテスト
@@ -599,9 +583,8 @@ cargo run --release -p kayoiji-cli --features zenz -- zenz "はしをわたる" 
 | `installer/windows` | Windows 版のインストーラー (NSIS)。`scripts/build-windows-installer.sh` が作る |
 | `src-tauri` | Tauri アプリ。InputMethodKit との接続 (`imk.rs`)、候補ウインドウ、設定 |
 | `src-tauri/Info.plist` | 入力メソッドとして OS に認識させるための設定 |
-| `pad/src-tauri` | KayoijiPad。エンジンを試すためのテキストエリアのアプリ |
 | `textpad/src-tauri` | テキストパッドの補助アプリ。Kayoiji.app の `Contents/Helpers` に入れて配る。入力メソッドとは標準入出力で 1 行の JSON をやり取りする (`kayoiji-core` の `textpad.rs`)。チャットの AI を子プロセスとして起動して、出力を画面へ中継する (`agent.rs`) |
-| `src` | フロントエンド (SvelteKit)。候補ウインドウ、設定画面、KayoijiPad とテキストパッドの画面。テキストパッドのチャットは `src/lib/chat` |
+| `src` | フロントエンド (SvelteKit)。候補ウインドウ、設定画面、テキストパッドの画面。テキストパッドのチャットは `src/lib/chat` |
 | `scripts/fetch-data.sh` | 辞書の元データの取得 |
 | `scripts/install-macos.sh` | ビルドと、入力メソッドとしてのインストール |
 | `scripts/input-source.swift` | 入力ソースの登録と、有効にする処理 (インストールから呼ばれる) |

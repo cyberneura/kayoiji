@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/kayoiji-core", "crates/kayoiji-neural", "crates/kayoiji-zenz", "crates/kayoiji-cli", "crates/kayoiji-windows", "src-tauri", "pad/src-tauri", "textpad/src-tauri"]
+members = ["crates/kayoiji-core", "crates/kayoiji-neural", "crates/kayoiji-zenz", "crates/kayoiji-cli", "crates/kayoiji-windows", "src-tauri", "textpad/src-tauri"]
 
 [workspace.package]
-version = "0.20.3"
+version = "0.20.4"
 edition = "2021"
 license = "MIT"
 publish = false

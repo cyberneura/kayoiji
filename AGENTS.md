@@ -17,13 +17,11 @@ macOS の日本語入力メソッド。技術者・開発者が技術的な文�
   キーの読み替え (`keys.rs`) と候補ウインドウの内容 (`panel.rs`) はどの OS でもテストする
 - `src-tauri`: Tauri アプリ。`imk.rs` が InputMethodKit との接続、`overlay.rs` が候補ウインドウ、
   `secure_input.rs` がセキュア入力で日本語入力に切り替えられない間の知らせ
-- `pad/src-tauri`: KayoijiPad。エンジンを入力メソッドとして入れずに試すための、テキストエリアだけのアプリ
 - `textpad/src-tauri`: テキストパッドの補助アプリ。入力中に開くエディター (CodeMirror、`src/routes/textpad`) で、
   書いた文章を入力先へ流し込む。`Kayoiji.app/Contents/Helpers` に入れて配り (`tauri.conf.json` の
   `beforeBuildCommand` と `bundle.macOS.files`)、入力メソッドが常駐させる (`src-tauri/src/textpad.rs`)。
   エディターの横のチャットの AI (Claude Code、Codex、fm) を子プロセスとして起動し、出力を画面へ中継する (`agent.rs`)
-- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、KayoijiPad の `/pad`、テキストパッドの `/textpad`)。
-  KayoijiPad のテキストの編集は `src/lib/pad.ts` にあり、`pad.test.ts` でテストする。
+- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、テキストパッドの `/textpad`)。
   テキストパッドのチャットは `src/lib/chat` にある。会話の状態と AI のプロセスの管理は `chat.svelte.ts`、
   AI ごとの通信の解釈は共有のエンジン `vendor/beckwell-ai-chat` (git submodule、import は `$ai-chat/<名前>.ts`)。
   Kayoiji の側にあるのは、プロトコルの選択と Codex への Kayoiji 固有のオプション (`agents.ts`)、コードブロックの
@@ -39,7 +37,6 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
 pnpm check
-pnpm pad                     # KayoijiPad を開発モードで起動する
 ./scripts/install-macos.sh   # ビルドして /Library/Input Methods にインストールする (管理者のパスワードを聞く)。インストール済みなら置き換える (j-menu の「Install locally」)
 ```
 
@@ -119,7 +116,7 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   文節の区切りを付けた時の両方を確かめる
 - 技術的な文章で優先する語は `crates/kayoiji-core/data/technical-terms.tsv` に足す。辞書にある読みと表記の組だけが効く。
   足した語は、その読みのすべての文で先に出るようになるので、`TECHNICAL_TERM_BONUS` と合わせて上の 2 つで確かめる
-- エンジンの挙動は、まず KayoijiPad (`pnpm pad`) で確認する。OS の入力ソースが英字の時だけ内蔵のエンジンが動く
+- エンジンの挙動は、まず `kayoiji-cli type` (打鍵の列を実辞書で変換する) で確認する
 - 入力メソッドは OS が起動する。`pnpm tauri dev` では入力を試せないので、入力メソッドとしての確認は
   `./scripts/install-macos.sh` で入れ直して行う。入れ直すと利用者の入力環境が変わるので、
   利用者に断ってから行う
@@ -127,11 +124,8 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   入力メソッドへの問い合わせになり、メインスレッドが自分の返事を待って止まる。テキストパッドを別のプロセスにしたのはこのため
 - InputMethodKit のコールバックはメインスレッドで呼ばれる。入力先 (`client`) のメソッドを呼ぶ間は、
   `imk.rs` の `RUNTIME` を借用しない (入力先からの呼び出しが戻ってくることがある)
-- KayoijiPad を開発モードで起動している間は、Rust のソースを保存するたびにアプリが再起動する。
-  利用者が試している間は、Rust のソースを変えない
-- 学習 (`learning.json`) は、同じファイルに書くプロセスが複数ありうる (Windows では入力先のプロセスごと、macOS でも
-  入力メソッドと KayoijiPad)。保存はロック (`learning.json.lock`) を取ってから読み直し、そのプロセスの変更
-  (`learning.rs` の `Change`) を重ねて書く。変更の種類を足す時は、2 度適用しても結果が変わらないようにする
+- 学習 (`learning.json`) は、同じファイルに書くプロセスが複数ありうる (Windows では入力先のプロセスごと)。
+  保存はロック (`learning.json.lock`) を取ってから読み直し、そのプロセスの変更 (`learning.rs` の `Change`) を重ねて書く。変更の種類を足す時は、2 度適用しても結果が変わらないようにする
 - 入力メソッドが起動しないと、選んでも何も打てなくなる。起動を止めてよいのは辞書が開けない時だけで、
   利用者のファイル (`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
 - `scripts/install-macos.sh` の入れ替えの部分を変えたら、`scripts/test-install-macos.sh` で、失敗や中断の後に使える版が
@@ -175,7 +169,7 @@ pnpm pad                     # KayoijiPad を開発モードで起動する
   `release.yml` の `build-windows` が作って Release に添付する。Windows 版の依存のライセンスは `THIRD-PARTY-NOTICES-windows.txt`
   (`pnpm notices` が作る。直接の依存が載っていないと `kayoiji-windows` のテストが落ちる)
 - リリースは `.github/workflows/release.yml` が行う。main の版 (`Cargo.toml` の workspace、`package.json`、
-  `src-tauri/tauri.conf.json`、`pad/src-tauri/tauri.conf.json`。4 か所をそろえる) がまだリリースしていない版なら、
+  `src-tauri/tauri.conf.json`。3 か所をそろえる) がまだリリースしていない版なら、
   macOS 26 の runner で辞書と補助プロセスを作り、`Kayoiji.app` を Developer ID で署名・公証して zip を Release に添付する。
   Homebrew の Cask (`cyberneura/homebrew-tap` の `Casks/kayoiji.rb`) は、tap の側が 1 時間ごとに最新のリリースを読んで更新する
 - 配布物に入る依存 (Rust のクレート、WebView に入る npm のパッケージ) を足したり上げたりしたら、`pnpm notices` で

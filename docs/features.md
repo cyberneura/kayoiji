@@ -94,8 +94,10 @@ selection with it; you can turn this off, add pasted text, or add files. Code bl
 copy, insert at the cursor, or replace the whole text. Nothing in the editor changes on its own, and Cmd+Z undoes an
 insert.
 
-Claude Code and Codex are the CLIs you already installed and signed in to. They start in a sandbox that can read the
-backups but not change them. With Claude Code or Codex, the editor text goes to that service when you send a message.
+Claude Code and Codex are the CLIs you already installed and signed in to. With the default settings, Claude Code runs
+in a sandbox that can read the backups and the dropped files but not change them. Codex runs no commands by default, so
+it gets only the editor text and pasted text, not the backups or the dropped files. With Claude Code or Codex, the
+editor text goes to that service when you send a message.
 
 ## Pick a kanji by another reading
 

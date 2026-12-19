@@ -98,6 +98,8 @@ pnpm check
 - 打鍵の文字は、Shift を反映した `characters` から取る (`imk.rs` の `key_press`)。
   `charactersIgnoringModifiers` は、入力メソッドに届く時には Shift も無視した小文字になっている
 - メニューバーのアイコンは `scripts/make-menu-icon.swift` で作る
+- macOS のアプリアイコンは `scripts/build-macos-icon.sh` で作る (`make-icon.swift` が描き、app-icon-sizing スキルの
+  `macos-icon.swift` が icon.icns と Assets.car にする)。16pt と 32pt の @1x だけは余白を取らずに端まで描く
 - 字種を変えるキー (`Settings::conversion_shortcuts`) は、入力中と変換中だけエンジンに渡す (`src-tauri/src/keys.rs` の
   `conversion_key`)。AppKit のアプリは、未確定文字列があっても、メニューのキーを入力メソッドより先に処理する
   (`NSApplication` に合成した打鍵を送って確認)。メニューにある Cmd のキーは入力メソッドに届かないので、設定で Ctrl のキーも選べる

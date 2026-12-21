@@ -30,6 +30,11 @@ use overlay::Overlay;
 
 pub(crate) const SETTINGS_WINDOW: &str = "settings";
 const ABOUT_WINDOW: &str = "about";
+const LICENSES_WINDOW: &str = "licenses";
+/// 配布物に入る依存のライセンス。ビルドした版の内容を埋め込み、実行時にリポジトリのファイルを読まない。
+/// このアプリ (`src-tauri`) を配るのは macOS だけ。Windows 版は TSF の DLL で、画面を持たない
+/// (`THIRD-PARTY-NOTICES-windows.txt` はインストール先のフォルダーに置く)。
+const THIRD_PARTY_NOTICES: &str = include_str!("../../THIRD-PARTY-NOTICES.txt");
 /// 設定が変わったことを、開いている設定画面に知らせるイベント。
 const SETTINGS_EVENT: &str = "settings-changed";
 
@@ -103,6 +108,25 @@ fn app_status(app: AppHandle, state: State<'_, AppState>) -> AppStatus {
         warnings: state.startup_warnings.clone(),
         neural: state.neural.status(),
     }
+}
+
+#[tauri::command]
+fn third_party_notices() -> &'static str {
+    THIRD_PARTY_NOTICES
+}
+
+/// About の画面のボタンから開く。同期のコマンドの中でウインドウを作ると Windows で止まるので、async にしてある。
+/// 作るのはメインスレッドに回す。入力メニューの項目 (メインスレッド) と同時に押されても、既存のウインドウを探してから
+/// 作るまでが直列になり、同じラベルのウインドウが 2 つできない。
+#[tauri::command]
+async fn show_third_party_licenses(app: AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(error) = show_licenses_window(&handle) {
+            eprintln!("kayoiji: licenses window: {error}");
+        }
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// 言語モデルのダウンロードを始める。進み具合と結果は、設定画面に知らせる。
@@ -200,10 +224,23 @@ pub(crate) fn show_about_window(app: &AppHandle) -> tauri::Result<()> {
         Some(window) => window,
         None => WebviewWindowBuilder::new(app, ABOUT_WINDOW, WebviewUrl::App("about".into()))
             .title("About Kayoiji")
-            .inner_size(340.0, 200.0)
+            .inner_size(340.0, 240.0)
             .resizable(false)
             .minimizable(false)
             .maximizable(false)
+            .build()?,
+    };
+    window.show()?;
+    window.set_focus()
+}
+
+pub(crate) fn show_licenses_window(app: &AppHandle) -> tauri::Result<()> {
+    let window = match app.get_webview_window(LICENSES_WINDOW) {
+        Some(window) => window,
+        None => WebviewWindowBuilder::new(app, LICENSES_WINDOW, WebviewUrl::App("licenses".into()))
+            .title("Third-Party Licenses")
+            .inner_size(640.0, 560.0)
+            .minimizable(false)
             .build()?,
     };
     window.show()?;
@@ -273,6 +310,8 @@ pub fn run() {
             app_status,
             update_settings,
             download_neural_model,
+            third_party_notices,
+            show_third_party_licenses,
             #[cfg(target_os = "macos")]
             secure_input::secure_input_notice_ready,
             #[cfg(target_os = "macos")]

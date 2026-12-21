@@ -6,7 +6,8 @@
     "overlay",
     "notice",
     "settings",
-    "about"
+    "about",
+    "licenses"
   ],
   "permissions": [
     "core:default"

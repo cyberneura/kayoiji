@@ -8,6 +8,10 @@
 
   const builtAt = $derived(status ? builtLine(new Date(status.built_at * 1000), status.built_zone) : '');
 
+  async function showLicenses() {
+    await invoke('show_third_party_licenses');
+  }
+
   onMount(async () => {
     status = await invoke<AppStatus>('app_status');
   });
@@ -28,4 +32,12 @@
       <div class="text-gray-500 dark:text-gray-400">{builtAt}</div>
     </div>
   {/if}
+
+  <button
+    type="button"
+    class="rounded border border-gray-300 bg-white px-2 py-1 hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:hover:bg-gray-600"
+    onclick={showLicenses}
+  >
+    Third-Party Licenses
+  </button>
 </main>

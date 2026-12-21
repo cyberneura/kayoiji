@@ -526,6 +526,9 @@ pnpm helper                  # 言語モデルの補助プロセスを data/buil
 
 MIT ([LICENSE](LICENSE))。同梱する第三者のライブラリと辞書・絵文字のデータのライセンスは
 [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt) にある (アプリの `Contents/Resources` にも入っている)。
+アプリの中では、入力メニューの「Third-Party Licenses」か、About の画面の「Third-Party Licenses」ボタンで読める。
+Windows 版のものは [THIRD-PARTY-NOTICES-windows.txt](THIRD-PARTY-NOTICES-windows.txt) で、インストール先のフォルダーに
+`THIRD-PARTY-NOTICES.txt` として入る。
 データの出典は [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。
 
 ## Windows 版

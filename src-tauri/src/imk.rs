@@ -204,6 +204,11 @@ define_class!(
         fn show_about(&self, _sender: Option<&AnyObject>) {
             show_window(crate::show_about_window);
         }
+
+        #[unsafe(method(showLicenses:))]
+        fn show_licenses(&self, _sender: Option<&AnyObject>) {
+            show_window(crate::show_licenses_window);
+        }
     }
 );
 
@@ -218,6 +223,7 @@ fn input_menu() -> Option<Retained<NSMenu>> {
     let menu = NSMenu::new(mtm);
     menu.addItem(&menu_item(mtm, ns_string!("Kayoiji の設定…"), sel!(showPreferences:)));
     menu.addItem(&menu_item(mtm, ns_string!("About Kayoiji"), sel!(showAbout:)));
+    menu.addItem(&menu_item(mtm, ns_string!("Third-Party Licenses"), sel!(showLicenses:)));
     Some(menu)
 }
 

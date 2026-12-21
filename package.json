@@ -1,6 +1,6 @@
 {
   "name": "kayoiji",
-  "version": "0.20.5",
+  "version": "0.21.0",
   "description": "Japanese input method for macOS",
   "type": "module",
   "private": true,

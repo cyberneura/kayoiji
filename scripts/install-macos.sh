@@ -2,12 +2,25 @@
 # Kayoiji をビルドして、入力メソッドとしてインストールする。
 # 既にインストールしてあれば、新しい版に置き換えて動かし直す。
 #
+# ビルドは scripts/build-macos.sh が行い、Developer ID で署名して公証・staple する (公証の認証情報が要る)。
+# Cyberneura の証明書を持っていない時は --ad-hoc を付ける。アドホック署名のまま入れる。
+#
 # OS は、/Library/Input Methods にある入力メソッドだけを、セキュア入力の間も使える入力ソースとして扱う。
 # ユーザーごとの ~/Library/Input Methods に入れると、パスワード欄にフォーカスを残したアプリが裏にある間に入力欄から外され、
 # 「かな」を押しても打鍵が届かなくなる。管理者の権限が要るが、/Library/Input Methods に入れる。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
+
+build_option=()
+case "${1:-}" in
+  "") ;;
+  --ad-hoc) build_option=(--ad-hoc) ;;
+  *)
+    echo "Usage: ./scripts/install-macos.sh [--ad-hoc]" >&2
+    exit 2
+    ;;
+esac
 
 # 入れ替えを試す時は、KAYOIJI_INSTALL_ROOT にスクラッチのディレクトリを渡す (scripts/test-install-macos.sh)。
 # その下の Library と home/Library を、/Library と ~/Library の代わりに使う。
@@ -36,20 +49,7 @@ if [[ ! -e "$legacy" && -e "$legacy_backup" ]]; then
   mv "$legacy_backup" "$legacy"
 fi
 
-# 依存を足した変更を取り込んだだけでは node_modules が追いつかず、フロントエンドのビルドで止まる。
-pnpm install --frozen-lockfile
-
-for file in kayoiji.dict english.fst symbols.dict emoji.dict emoji.json; do
-  if [[ ! -s "data/build/$file" ]]; then
-    pnpm data
-    break
-  fi
-done
-
-# 言語モデルの補助プロセス。ソースより古いまま同梱しないように、毎回ビルドする。
-pnpm helper
-
-pnpm tauri build --bundles app
+bash scripts/build-macos.sh ${build_option[@]+"${build_option[@]}"}
 
 app="target/release/bundle/macos/Kayoiji.app"
 
@@ -88,6 +88,15 @@ as_owner ditto "$app" "$staging"
 if [[ ! -w "$install_dir" ]]; then
   # 管理者だけが書き換えられるようにする。
   as_owner chown -R root:wheel "$staging"
+fi
+# 公証した版は、置いたコピーの署名と staple を、今の版を退避する前に確かめる。コピーや chown で壊れていたら、今の版を残して止める。
+if [[ ${#build_option[@]} -eq 0 ]]; then
+  if ! { codesign --verify --deep --strict "$staging" && xcrun stapler validate -q "$staging" \
+      && spctl --assess --type execute "$staging"; }; then
+    as_owner rm -rf "$staging" || true
+    echo "置いた版の署名か公証を確かめられなかった。今の版はそのまま残っている。" >&2
+    exit 1
+  fi
 fi
 
 # 新しい版が使える状態になるまで、今の版を退避して残す。途中で失敗したら今の版に戻す。

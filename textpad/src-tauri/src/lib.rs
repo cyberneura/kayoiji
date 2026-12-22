@@ -3,6 +3,9 @@
 //! エディターの横のチャットの AI も、このプロセスが起動する (`agent`)。
 
 mod agent;
+#[cfg(target_os = "macos")]
+#[path = "../../../src-tauri/src/app_menu.rs"]
+mod app_menu;
 mod backups;
 
 use std::io::{self, BufRead, Write};
@@ -421,7 +424,10 @@ fn data_dir() -> Option<PathBuf> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu::without_quit);
+    builder
         .setup(|app| {
             // Dock にもアプリ切り替えにも出さない。
             #[cfg(target_os = "macos")]

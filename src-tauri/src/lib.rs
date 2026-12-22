@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod app_menu;
+#[cfg(target_os = "macos")]
 mod imk;
 #[cfg(target_os = "macos")]
 mod input_source;
@@ -304,7 +306,10 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(target_os = "macos")]
+    let builder = builder.menu(app_menu::without_quit);
+    builder
         .setup(setup)
         .invoke_handler(tauri::generate_handler![
             app_status,

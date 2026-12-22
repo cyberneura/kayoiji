@@ -1,6 +1,6 @@
 {
   "name": "kayoiji",
-  "version": "0.21.0",
+  "version": "0.22.0",
   "description": "Japanese input method for macOS",
   "type": "module",
   "private": true,
@@ -14,6 +14,7 @@
     "test": "vitest run",
     "helper": "bash scripts/build-helper.sh",
     "notices": "bash scripts/generate-third-party-notices.sh",
+    "local-deploy": "bash scripts/install-macos.sh",
     "textpad:build": "cd textpad && tauri build --bundles app"
   },
   "license": "MIT",

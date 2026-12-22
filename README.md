@@ -504,10 +504,16 @@ git submodule update --init # テキストパッドのチャットのエンジ�
 pnpm install
 pnpm data                    # 辞書の元データを取得して data/build に辞書を作る (初回だけ。約 125MB を取得する)
 pnpm helper                  # 言語モデルの補助プロセスを data/build にビルドする (インストールのスクリプトも行う)
-./scripts/install-macos.sh   # ビルドして /Library/Input Methods/Kayoiji.app に置き、OS に登録する (管理者のパスワードを聞く)
+pnpm local-deploy            # ビルド・署名・公証して /Library/Input Methods/Kayoiji.app に置き、OS に登録する (管理者のパスワードを聞く)
 ```
 
-[j-menu](https://github.com/cyberneura/j-menu) を使っているなら、`j` →「Install locally」で同じスクリプトが動く。
+`pnpm local-deploy` は `./scripts/install-macos.sh` を動かす。[j-menu](https://github.com/cyberneura/j-menu) を使っているなら、
+`j` →「Build and install locally」でも同じスクリプトが動く。
+
+ビルドした版は、`Developer ID Application: Cyberneura K.K.` で署名し、notarytool の Keychain のプロファイル
+`cyberneura-notary` (`NOTARY_PROFILE` で変える) の認証情報で公証して staple する。証明書かプロファイルが無ければ、
+ビルドの前に止まる。Cyberneura の証明書を持っていない時は、`./scripts/install-macos.sh --ad-hoc` で、アドホック署名のまま入れる。
+インストールせずにビルドと公証だけを行う時は `bash scripts/build-macos.sh` (できた版は `target/release/bundle/macos/Kayoiji.app`)。
 
 初回は「システム設定 → キーボード → 入力ソース → 編集 → +」で「日本語」を選び、Kayoiji を追加する。
 一覧に出ない時は、ログインし直す。
@@ -517,6 +523,7 @@ pnpm helper                  # 言語モデルの補助プロセスを data/buil
 前の版の内容が残ることがある。スクリプトがログインし直すように案内した時は、ログインし直してからもう一度実行する。
 
 - 辞書が無ければ `pnpm data` を先に実行する
+- 公証した版は、インストール先に置いたコピーの署名と staple を確かめてから入れ替える。確かめられなければ、今の版に手を付けずに止まる
 - 同梱する辞書でエンジンが開けない時は、インストール済みの版に手を付けずに止まる
 - 新しい版を OS に登録できるまで、今の版を退避して残す。登録に失敗したら、今の版に戻す
 - 動いている古い版を止める。次に入力する時に、OS が新しい版を起動する
@@ -597,12 +604,13 @@ cargo run --release -p kayoiji-cli --features zenz -- zenz "はしをわたる" 
 | `crates/kayoiji-cli` | 辞書のビルド、ターミナルからの動作確認、変換の評価 |
 | `crates/kayoiji-windows` | Windows 版。TSF のテキストサービスの DLL (`tsf`)、キーの読み替え (`keys.rs`)、候補ウインドウの内容 (`panel.rs`) |
 | `installer/windows` | Windows 版のインストーラー (NSIS)。`scripts/build-windows-installer.sh` が作る |
-| `src-tauri` | Tauri アプリ。InputMethodKit との接続 (`imk.rs`)、候補ウインドウ、設定 |
+| `src-tauri` | Tauri アプリ。InputMethodKit との接続 (`imk.rs`)、候補ウインドウ、設定、Quit の無いメニュー (`app_menu.rs`。テキストパッドも使う) |
 | `src-tauri/Info.plist` | 入力メソッドとして OS に認識させるための設定 |
 | `textpad/src-tauri` | テキストパッドの補助アプリ。Kayoiji.app の `Contents/Helpers` に入れて配る。入力メソッドとは標準入出力で 1 行の JSON をやり取りする (`kayoiji-core` の `textpad.rs`)。チャットの AI を子プロセスとして起動して、出力を画面へ中継する (`agent.rs`) |
 | `src` | フロントエンド (SvelteKit)。候補ウインドウ、設定画面、テキストパッドの画面。テキストパッドのチャットは `src/lib/chat` |
 | `scripts/fetch-data.sh` | 辞書の元データの取得 |
 | `scripts/install-macos.sh` | ビルドと、入力メソッドとしてのインストール |
+| `scripts/build-macos.sh` | Kayoiji.app のビルドと、Developer ID の署名・公証・staple (`notarize-app.sh`) |
 | `scripts/input-source.swift` | 入力ソースの登録と、有効にする処理 (インストールから呼ばれる) |
 | `.j-menu.yaml` | `j` のメニューに出す項目 |
 

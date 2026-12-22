@@ -37,7 +37,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 pnpm test                    # フロントエンドのユニットテスト (vitest)
 pnpm check
-./scripts/install-macos.sh   # ビルドして /Library/Input Methods にインストールする (管理者のパスワードを聞く)。インストール済みなら置き換える (j-menu の「Install locally」)
+pnpm local-deploy            # ./scripts/install-macos.sh。ビルド・署名・公証して /Library/Input Methods にインストールする (管理者のパスワードを聞く)。インストール済みなら置き換える (j-menu の「Build and install locally」)
+./scripts/install-macos.sh --ad-hoc   # Cyberneura の証明書が無い時。アドホック署名のまま入れる
+bash scripts/build-macos.sh  # インストールせずに、ビルド・署名・公証・staple だけを行う (--ad-hoc も付けられる)
 ```
 
 ## 開発の決まり
@@ -130,6 +132,14 @@ pnpm check
   保存はロック (`learning.json.lock`) を取ってから読み直し、そのプロセスの変更 (`learning.rs` の `Change`) を重ねて書く。変更の種類を足す時は、2 度適用しても結果が変わらないようにする
 - 入力メソッドが起動しないと、選んでも何も打てなくなる。起動を止めてよいのは辞書が開けない時だけで、
   利用者のファイル (`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
+- 入力メソッドとテキストパッドのメニューは、Tauri の既定のメニューから Quit を除いたもの (`src-tauri/src/app_menu.rs`。
+  テキストパッドは `#[path]` で同じファイルを読む)。どちらも利用者が終わらせるものではないので、⌘Q の確認も出さず、
+  ⌘Q では終わらないようにしてある。`PredefinedMenuItem::quit` や ⌘Q の項目を足さない。アプリ内の自動アップデート
+  (Check for Updates…) も持たない。`/Library/Input Methods` の置き換えには管理者の権限が要るので、更新は Homebrew とインストーラーに任せる
+- ローカルのインストール (`scripts/install-macos.sh`) は、ビルドを `scripts/build-macos.sh` に任せる。既定では
+  `Developer ID Application: Cyberneura K.K. (2YN5TLNQ9J)` で署名し、Keychain のプロファイル `cyberneura-notary`
+  (`NOTARY_PROFILE`) で公証して staple する (`scripts/notarize-app.sh`)。Tauri には公証させない (`APPLE_ID` などを unset する)。
+  証明書と公証の認証情報はビルドの前に確かめる。置いたコピーは、今の版を退避する前に `codesign`・`stapler validate`・`spctl` で確かめる
 - `scripts/install-macos.sh` の入れ替えの部分を変えたら、`scripts/test-install-macos.sh` で、失敗や中断の後に使える版が
   残ることを確かめる (`pnpm tauri build --bundles app` の後に実行する)。スクラッチのディレクトリと偽の道具で動かすので、
   入っている Kayoiji にも OS の入力ソースにも触らない。場面を足す時も、本物の `~/Library` や OS への登録に触らせない。

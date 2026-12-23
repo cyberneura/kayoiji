@@ -46,6 +46,7 @@ WebView で表示する。
 |---|---|
 | Kayoiji の設定… | 設定画面を開く |
 | About Kayoiji | バージョン番号とビルド日時を表示する |
+| Check for Updates | GitHub の最新安定版と比較し、Homebrew の更新コマンドまたは macOS 版のダウンロード先を表示する |
 
 ## 入力モード
 

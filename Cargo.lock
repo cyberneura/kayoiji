@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "kayoiji-core",
  "kayoiji-neural",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-cli"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "clap",
  "kayoiji-core",
@@ -2004,7 +2004,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-core"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "chrono",
  "fst",
@@ -2016,7 +2016,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-neural"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "kayoiji-core",
  "serde",
@@ -2025,7 +2025,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-textpad"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "kayoiji-core",
  "libc",
@@ -2040,7 +2040,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-windows"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "kayoiji-core",
  "toml 0.8.23",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "kayoiji-zenz"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "kayoiji-core",
  "kayoiji-neural",

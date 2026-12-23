@@ -12,6 +12,8 @@ mod overlay;
 mod secure_input;
 #[cfg(target_os = "macos")]
 mod textpad;
+#[cfg(target_os = "macos")]
+mod updates;
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -321,6 +323,8 @@ pub fn run() {
             secure_input::secure_input_notice_ready,
             #[cfg(target_os = "macos")]
             secure_input::secure_input_notice_drawn,
+            #[cfg(target_os = "macos")]
+            updates::update_status,
             overlay::current_view,
             overlay::overlay_resize
         ])

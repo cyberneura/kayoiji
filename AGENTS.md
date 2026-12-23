@@ -134,8 +134,8 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   利用者のファイル (`settings.toml`、`learning.json`) が読めない時は既定の内容で起動する
 - 入力メソッドとテキストパッドのメニューは、Tauri の既定のメニューから Quit を除いたもの (`src-tauri/src/app_menu.rs`。
   テキストパッドは `#[path]` で同じファイルを読む)。どちらも利用者が終わらせるものではないので、⌘Q の確認も出さず、
-  ⌘Q では終わらないようにしてある。`PredefinedMenuItem::quit` や ⌘Q の項目を足さない。アプリ内の自動アップデート
-  (Check for Updates…) も持たない。`/Library/Input Methods` の置き換えには管理者の権限が要るので、更新は Homebrew とインストーラーに任せる
+  ⌘Q では終わらないようにしてある。`PredefinedMenuItem::quit` や ⌘Q の項目を足さない。入力メニューの Check for Updates は、
+  GitHub の最新安定版との比較と更新方法の案内を行う。`/Library/Input Methods` の置き換えには管理者の権限が要るので、更新は Homebrew と利用者に任せる
 - ローカルのインストール (`scripts/install-macos.sh`) は、ビルドを `scripts/build-macos.sh` に任せる。既定では
   `Developer ID Application: Cyberneura K.K. (2YN5TLNQ9J)` で署名し、Keychain のプロファイル `cyberneura-notary`
   (`NOTARY_PROFILE`) で公証して staple する (`scripts/notarize-app.sh`)。Tauri には公証させない (`APPLE_ID` などを unset する)。

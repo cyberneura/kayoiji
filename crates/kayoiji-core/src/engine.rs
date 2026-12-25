@@ -759,7 +759,9 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(mut converter: Converter, learning: Learning, config: EngineConfig) -> Self {
-        for words in learning.phrases() {
+        // 登録した語を使うものは、登録した語を読んだ後で覚えさせる (`register`)。
+        let registered = converter.registered_checker();
+        for words in learning.usable_phrases(registered) {
             converter.learn_phrase(words);
         }
         Self {
@@ -2980,6 +2982,9 @@ pub(crate) mod tests {
         assert!(!simulator.engine.converter.convert("あめぬぬあめ", 1)[0].surface.contains("NU"));
         simulator.engine.register(crate::user_dictionary::parse("ぬぬ\tNU\t名詞\n").words);
         assert_eq!(simulator.engine.converter.phrase_surface_for_test("あめぬぬあめ"), Some("雨NU雨"));
+        // 登録を消してから起動し直しても、使わない。
+        let restarted = Engine::new(sample_converter(), simulator.engine.learning, EngineConfig::default());
+        assert_eq!(restarted.converter.phrase_surface_for_test("あめぬぬあめ"), None);
     }
 
     #[test]

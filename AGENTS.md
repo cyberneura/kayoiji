@@ -115,6 +115,11 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   テスト用の辞書と実辞書では、付属語の範囲が違う (実辞書は「路」のような接尾語も付属語)
 - 覚えた表記を忘れる操作 (`Key::Forget`、`Learning::forget_surface`) は、文節で選んだ表記と、その表記を作っている語の両方を消す。
   どの語を消すかは、変更を重ねる記録の側で決める (`Phrase::makes`)。候補の印 (`View::learned`) も同じ判定 (`Learning::remembers`) を使う
+- 登録した語 (`user_dictionary.rs`、`Converter::register`) は、学習とは別に持つ。文脈 ID は品詞から決める
+  (`Dictionary::registered_id`。辞書をビルドする時に `id.def` から取って、辞書に入れておく)。コストは覚えた語と同じ決め方
+  (`winning_cost`) で、初めて使う時に求める。起動の時に求めると、数千語を取り込んだ利用者の起動が遅れる。
+  ファイルは、入力を始める打鍵で更新時刻を見て読み直す。入力の途中では読み直さない (区切りや候補が途中で変わる)。
+  登録を消した語は、学習からも忘れる (`Learning::forget_words`)。残すと、消した後も候補に出続ける
 - キーの動作を変えたら、その動作を説明している 3 か所を合わせる。`README.md` のキー操作の表、
   設定画面の表 (`src/routes/settings`)、候補ウインドウの案内 (`src/routes/overlay`)
 - 変換器やそのコスト (`SOFT_BOUNDARY_COST` など) を変えたら、`kayoiji-cli evaluate` と `kayoiji-cli sentences` を実行して、

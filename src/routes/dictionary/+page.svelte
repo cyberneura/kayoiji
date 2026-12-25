@@ -1,8 +1,8 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
-  import { onMount } from 'svelte';
-  import { isSameWord, LISTED_WORDS, searchWords } from '$lib/dictionary';
+  import { onMount, tick } from 'svelte';
+  import { IMPORT_MAX_BYTES, isSameWord, LISTED_WORDS, searchWords } from '$lib/dictionary';
   import {
     PARTS_OF_SPEECH,
     type DictionaryImport,
@@ -28,6 +28,8 @@
   let problems = $state<DictionaryProblem[]>([]);
   let readingInput = $state<HTMLInputElement>();
   let fileInput = $state<HTMLInputElement>();
+  /** 語を変える操作の返事を待っている。待つ間に始めた編集を、終わった時に消さないように、欄を止める。 */
+  let busy = $state(false);
 
   const found = $derived(searchWords(words, query));
 
@@ -38,19 +40,24 @@
     problems = listing.problems;
   }
 
-  /** 語を変える操作を行って、一覧を読み直す。うまくいったら true。 */
+  /** 語を変える操作を行って、一覧を読み直す。操作がうまくいったら true。 */
   async function run(action: () => Promise<string>): Promise<boolean> {
+    if (busy) return false;
+    busy = true;
     error = '';
     message = '';
     removed = null;
     try {
-      const done = await action();
-      await refresh();
-      message = done;
+      message = await action();
+      // 変えた後で一覧だけ読めなくても、操作は済んでいる。
+      await refresh().catch((cause) => (error = `${message} 一覧は読み直せませんでした: ${cause}`));
       return true;
     } catch (cause) {
       error = String(cause);
       return false;
+    } finally {
+      busy = false;
+      await tick();
     }
   }
 
@@ -102,6 +109,7 @@
     if (!file) return;
     let skipped: DictionaryProblem[] = [];
     const done = await run(async () => {
+      if (file.size > IMPORT_MAX_BYTES) throw 'ファイルが大きすぎる';
       const result = await invoke<DictionaryImport>('dictionary_import', new Uint8Array(await file.arrayBuffer()));
       skipped = result.problems;
       const notes = [`${result.added} 語を取り込みました`];
@@ -123,13 +131,13 @@
   /** 開いた時の初めの状態にする。テキストパッドで選んでいた文字列があれば、表記の欄に入れる。 */
   async function open() {
     try {
+      error = '';
       const surface = await invoke<string>('dictionary_surface');
-      await refresh();
       if (surface.trim()) {
         clear();
         form.surface = surface.trim().replace(/\s+/g, ' ');
       }
-      error = '';
+      await refresh();
     } catch (cause) {
       error = String(cause);
     }
@@ -137,9 +145,9 @@
   }
 
   onMount(() => {
-    open();
     const listener = listen('dictionary-open', open);
-    listener.catch((cause) => (error = String(cause)));
+    // 開き直しの知らせを受けられるようになってから、開いた時の文字列を取り出す。
+    listener.then(open, (cause) => (error = String(cause)));
     return () => {
       listener.then((stop) => stop(), () => {});
     };
@@ -154,6 +162,7 @@
 <svelte:window onkeydown={keepComposing} />
 
 <main
+  inert={busy}
   class="flex h-screen flex-col gap-3 bg-gray-50 p-4 text-sm text-gray-900 dark:bg-gray-900 dark:text-gray-100"
   data-annotate="dictionary"
 >

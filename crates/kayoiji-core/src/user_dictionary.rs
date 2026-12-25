@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -203,7 +203,15 @@ fn read(path: &Path) -> io::Result<String> {
         // 名前付きパイプなどは、読むと書き手が現れるまで止まる。
         Ok(metadata) if !metadata.is_file() => Err(invalid("ファイルではない")),
         Ok(metadata) if metadata.len() > FILE_MAX_BYTES as u64 => Err(invalid("ファイルが大きすぎる")),
-        Ok(_) => decode(&fs::read(path)?),
+        Ok(_) => {
+            // 確かめてから読むまでの間に、大きくなることがある。
+            let mut bytes = Vec::new();
+            fs::File::open(path)?.take(FILE_MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > FILE_MAX_BYTES {
+                return Err(invalid("ファイルが大きすぎる"));
+            }
+            decode(&bytes)
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
     }
@@ -239,17 +247,20 @@ impl Watched {
 
     /// 前に読んだ時から変わっていれば読む。読めなかった時は、次も読んでみる。
     pub fn read_if_changed(&mut self) -> Option<io::Result<Parsed>> {
-        let stamp = fs::metadata(&self.path)
-            .ok()
-            .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())));
+        let stamp = self.current_stamp();
         if self.read_once && stamp == self.stamp {
             return None;
         }
-        // 読む前の状態を覚える。読んでいる間に書き換えられたら、次に読み直す。
         self.stamp = stamp;
         let loaded = load(&self.path);
-        self.read_once = loaded.is_ok();
+        // 読んでいる間に書き換えられたら、次に読み直す。
+        self.read_once = loaded.is_ok() && self.current_stamp() == stamp;
         Some(loaded)
+    }
+
+    fn current_stamp(&self) -> Option<(SystemTime, u64)> {
+        let metadata = fs::metadata(&self.path).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
     }
 }
 

@@ -691,11 +691,18 @@ impl Converter {
 
     /// `reading` を `surface` にした表記に使った、登録した語の `(読み, 表記)`。辞書にもある語は含めない。
     /// 登録を消しても、その表記は辞書から作れる。
-    pub fn registered_word(&self, reading: &str, surface: &str) -> Option<(String, String)> {
+    pub fn registered_words(&self, reading: &str, surface: &str) -> Vec<(String, String)> {
         self.registered_in(reading)
             .into_iter()
-            .find(|(_, word, written)| surface.contains(written) && self.entry(word, written).is_none())
+            .filter(|(_, word, written)| surface.contains(written) && self.entry(word, written).is_none())
             .map(|(_, word, written)| (word.to_string(), written.to_string()))
+            .collect()
+    }
+
+    /// 登録した短縮よみで、辞書には無い表記かどうか。
+    pub fn is_abbreviation(&self, reading: &str, surface: &str) -> bool {
+        self.registered(reading, surface).is_some_and(|word| word.pos == PartOfSpeech::Abbreviation)
+            && self.entry(reading, surface).is_none()
     }
 
     /// 登録した語のうち、`reading` のどこかに読みが現れるものの、現れる位置 (文字数) と読みと表記。

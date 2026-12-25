@@ -200,6 +200,11 @@ define_class!(
             show_window(crate::show_settings_window);
         }
 
+        #[unsafe(method(showDictionary:))]
+        fn show_dictionary(&self, _sender: Option<&AnyObject>) {
+            open_dictionary();
+        }
+
         #[unsafe(method(showAbout:))]
         fn show_about(&self, _sender: Option<&AnyObject>) {
             show_window(crate::show_about_window);
@@ -227,6 +232,7 @@ fn input_menu() -> Option<Retained<NSMenu>> {
     let mtm = MainThreadMarker::new()?;
     let menu = NSMenu::new(mtm);
     menu.addItem(&menu_item(mtm, ns_string!("Kayoiji の設定…"), sel!(showPreferences:)));
+    menu.addItem(&menu_item(mtm, ns_string!("単語登録…"), sel!(showDictionary:)));
     menu.addItem(&menu_item(mtm, ns_string!("About Kayoiji"), sel!(showAbout:)));
     menu.addItem(&menu_item(mtm, ns_string!("Check for Updates"), sel!(showUpdates:)));
     menu.addItem(&menu_item(mtm, ns_string!("Third-Party Licenses"), sel!(showLicenses:)));
@@ -245,6 +251,19 @@ fn show_window(show: fn(&AppHandle) -> tauri::Result<()>) {
     if let Err(error) = show(&app) {
         eprintln!("kayoiji: window: {error}");
     }
+}
+
+/// 単語登録のウインドウを開く。文字を打つ欄があるので、テキストパッドの補助アプリに開かせる。
+fn open_dictionary() {
+    let Some(app) = app_handle() else {
+        return;
+    };
+    let target_pid = NSWorkspace::sharedWorkspace().frontmostApplication().map(|app| app.processIdentifier());
+    crate::textpad::open(&app, textpad::Request::Dictionary { target_pid }, |result| {
+        if let Err(error) = result {
+            eprintln!("kayoiji: dictionary: {error}");
+        }
+    });
 }
 
 /// 入力メソッドのサーバーを起動する。入力メソッドのバンドルとして起動されていなければ `false` を返す。

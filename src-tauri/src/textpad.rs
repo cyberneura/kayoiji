@@ -10,6 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 use kayoiji_core::textpad::{decode, encode, Reply, Request};
+use kayoiji_core::user_dictionary::USER_DICTIONARY_FILE;
 use objc2_foundation::NSBundle;
 use tauri::{AppHandle, Manager};
 
@@ -40,7 +41,7 @@ type Done = Box<dyn FnOnce(io::Result<u64>) + Send>;
 
 static QUEUE: OnceLock<Sender<(Request, Done)>> = OnceLock::new();
 
-/// テキストパッドを開く。補助プロセスの起動と指示の書き込みは作業スレッドで行い、結果 (指示を受け取った
+/// テキストパッドか、単語登録のウインドウを開く。補助プロセスの起動と指示の書き込みは作業スレッドで行い、結果 (指示を受け取った
 /// 補助プロセスの世代) を `done` にメインスレッドで渡す。その世代が終わった時に `imk::textpad_stopped` が呼ばれる。
 /// 作業スレッドを 1 本にしているのは、続けて開いた時に指示が届く順番を入れ替えないため。
 pub fn open(app: &AppHandle, request: Request, done: impl FnOnce(io::Result<u64>) + Send + 'static) {
@@ -98,10 +99,12 @@ fn reap(mut stopped: Helper) {
 }
 
 fn spawn(app: &AppHandle) -> io::Result<Helper> {
-    let data_dir = app.path().app_data_dir().map_err(io::Error::other)?.join("textpad");
+    let user_dir = app.path().app_data_dir().map_err(io::Error::other)?;
     let mut child = Command::new(helper_path())
         .arg("--data-dir")
-        .arg(data_dir)
+        .arg(user_dir.join("textpad"))
+        .arg("--user-dictionary")
+        .arg(user_dir.join(USER_DICTIONARY_FILE))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;

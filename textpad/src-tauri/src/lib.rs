@@ -7,6 +7,7 @@ mod agent;
 #[path = "../../../src-tauri/src/app_menu.rs"]
 mod app_menu;
 mod backups;
+mod dictionary;
 
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use backups::{Backups, Entry};
 use kayoiji_core::textpad::{decode, encode, Anchor, Reply, Request};
+use kayoiji_core::user_dictionary::USER_DICTIONARY_FILE;
 use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
@@ -36,6 +38,8 @@ const GAP: f64 = 6.0;
 const READY_WAIT: Duration = Duration::from_millis(1500);
 /// 控えを置くディレクトリを渡す引数。入力メソッドが自分のデータのディレクトリの中を渡す。
 const DATA_DIR_ARGUMENT: &str = "--data-dir";
+/// 利用者が登録した語のファイルを渡す引数。
+const USER_DICTIONARY_ARGUMENT: &str = "--user-dictionary";
 
 struct Textpad {
     backups: Backups,
@@ -389,15 +393,26 @@ fn read_requests(app: AppHandle) {
         let Ok(line) = line else {
             break;
         };
-        let Some(Request::Open {
-            session,
-            seed,
-            anchor,
-            target_pid,
-        }) = decode(&line)
-        else {
-            eprintln!("kayoiji-textpad: unreadable request: {line}");
-            continue;
+        let (session, seed, anchor, target_pid) = match decode(&line) {
+            Some(Request::Open {
+                session,
+                seed,
+                anchor,
+                target_pid,
+            }) => (session, seed, anchor, target_pid),
+            Some(Request::Dictionary { target_pid }) => {
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Err(error) = dictionary::open(&handle, String::new(), target_pid) {
+                        eprintln!("kayoiji-textpad: {error}");
+                    }
+                });
+                continue;
+            }
+            None => {
+                eprintln!("kayoiji-textpad: unreadable request: {line}");
+                continue;
+            }
         };
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
@@ -413,10 +428,10 @@ fn read_requests(app: AppHandle) {
     app.exit(0);
 }
 
-fn data_dir() -> Option<PathBuf> {
+fn path_argument(name: &str) -> Option<PathBuf> {
     let mut arguments = std::env::args_os();
     while let Some(argument) = arguments.next() {
-        if argument == DATA_DIR_ARGUMENT {
+        if argument == name {
             return arguments.next().map(PathBuf::from);
         }
     }
@@ -432,10 +447,15 @@ pub fn run() {
             // Dock にもアプリ切り替えにも出さない。
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-            let dir = match data_dir() {
+            let dir = match path_argument(DATA_DIR_ARGUMENT) {
                 Some(dir) => dir,
                 None => app.path().app_data_dir()?,
             };
+            let user_dictionary = match path_argument(USER_DICTIONARY_ARGUMENT) {
+                Some(path) => path,
+                None => app.path().app_data_dir()?.join(USER_DICTIONARY_FILE),
+            };
+            app.manage(dictionary::Dictionary::new(user_dictionary));
             app.manage(agent::Agents::new(dir.clone()));
             app.manage(Textpad {
                 backups: Backups::new(dir),
@@ -462,6 +482,14 @@ pub fn run() {
             textpad_ready,
             textpad_chat,
             open_link,
+            dictionary::dictionary_open,
+            dictionary::dictionary_surface,
+            dictionary::dictionary_list,
+            dictionary::dictionary_add,
+            dictionary::dictionary_replace,
+            dictionary::dictionary_remove,
+            dictionary::dictionary_import,
+            dictionary::dictionary_export,
             agent::agent_reset,
             agent::agent_start,
             agent::agent_respond,

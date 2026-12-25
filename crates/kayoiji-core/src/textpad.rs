@@ -32,6 +32,8 @@ pub enum Request {
         anchor: Option<Anchor>,
         target_pid: Option<i32>,
     },
+    /// 単語登録のウインドウを開く。返事はしない。`target_pid` は閉じた時に前面に戻すアプリ。
+    Dictionary { target_pid: Option<i32> },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

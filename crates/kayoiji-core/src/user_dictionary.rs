@@ -169,11 +169,108 @@ pub fn parse(text: &str) -> Parsed {
     parsed
 }
 
+fn to_line(word: &UserWord) -> String {
+    format!("{}\t{}\t{}\t{}", word.reading, word.surface, word.pos.name(), word.comment)
+}
+
 pub fn to_tsv(words: &[UserWord]) -> String {
-    words
-        .iter()
-        .map(|word| format!("{}\t{}\t{}\t{}\n", word.reading, word.surface, word.pos.name(), word.comment))
-        .collect()
+    words.iter().map(|word| to_line(word) + "\n").collect()
+}
+
+/// 書き換えるために読んだファイル。変えない行は、読めない行やコメントの行も含めて、元の文字のまま書き戻す。
+#[derive(Debug, Clone, Default)]
+pub struct Document {
+    lines: Vec<(String, Option<UserWord>)>,
+}
+
+impl Document {
+    pub fn parse(text: &str) -> Self {
+        let lines = text.trim_start_matches('\u{feff}').lines();
+        Self {
+            lines: lines.map(|line| (line.to_string(), parse(line).words.pop())).collect(),
+        }
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Self::parse(&decode(&bytes)?)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        write_replacing(path, self.text().as_bytes())
+    }
+
+    pub fn text(&self) -> String {
+        self.lines.iter().map(|(line, _)| format!("{line}\n")).collect()
+    }
+
+    /// 読みと表記が同じ語は 1 つしか登録できない。
+    pub fn add(&mut self, word: UserWord) -> Result<(), String> {
+        let word = word.normalized()?;
+        if self.contains(&word) {
+            return Err(format!("もう登録してある: {} → {}", word.reading, word.surface));
+        }
+        self.lines.push((to_line(&word), Some(word)));
+        Ok(())
+    }
+
+    /// `original` と読みと表記が同じ語を、`word` に変える。
+    pub fn replace(&mut self, original: &UserWord, word: UserWord) -> Result<(), String> {
+        let word = word.normalized()?;
+        if !same(original, &word) && self.contains(&word) {
+            return Err(format!("もう登録してある: {} → {}", word.reading, word.surface));
+        }
+        let Some(index) = self.position(original) else {
+            return Err("ほかの所で消されている".to_string());
+        };
+        self.lines[index] = (to_line(&word), Some(word));
+        // 同じ語がもう 1 行あると、変える前の語が残る。
+        let mut position = 0;
+        self.lines.retain(|(_, known)| {
+            position += 1;
+            position - 1 == index || !known.as_ref().is_some_and(|known| same(known, original))
+        });
+        Ok(())
+    }
+
+    pub fn remove(&mut self, word: &UserWord) {
+        self.lines.retain(|(_, known)| !known.as_ref().is_some_and(|known| same(known, word)));
+    }
+
+    /// まだ登録していない語を足して、足した数を返す。
+    pub fn merge(&mut self, words: Vec<UserWord>) -> usize {
+        let mut known: HashSet<(String, String)> = self
+            .lines
+            .iter()
+            .filter_map(|(_, word)| word.as_ref())
+            .map(|word| (word.reading.clone(), word.surface.clone()))
+            .collect();
+        let count = self.lines.len();
+        for word in words {
+            if known.insert((word.reading.clone(), word.surface.clone())) {
+                self.lines.push((to_line(&word), Some(word)));
+            }
+        }
+        self.lines.len() - count
+    }
+
+    fn contains(&self, word: &UserWord) -> bool {
+        self.position(word).is_some()
+    }
+
+    fn position(&self, word: &UserWord) -> Option<usize> {
+        self.lines.iter().position(|(_, known)| known.as_ref().is_some_and(|known| same(known, word)))
+    }
+}
+
+fn same(a: &UserWord, b: &UserWord) -> bool {
+    a.reading == b.reading && a.surface == b.surface
 }
 
 /// UTF-8 か、BOM の付いた UTF-16 のファイルの中身を文字列にする。
@@ -194,13 +291,6 @@ pub fn load(path: &Path) -> io::Result<Parsed> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Parsed::default()),
         Err(error) => Err(error),
     }
-}
-
-pub fn save(path: &Path, words: &[UserWord]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    write_replacing(path, to_tsv(words).as_bytes())
 }
 
 /// 変わったら読み直すファイル。
@@ -311,11 +401,47 @@ mod tests {
         assert!(watched.read_if_changed().is_none());
 
         // Act
-        save(&path, &words).expect("saved");
+        let mut document = Document::default();
+        assert_eq!(document.merge(words.to_vec()), words.len());
+        document.save(&path).expect("saved");
 
         // Assert
         assert_eq!(watched.read_if_changed().expect("changed").expect("readable").words, words);
         assert!(watched.read_if_changed().is_none());
+    }
+
+    #[test]
+    fn editing_a_word_keeps_the_other_lines_as_they_are() {
+        // Arrange: コメント、読めない行、名前の違う品詞
+        let text = "# 会社の用語\nよつやなぎ\t四柳\t姓\t\n読めない行\nねこ\t猫\t名詞\nネコ\t猫\n";
+        let mut document = Document::parse(text);
+
+        // Act
+        document.replace(&word("ねこ", "猫", PartOfSpeech::Noun), word("ネコ", "Neko", PartOfSpeech::ProperNoun)).expect("replaced");
+        document.add(word("いぬ", "犬", PartOfSpeech::Noun)).expect("added");
+
+        // Assert: 同じ語の 2 行目も消える
+        assert_eq!(
+            document.text(),
+            "# 会社の用語\nよつやなぎ\t四柳\t姓\t\n読めない行\nねこ\tNeko\t固有名詞\t\nいぬ\t犬\t名詞\t\n"
+        );
+        document.remove(&word("よつやなぎ", "四柳", PartOfSpeech::Person));
+        assert!(!document.text().contains("四柳"));
+    }
+
+    #[test]
+    fn a_word_cannot_be_added_twice_or_replaced_after_it_was_removed() {
+        // Arrange
+        let mut document = Document::parse("ねこ\t猫\t名詞\nいぬ\t犬\t名詞\n");
+        let cat = word("ねこ", "猫", PartOfSpeech::Noun);
+        let dog = word("いぬ", "犬", PartOfSpeech::Noun);
+
+        // Act / Assert
+        assert!(document.add(cat.clone()).is_err());
+        assert!(document.replace(&dog, cat.clone()).is_err());
+        assert!(document.replace(&word("とり", "鳥", PartOfSpeech::Noun), cat.clone()).is_err());
+        assert!(document.add(word("", "空", PartOfSpeech::Noun)).is_err());
+        assert_eq!(document.merge(vec![cat, word("とり", "鳥", PartOfSpeech::Noun)]), 1);
     }
 
     #[test]

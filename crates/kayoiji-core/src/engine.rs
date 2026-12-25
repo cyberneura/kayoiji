@@ -3327,6 +3327,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_word_far_down_the_list_is_also_forgotten_when_removed() {
+        // Arrange: 語の並びを探す数より多い語を、同じ読みに登録する
+        let words: String = (0..40).map(|number| format!("ぬぬ\tnu{number}\t名詞\n")).collect();
+        let mut simulator = simulator_with_words(&words);
+        for (typed, reading, surface) in [("nunu", "ぬぬ", "nu39"), ("nunuwo", "ぬぬを", "nu39を")] {
+            simulator.engine.learn_conversion(reading, surface, true);
+            assert_eq!(simulator.engine.usable_conversions(reading), [surface], "{typed}");
+        }
+
+        // Act
+        simulator.engine.register(Vec::new());
+
+        // Assert
+        assert!(simulator.engine.usable_conversions("ぬぬ").is_empty());
+        assert!(simulator.engine.usable_conversions("ぬぬを").is_empty());
+    }
+
+    #[test]
     fn a_registered_word_comes_before_a_default_that_was_only_entered() {
         // Arrange: 登録する前に、出たままの「雨」と、選び直した「教」を確定しておく
         let mut simulator = simulator();

@@ -19,6 +19,7 @@ use kayoiji_core::engine::{Engine, InputMode, Key, Output};
 use kayoiji_core::learning::Learning;
 use kayoiji_core::resources::open_engine;
 use kayoiji_core::settings::Settings;
+use kayoiji_core::user_dictionary::USER_DICTIONARY_FILE;
 use windows::Win32::Foundation::{LPARAM, MAX_PATH, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::System::Variant::VARIANT;
@@ -158,7 +159,11 @@ fn open() -> Option<Engine> {
         Some(user) => Learning::load_or_set_aside(&user.join("learning.json")).0,
         None => Learning::in_memory(),
     };
-    open_engine(&data_dir()?, learning, settings.engine_config()).ok()
+    let mut engine = open_engine(&data_dir()?, learning, settings.engine_config()).ok()?;
+    if let Some(user) = &user {
+        engine.watch_user_dictionary(user.join(USER_DICTIONARY_FILE));
+    }
+    Some(engine)
 }
 
 /// 押されたキーを、今のキーボード配列の文字と修飾キーと合わせて読む。

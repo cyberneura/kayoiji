@@ -7,7 +7,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{Local, NaiveDateTime};
 
@@ -18,6 +18,8 @@ use crate::english::EnglishLexicon;
 use crate::kana::{is_kana, to_katakana};
 use crate::romaji::{kana_reading, RomajiTable};
 use crate::typo;
+use crate::learning::is_made_of;
+use crate::user_dictionary::{PartOfSpeech, UserWord};
 
 /// 文頭・文末の文脈 ID (Mozc の `BOS/EOS`)。
 const BOUNDARY_ID: u16 = 0;
@@ -68,6 +70,8 @@ const EMOJI_KEYWORD_CANDIDATES: usize = 5;
 const PHRASE_COST: i32 = 3000;
 /// 覚えた語を、同じ読みの辞書だけの変換よりどれだけ優先するか。
 const PHRASE_MARGIN: i32 = 500;
+/// 同じ読みに登録した語を、登録した順に並べるためのコストの差。
+const REGISTERED_STEP: i32 = 50;
 /// 表記から辞書の語の並びを求める時に調べる経路の数。
 const WORD_PATHS: usize = 32;
 /// 絞り込みの読みで漢字を集める時に使う、読みに一致する単語の数と、読み全体を変換した結果の数。
@@ -103,6 +107,17 @@ struct Phrase {
     lid: u16,
     rid: u16,
     cost: i32,
+}
+
+/// 利用者が登録した語 (`user_dictionary`)。
+struct Registered {
+    surface: String,
+    pos: PartOfSpeech,
+    id: u16,
+    /// 同じ読みに登録した語の中での順番。
+    order: usize,
+    /// 辞書だけの変換と比べて決めるので、初めて使う時に求める。数千語を取り込んだ時に、起動を待たせない。
+    cost: OnceLock<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +184,8 @@ enum Surface {
     Literal,
     /// 利用者が覚えさせた語。表記は読みから引く。
     Phrase,
+    /// 利用者が登録した語。同じ読みの中での順番。
+    Registered(usize),
 }
 
 struct Node {
@@ -184,7 +201,7 @@ struct Node {
 
 struct Lattice<'a> {
     dictionary: &'a Dictionary,
-    /// 利用者が覚えさせた語。変換に使わない時は `None`。
+    /// 利用者が覚えさせた語と登録した語。変換に使わない時は `None`。
     phrases: Option<&'a Phrases>,
     reading: &'a str,
     /// 各文字のバイト位置。末尾に読み全体の長さを持つ。
@@ -310,6 +327,32 @@ impl<'a> Lattice<'a> {
                         best: i32::MAX,
                     });
                 }
+                let limit = (position + phrases.registered.longest).min(length);
+                let kana_end = (position..limit).find(|&index| !is_kana(chars[index])).unwrap_or(limit);
+                for end in position + 1..=kana_end {
+                    let matched = &reading[start_offset..offsets[end]];
+                    let Some(words) = phrases.registered.words.get(matched) else {
+                        continue;
+                    };
+                    if Hints::crosses(&hints.hard, position, end) > 0 {
+                        continue;
+                    }
+                    let crossing = Hints::crosses(&hints.soft, position, end) as i32 * SOFT_BOUNDARY_COST;
+                    for (order, word) in words.iter().enumerate() {
+                        if word.pos == PartOfSpeech::Abbreviation && (position > 0 || end < length) {
+                            continue;
+                        }
+                        begins_at[position].push(Node {
+                            begin: position,
+                            end,
+                            lid: word.id,
+                            rid: word.id,
+                            cost: word.cost(dictionary, technical, matched) + crossing,
+                            surface: Surface::Registered(order),
+                            best: i32::MAX,
+                        });
+                    }
+                }
             }
             position += 1;
         }
@@ -380,6 +423,10 @@ impl<'a> Lattice<'a> {
                 let phrases = self.phrases.expect("a phrase node exists only with phrases");
                 &phrases.words[self.node_reading(node)].surface
             }
+            Surface::Registered(order) => {
+                let phrases = self.phrases.expect("a registered node exists only with phrases");
+                &phrases.registered.words[self.node_reading(node)][order].surface
+            }
         }
     }
 
@@ -389,7 +436,7 @@ impl<'a> Lattice<'a> {
             Surface::Entry(_) => self.dictionary.is_function(node.lid),
             // 記号や英数字は、前の文節に付ける。辞書に無いかなは、独立した文節にする。
             Surface::Literal => !self.node_reading(node).chars().all(is_kana),
-            Surface::Phrase => false,
+            Surface::Phrase | Surface::Registered(_) => false,
         }
     }
 
@@ -508,13 +555,59 @@ impl Node {
     }
 }
 
-/// 利用者が覚えさせた語。読みから引く。
+/// 辞書だけで変換した時の最良の経路に、文頭・文末への連接を含めて勝つ、語のコスト。
+fn winning_cost(dictionary: &Dictionary, technical: &HashSet<u32>, reading: &str, lid: u16, rid: u16) -> i32 {
+    let lattice = Lattice::build(dictionary, technical, None, reading, false);
+    let rival = lattice.nbest(1).into_iter().next();
+    let ends_with_particle = rival.as_ref().is_some_and(|(_, path)| {
+        path.last().is_some_and(|&index| {
+            let node = &lattice.nodes[index];
+            lattice.is_function(node) && lattice.surface(node) == lattice.node_reading(node)
+        })
+    });
+    let connections = dictionary.connection_cost(BOUNDARY_ID, lid) + dictionary.connection_cost(rid, BOUNDARY_ID);
+    let winning = rival
+        .map_or(i32::MAX, |(cost, _)| cost)
+        .saturating_sub(connections)
+        .saturating_sub(PHRASE_MARGIN);
+    // かな 1 文字の読みは、助詞でなくても、ほかの語の一部として多くの文に現れる。
+    if ends_with_particle || reading.chars().count() == 1 {
+        winning
+    } else {
+        winning.min(PHRASE_COST)
+    }
+}
+
+impl Registered {
+    fn cost(&self, dictionary: &Dictionary, technical: &HashSet<u32>, reading: &str) -> i32 {
+        *self.cost.get_or_init(|| {
+            winning_cost(dictionary, technical, reading, self.id, self.id) + self.order as i32 * REGISTERED_STEP
+        })
+    }
+}
+
+/// 利用者が覚えさせた語と登録した語。読みから引く。
 #[derive(Default)]
 struct Phrases {
     words: HashMap<String, Phrase>,
     /// 覚えた語の読みの長さの上限 (文字数)。ラティスの各位置で、この長さまでの読みを引く。
     /// 語を忘れても縮めない。
     longest: usize,
+    registered: Arc<RegisteredWords>,
+}
+
+/// 利用者が登録した語。読みから引く。
+#[derive(Default)]
+struct RegisteredWords {
+    words: HashMap<String, Vec<Registered>>,
+    /// 読みの長さの上限 (文字数)。
+    longest: usize,
+}
+
+impl Phrases {
+    fn contains(&self, reading: &str) -> bool {
+        self.words.contains_key(reading) || self.registered.words.contains_key(reading)
+    }
 }
 
 pub struct Converter {
@@ -558,26 +651,7 @@ impl Converter {
         let (lid, rid) = (first.lid, last.rid);
         let reading: String = words.iter().map(|(reading, _)| reading.as_str()).collect();
         let surface: String = words.iter().map(|(_, surface)| surface.as_str()).collect();
-        // 辞書だけで変換した時の最良の経路に、文頭・文末への連接を含めて勝つコストにする。
-        let lattice = Lattice::build(&self.dictionary, &self.technical, None, &reading, false);
-        let rival = lattice.nbest(1).into_iter().next();
-        let rival_ends_with_particle = rival.as_ref().is_some_and(|(_, path)| {
-            path.last().is_some_and(|&index| {
-                let node = &lattice.nodes[index];
-                lattice.is_function(node) && lattice.surface(node) == lattice.node_reading(node)
-            })
-        });
-        let connections = self.dictionary.connection_cost(BOUNDARY_ID, lid)
-            + self.dictionary.connection_cost(rid, BOUNDARY_ID);
-        let winning = rival
-            .map_or(i32::MAX, |(cost, _)| cost)
-            .saturating_sub(connections)
-            .saturating_sub(PHRASE_MARGIN);
-        let cost = if rival_ends_with_particle {
-            winning
-        } else {
-            winning.min(PHRASE_COST)
-        };
+        let cost = winning_cost(&self.dictionary, &self.technical, &reading, lid, rid);
         self.phrases.longest = self.phrases.longest.max(reading.chars().count());
         self.phrases.words.insert(
             reading,
@@ -591,8 +665,93 @@ impl Converter {
         true
     }
 
+    /// 利用者が登録した語を差し替える。短い読みの語も、同じ読みの辞書の語と並ぶ。
+    pub fn register(&mut self, words: &[UserWord]) {
+        let mut registered = RegisteredWords::default();
+        for word in words {
+            let same = registered.words.entry(word.reading.clone()).or_default();
+            same.push(Registered {
+                surface: word.surface.clone(),
+                pos: word.pos,
+                id: self.dictionary.registered_id(word.pos),
+                order: same.len(),
+                cost: OnceLock::new(),
+            });
+            registered.longest = registered.longest.max(word.reading.chars().count());
+        }
+        self.phrases.registered = Arc::new(registered);
+    }
+
+    /// `is_registered` と同じ判定。変換器を変えている間も使える。
+    pub fn registered_checker(&self) -> impl Fn(&str, &str) -> bool + use<> {
+        let registered = Arc::clone(&self.phrases.registered);
+        move |reading, surface| {
+            registered.words.get(reading).is_some_and(|words| words.iter().any(|word| word.surface == surface))
+        }
+    }
+
+    pub fn is_registered(&self, reading: &str, surface: &str) -> bool {
+        self.registered(reading, surface).is_some()
+    }
+
+    fn registered(&self, reading: &str, surface: &str) -> Option<&Registered> {
+        self.phrases.registered.words.get(reading)?.iter().find(|word| word.surface == surface)
+    }
+
+    /// 語の並びのうち、登録した語。辞書にもある語は含めない。登録を消しても、その表記は辞書から作れる。
+    pub fn registered_among(&self, words: Vec<(String, String)>) -> Vec<(String, String)> {
+        words
+            .into_iter()
+            .filter(|(reading, surface)| self.is_registered(reading, surface) && self.entry(reading, surface).is_none())
+            .collect()
+    }
+
+    /// `reading` を `surface` にした表記に使った、登録した語。
+    pub fn registered_words(&self, reading: &str, surface: &str) -> Vec<(String, String)> {
+        if self.registered_in(reading).is_empty() {
+            return Vec::new();
+        }
+        let words = match self.words(reading, surface) {
+            Some(words) => words.into_iter().map(|word| (word.reading, word.surface)).collect(),
+            // 同じ読みに多くの語を登録すると、並びを探す数 (`WORD_PATHS`) に入らないことがある。
+            None => {
+                let registered = self.registered_in(reading).into_iter();
+                let used = registered.filter(|&(at, word, written)| at == 0 && is_made_of((word, written), reading, surface));
+                used.map(|(_, word, written)| (word.to_string(), written.to_string())).collect()
+            }
+        };
+        self.registered_among(words)
+    }
+
+    /// 登録した短縮よみで、辞書には無い表記かどうか。
+    pub fn is_abbreviation(&self, reading: &str, surface: &str) -> bool {
+        self.registered(reading, surface).is_some_and(|word| word.pos == PartOfSpeech::Abbreviation)
+            && self.entry(reading, surface).is_none()
+    }
+
+    /// 登録した語のうち、`reading` のどこかに読みが現れるものの、現れる位置 (文字数) と読みと表記。
+    pub fn registered_in<'a>(&'a self, reading: &'a str) -> Vec<(usize, &'a str, &'a str)> {
+        let offsets: Vec<usize> = reading.char_indices().map(|(offset, _)| offset).chain([reading.len()]).collect();
+        let mut found = Vec::new();
+        for begin in 0..offsets.len() {
+            let limit = (begin + self.phrases.registered.longest).min(offsets.len() - 1);
+            for end in begin + 1..=limit {
+                let matched = &reading[offsets[begin]..offsets[end]];
+                if let Some(words) = self.phrases.registered.words.get(matched) {
+                    found.extend(words.iter().map(|word| (begin, matched, word.surface.as_str())));
+                }
+            }
+        }
+        found
+    }
+
     pub fn forget_phrase(&mut self, reading: &str) {
         self.phrases.words.remove(reading);
+    }
+
+    #[cfg(test)]
+    pub fn phrase_surface_for_test(&self, reading: &str) -> Option<&str> {
+        self.phrases.words.get(reading).map(|phrase| phrase.surface.as_str())
     }
 
     /// 覚えた語をすべて忘れる。学習の記録から覚えさせ直す前に呼ぶ。
@@ -611,11 +770,24 @@ impl Converter {
                 function: self.dictionary.is_function(entry.lid),
             }]);
         }
-        let lattice = Lattice::build(&self.dictionary, &self.technical, None, reading, false);
-        let Some((_, path)) = lattice
-            .nbest(WORD_PATHS)
-            .into_iter()
-            .find(|(_, path)| lattice.path_surface(path) == surface)
+        // 登録した語を使わない並びを先に探す。使う並びは、登録した語を含む表記のためだけに調べる。
+        // 覚えた語は使わない。覚えた語は辞書の語に分けられないので、同じ表記の並びを隠す。
+        let registered = Phrases {
+            registered: Arc::clone(&self.phrases.registered),
+            ..Phrases::default()
+        };
+        let search = |phrases| {
+            let lattice = Lattice::build(&self.dictionary, &self.technical, phrases, reading, false);
+            let path = lattice
+                .nbest(WORD_PATHS)
+                .into_iter()
+                .find(|(_, path)| lattice.path_surface(path) == surface)?
+                .1;
+            Some((lattice, path))
+        };
+        let uses_registered = !self.registered_in(reading).is_empty();
+        let Some((lattice, path)) =
+            search(None).or_else(|| uses_registered.then(|| search(Some(&registered))).flatten())
         else {
             let entry = self.borrowed_entry(reading, surface)?;
             return Some(vec![Word {
@@ -627,7 +799,7 @@ impl Converter {
         path.iter()
             .map(|&index| {
                 let node = &lattice.nodes[index];
-                matches!(node.surface, Surface::Entry(_)).then(|| Word {
+                matches!(node.surface, Surface::Entry(_) | Surface::Registered(_)).then(|| Word {
                     reading: lattice.node_reading(node).to_string(),
                     surface: lattice.surface(node).to_string(),
                     function: lattice.is_function(node),
@@ -645,8 +817,21 @@ impl Converter {
             .min_by_key(|entry| entry.cost)
     }
 
+    /// 登録した語を、辞書の語の形で返す。
+    fn registered_entry(&self, reading: &str, surface: &str) -> Option<crate::dict::Entry<'_>> {
+        let word = self.registered(reading, surface)?;
+        Some(crate::dict::Entry {
+            lid: word.id,
+            rid: word.id,
+            cost: 0,
+            surface: &word.surface,
+        })
+    }
+
     fn word_entry(&self, reading: &str, surface: &str) -> Option<crate::dict::Entry<'_>> {
-        self.entry(reading, surface).or_else(|| self.borrowed_entry(reading, surface))
+        self.entry(reading, surface)
+            .or_else(|| self.registered_entry(reading, surface))
+            .or_else(|| self.borrowed_entry(reading, surface))
     }
 
     /// 辞書に無い読みで選ばれた漢字の表記 (絞り込みで「し」に選んだ「指」) に、同じ読みの漢字の語のうち
@@ -783,7 +968,7 @@ impl Converter {
         if alternatives.is_empty() || is_chosen(&original) {
             return original;
         }
-        let known = self.dictionary.lookup(&original).is_some() || self.phrases.words.contains_key(&original);
+        let known = self.dictionary.lookup(&original).is_some() || self.phrases.contains(&original);
         if known && alternatives.iter().all(|alternative| !alternative.vowel_edits.is_empty()) {
             return original;
         }
@@ -1067,6 +1252,10 @@ impl Converter {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut push = |candidates: &mut Vec<Candidate>, surface: String, learnable: bool| {
+            // 短縮よみは、読み全体の時だけ先頭に出す。覚えると、文の途中の文節でも先頭に出る。
+            let registered = self.registered(reading, &surface);
+            let abbreviation = registered.is_some_and(|word| word.pos == PartOfSpeech::Abbreviation);
+            let learnable = learnable && !abbreviation;
             if seen.insert(surface.clone()) {
                 candidates.push(Candidate { surface, learnable });
             }
@@ -1087,6 +1276,10 @@ impl Converter {
         }
         for conversion in conversions.iter().skip(LEADING_CONVERSIONS) {
             push(&mut candidates, conversion.surface.clone(), true);
+        }
+        // 読みを変換した上位に入らなかった、登録した語。
+        for word in self.phrases.registered.words.get(reading).into_iter().flatten() {
+            push(&mut candidates, word.surface.clone(), true);
         }
         if let Some(range) = self.dictionary.lookup(reading) {
             for entry in self.dictionary.entries(range).take(WORD_CANDIDATES) {

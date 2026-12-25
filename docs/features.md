@@ -15,6 +15,7 @@ you can do with it.
 - [Emoji from the reading, and an emoji search](#emoji-from-the-reading-and-an-emoji-search)
 - [Dates, times and timestamps](#dates-times-and-timestamps)
 - [Learns a word you split and joined](#learns-a-word-you-split-and-joined)
+- [Register your own words](#register-your-own-words)
 - [Let a language model choose the first candidate](#let-a-language-model-choose-the-first-candidate)
 
 ## Type English words without switching
@@ -126,6 +127,20 @@ time かよいじ becomes 通い路, also with a particle after it. Choosing ano
 Learned candidates have a small dot in the candidate window. If Kayoiji learned something by mistake, select it during a
 conversion and press Ctrl+Delete: only that candidate is forgotten, and the conversion goes on. The settings window
 (macOS) has a button that forgets everything.
+
+## Register your own words
+
+Put product names, in-house terms and abbreviations that the dictionary does not have into `user_dictionary.tsv` in the
+Kayoiji data folder: one word per line, with the reading, the word, the part of speech and a comment separated by tabs.
+It is the format that the dictionary tools of Google Japanese Input and Mozc export, so an exported file works as it is.
+
+```
+かよいじ	Kayoiji	固有名詞
+でぷろい	deploy	名詞サ変
+```
+
+Registered words are converted alone, with a particle after them and in the middle of a sentence. Kayoiji reads the file
+again when it changes. Forgetting what Kayoiji learned does not remove them, and the language model does not replace them.
 
 ## Let a language model choose the first candidate
 

@@ -20,6 +20,9 @@ struct Phrase {
     /// 語を作っている辞書の語の `(読み, 表記)`。辞書を作り直すと文脈 ID が変わりうるので、
     /// ID ではなく語を覚えておき、起動のたびに辞書から引き直す。
     words: Vec<(String, String)>,
+    /// `words` のうち、利用者が登録した語。登録を消したら、この語を変換に使わない。
+    #[serde(default)]
+    registered: Vec<(String, String)>,
 }
 
 impl Phrase {
@@ -59,7 +62,8 @@ impl Retain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Change {
     /// `picked` は、利用者が候補を選び直したかどうか。出たままの表記を確定した時は false。
-    Conversion { reading: String, surface: String, picked: bool },
+    /// `registered` は、表記に使った、利用者が登録した語の `(読み, 表記)`。
+    Conversion { reading: String, surface: String, picked: bool, registered: Vec<(String, String)> },
     RetainConversions { reading: String, retain: Retain },
     Phrase(Phrase),
     ForgetPhrase(String),
@@ -76,6 +80,11 @@ pub struct Learning {
     /// `conversions` に記録するので、利用者が選んだ表記かどうかは、これで見分ける。
     #[serde(default)]
     picked: BTreeSet<String>,
+    /// `conversions` の表記のうち、利用者が登録した語を使ったものと、その語の `(読み, 表記)`。読み、表記の順に引く。
+    /// 登録を消した語を使った表記は、記録から消さずに、使う時に除く (`Learning::registered_words`)。登録した語のファイルは、
+    /// 書き換えている途中に空に見えることがあり、そこで消すと、書き終わった後も戻らない。
+    #[serde(default)]
+    registered: BTreeMap<String, BTreeMap<String, Vec<(String, String)>>>,
     /// 新しく覚えたものが先頭。読みは重複しない。
     #[serde(default)]
     phrases: Vec<Phrase>,
@@ -137,6 +146,14 @@ impl Learning {
         self.phrases.iter().map(|phrase| phrase.words.as_slice())
     }
 
+    /// 覚えた語のうち、今も使えるもの。`is_registered` は、読みと表記の語を今も登録してあるかどうか。
+    pub fn usable_phrases(&self, is_registered: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = &[(String, String)]> {
+        self.phrases
+            .iter()
+            .filter(move |phrase| phrase.registered.iter().all(|(reading, surface)| is_registered(reading, surface)))
+            .map(|phrase| phrase.words.as_slice())
+    }
+
     /// 覚えた語を `(読み, 表記)` の組で返す。
     pub fn phrase_surfaces(&self) -> impl Iterator<Item = (&str, &str)> {
         self.phrases.iter().map(|phrase| (phrase.reading.as_str(), phrase.surface.as_str()))
@@ -169,20 +186,33 @@ impl Learning {
 
     /// 文節で確定した表記を記録する。出たままの表記を確定した時に使う。
     pub fn record_conversion(&mut self, reading: &str, surface: &str) -> io::Result<()> {
-        self.record(Change::Conversion {
-            reading: reading.to_string(),
-            surface: surface.to_string(),
-            picked: false,
-        })
+        self.record_choice(reading, surface, false, Vec::new())
     }
 
     /// 文節で、利用者が候補を選び直して確定した表記を記録する。
     pub fn record_pick(&mut self, reading: &str, surface: &str) -> io::Result<()> {
+        self.record_choice(reading, surface, true, Vec::new())
+    }
+
+    /// 文節で確定した表記を記録する。`picked` は候補を選び直したかどうか、`registered` は表記に使った登録した語。
+    pub fn record_choice(
+        &mut self,
+        reading: &str,
+        surface: &str,
+        picked: bool,
+        registered: Vec<(String, String)>,
+    ) -> io::Result<()> {
         self.record(Change::Conversion {
             reading: reading.to_string(),
             surface: surface.to_string(),
-            picked: true,
+            picked,
+            registered,
         })
+    }
+
+    /// `reading` の文節で確定した表記 `surface` に使った、利用者が登録した語の `(読み, 表記)`。
+    pub fn registered_words(&self, reading: &str, surface: &str) -> &[(String, String)] {
+        self.registered.get(reading).and_then(|surfaces| surfaces.get(surface)).map_or(&[], Vec::as_slice)
     }
 
     /// `reading` の文節で、利用者が候補を選び直して確定したことがあるかどうか。
@@ -200,10 +230,20 @@ impl Learning {
 
     /// 辞書の語の並びを、1 語として覚える。
     pub fn record_phrase(&mut self, words: &[(String, String)]) -> io::Result<()> {
+        self.record_phrase_with(words, Vec::new())
+    }
+
+    /// 語を覚える。`registered` は、`words` のうち、利用者が登録した語。
+    pub fn record_phrase_with(
+        &mut self,
+        words: &[(String, String)],
+        registered: Vec<(String, String)>,
+    ) -> io::Result<()> {
         self.record(Change::Phrase(Phrase {
             reading: words.iter().map(|(reading, _)| reading.as_str()).collect(),
             surface: words.iter().map(|(_, surface)| surface.as_str()).collect(),
             words: words.to_vec(),
+            registered,
         }))
     }
 
@@ -248,17 +288,29 @@ impl Learning {
 
     /// 変更を適用して、記録が変わったかどうかを返す。同じ変更を 2 度適用しても、結果は 1 度と同じ。
     fn apply(&mut self, change: &Change) -> bool {
+        let changed = self.apply_change(change);
+        let conversions = &self.conversions;
+        self.registered.retain(|reading, surfaces| {
+            surfaces.retain(|surface, _| conversions.get(reading).is_some_and(|known| known.contains(surface)));
+            !surfaces.is_empty()
+        });
+        changed
+    }
+
+    fn apply_change(&mut self, change: &Change) -> bool {
         match change {
             Change::Conversion {
                 reading,
                 surface,
                 picked,
+                registered,
             } => {
                 // 区切り直して覚えた語と違う表記を選んだら、その語は忘れる。ほかのプロセスが覚えた語にも
                 // 効くように、保存の時に読み直した記録に重ねる時もここで忘れる。
                 let conflicting = self.phrase(reading).is_some_and(|known| known != surface);
                 let forgotten = conflicting && self.apply(&Change::ForgetPhrase(reading.clone()));
                 let marked = *picked && self.picked.insert(reading.clone());
+                let marked = self.mark_registered(reading, surface, registered) || marked;
                 let surfaces = self.conversions.entry(reading.clone()).or_default();
                 if surfaces.first() == Some(surface) {
                     return forgotten || marked;
@@ -330,10 +382,25 @@ impl Learning {
                 let changed = !self.conversions.is_empty() || !self.picked.is_empty() || !self.phrases.is_empty();
                 self.conversions.clear();
                 self.picked.clear();
+                self.registered.clear();
                 self.phrases.clear();
                 changed
             }
         }
+    }
+
+    /// 表記に使った登録した語を覚えて、記録が変わったかどうかを返す。
+    fn mark_registered(&mut self, reading: &str, surface: &str, words: &[(String, String)]) -> bool {
+        if self.registered_words(reading, surface) == words {
+            return false;
+        }
+        let surfaces = self.registered.entry(reading.to_string()).or_default();
+        if words.is_empty() {
+            surfaces.remove(surface);
+        } else {
+            surfaces.insert(surface.to_string(), words.to_vec());
+        }
+        true
     }
 
     /// 文節で選んだ表記を 1 つ忘れて、記録が変わったかどうかを返す。
@@ -397,6 +464,7 @@ impl Learning {
         self.outside_changes |= merged.phrases != self.phrases;
         self.conversions = merged.conversions;
         self.picked = merged.picked;
+        self.registered = merged.registered;
         self.phrases = merged.phrases;
         self.pending.clear();
         Ok(())

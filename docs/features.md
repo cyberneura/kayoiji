@@ -100,6 +100,11 @@ in a sandbox that can read the backups and the dropped files but not change them
 it gets only the editor text and pasted text, not the backups or the dropped files. With Claude Code or Codex, the
 editor text goes to that service when you send a message.
 
+## Fix a typo in the middle
+
+While typing kana, ← and → move the caret inside the text that is not converted yet. Type, delete or put a phrase
+boundary there; the kana and the boundaries around it stay as they were. Space still converts the whole text.
+
 ## Pick a kanji by another reading
 
 During a conversion, `/` narrows the candidates of the selected phrase by another reading. To write 多指 for たし,

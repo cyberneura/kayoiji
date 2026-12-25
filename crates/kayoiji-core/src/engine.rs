@@ -80,6 +80,9 @@ pub enum Key {
     Down,
     Left,
     Right,
+    /// かなの入力中のキャレットを、先頭・末尾へ動かす。ほかの状態では `Other` と同じ。
+    Home,
+    End,
     /// Shift + 左矢印。変換中の文節を縮める。
     ShiftLeft,
     /// Shift + 右矢印。変換中の文節を伸ばす。
@@ -114,7 +117,8 @@ pub struct Output {
     /// 未確定文字列の中で、候補を選んでいる (または打ち直している) 文節の範囲 (先頭からの文字数と長さ)。
     pub focus: Option<(usize, usize)>,
     /// 未確定文字列の中の、キャレットの位置 (先頭からの文字数)。`None` なら、`focus` の範囲を選択するか、
-    /// `focus` も無ければ末尾に置く。文節を打ち直している間は、打っているかなの後ろ。
+    /// `focus` も無ければ末尾に置く。文節を打ち直している間と、
+    /// かなの途中にキャレットを動かした時は、打っている位置。
     pub caret: Option<usize>,
     /// 未確定文字列の文節ごとの長さ (文字数)。文節に分かれていなければ空。
     pub clauses: Vec<usize>,
@@ -539,6 +543,76 @@ struct Composing {
     rejected: Vec<String>,
     /// かよいじメニューで確定した入力から戻したまま、まだ打鍵が無い。
     restored: bool,
+    /// キャレットの位置 (打鍵列の先頭からのバイト数)。末尾にある時は `None`。文節の区切りと同じ位置なら、区切りの後ろ。
+    cursor: Option<usize>,
+    /// キャレットを動かしてから、まだ文字を打っていない。キャレットの手前は、もう打ち終えたローマ字として扱う。
+    cursor_moved: bool,
+}
+
+/// ローマ字 1 組分の打鍵と、そのかな。キャレットはこの単位で動く。ローマ字として読めない英字は、1 文字で 1 組。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unit {
+    raw: String,
+    out: String,
+}
+
+impl Unit {
+    fn literal(raw: &str) -> Self {
+        Self {
+            raw: raw.to_string(),
+            out: raw.to_string(),
+        }
+    }
+
+    /// 打鍵を、読みそのものに替えたもの。前後に何が来ても読みが変わらない。
+    fn fixed(&self) -> Self {
+        Self::literal(&self.out)
+    }
+
+    fn is_kana(&self) -> bool {
+        !self.out.is_ascii()
+    }
+}
+
+fn units(raw: &str) -> Vec<Unit> {
+    let parsed = RomajiTable::global().parse(raw);
+    let pending = parsed.pending.chars().map(|c| Unit::literal(&c.to_string())).collect::<Vec<_>>();
+    let read = parsed.segments.into_iter().map(|segment| Unit {
+        raw: segment.raw,
+        out: segment.out,
+    });
+    read.chain(pending).collect()
+}
+
+fn joined_raw(units: &[Unit]) -> String {
+    units.iter().map(|unit| unit.raw.as_str()).collect()
+}
+
+fn joined_out(units: &[Unit]) -> String {
+    units.iter().map(|unit| unit.out.as_str()).collect()
+}
+
+/// 打鍵列を `at` で 2 つに分けて、それぞれの組を返す。組の途中で分けた時は、分かれた打鍵を 1 文字ずつの組にする。
+fn split_units(raw: &str, at: usize) -> (Vec<Unit>, Vec<Unit>) {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut start = 0;
+    for unit in units(raw) {
+        let end = start + unit.raw.len();
+        if end <= at {
+            left.push(unit);
+        } else if start >= at {
+            right.push(unit);
+        } else {
+            left.extend(unit.raw[..at - start].chars().map(|c| Unit::literal(&c.to_string())));
+            right.extend(unit.raw[at - start..].chars().map(|c| Unit::literal(&c.to_string())));
+        }
+        start = end;
+    }
+    (left, right)
+}
+
+fn romaji_display(raw: &str) -> String {
+    RomajiTable::global().parse(raw).display()
 }
 
 impl Composing {
@@ -604,6 +678,190 @@ impl Composing {
             clauses = displayed_pieces(&self.raw, &self.marks);
         }
         clauses
+    }
+
+    /// 表示しているかなの中の、キャレットの位置 (文字数)。末尾にあれば `None`。
+    fn caret(&self) -> Option<usize> {
+        let cursor = self.cursor?;
+        let shown = displayed_pieces(&self.raw, &self.marks);
+        let mut before = 0;
+        for ((start, piece), shown) in pieces(&self.raw, &self.marks).into_iter().zip(shown) {
+            let length = shown.chars().count();
+            if cursor < start + piece.len() {
+                let head = romaji_display(&piece[..cursor - start]).chars().count();
+                return Some(before + head.min(length));
+            }
+            before += length;
+        }
+        None
+    }
+
+    /// キャレットを動かす。末尾より前にある時は、打鍵列の途中に打てるようになる。
+    /// 動いたら true。
+    fn move_cursor(&mut self, key: Key) -> bool {
+        let mut stops: Vec<usize> = Vec::new();
+        for (start, piece) in pieces(&self.raw, &self.marks) {
+            let mut at = start;
+            for unit in units(piece) {
+                stops.push(at);
+                at += unit.raw.len();
+            }
+        }
+        let before = self.cursor;
+        let current = before.unwrap_or(self.raw.len());
+        self.cursor = match key {
+            Key::Left => stops.iter().rev().find(|&&stop| stop < current).or(stops.first()).copied(),
+            Key::Right => stops.iter().find(|&&stop| stop > current).copied(),
+            Key::Home => stops.first().copied(),
+            _ => None,
+        };
+        let moved = self.cursor != before;
+        self.cursor_moved |= moved;
+        moved
+    }
+
+    /// キャレットのある、「かな」キーの区切りから区切りまでの範囲。
+    fn piece_around(&self, cursor: usize) -> (usize, usize) {
+        let hard = || self.marks.iter().filter(|mark| mark.hard).map(|mark| mark.at);
+        let start = hard().filter(|&at| at <= cursor).max().unwrap_or(0);
+        let end = hard().filter(|&at| at > cursor).min().unwrap_or(self.raw.len());
+        (start, end)
+    }
+
+    /// キャレットの位置に 1 文字入れる。前後の読みが変わる時は、変わる所の打鍵をかなに替えておく。
+    /// `paused` なら、入れた文字の前に区切りの手がかりを付ける。
+    fn insert_at_cursor(&mut self, cursor: usize, c: char, paused: bool, converter: &Converter) {
+        let (start, end) = self.piece_around(cursor);
+        let (mut left, mut right) = split_units(&self.raw[start..end], cursor - start);
+        if self.cursor_moved {
+            fix_last(&mut left);
+        }
+        let mut head = joined_raw(&left);
+        let typed_at = start + head.len();
+        head.push(c);
+        let heads = [romaji_display(&head), kana_reading(&head)];
+        let mut fixed = fixed_count(&head, &heads, &right, converter);
+        if fixed.is_none() {
+            // 末尾に残っている `n` が、入れた文字とつながる。もう「ん」と決める。
+            if let Some(last) = right.last_mut().filter(|last| last.out == "n") {
+                last.out = "ん".to_string();
+                fixed = fixed_count(&head, &heads, &right, converter);
+            }
+        }
+        self.replace_piece(start, end, &head, &right, fixed.unwrap_or(0), cursor);
+        if paused {
+            let index = self.marks.partition_point(|mark| mark.at < typed_at);
+            self.marks.insert(index, Mark { at: typed_at, hard: false });
+        }
+        self.cursor_moved = false;
+    }
+
+    /// キャレットの手前のかなを 1 文字消す。区切りの直後なら、区切りを消す。消すものが無ければ false。
+    fn delete_before_cursor(&mut self, cursor: usize, converter: &Converter) -> bool {
+        let after_mark = self.marks.iter().any(|mark| mark.hard && mark.at == cursor);
+        let (left, right, start, end) = if after_mark {
+            let (_, end) = self.piece_around(cursor);
+            self.marks.retain(|mark| mark.at != cursor);
+            let (start, _) = self.piece_around(cursor);
+            // 区切りで切って読んでいたかなを変えない。末尾の `n` は「ん」になっている。
+            let mut left = units(&self.raw[start..cursor]);
+            if let Some(last) = left.last_mut().filter(|last| last.raw == "n") {
+                last.out = "ん".to_string();
+            }
+            self.cursor_moved = true;
+            (left, units(&self.raw[cursor..end]), start, end)
+        } else {
+            let (start, end) = self.piece_around(cursor);
+            if cursor == start {
+                return false;
+            }
+            let (left, right) = split_units(&self.raw[start..end], cursor - start);
+            // 打っている途中なら、末尾の Backspace と同じだけ消す。打ち終えたかなは、1 組を丸ごと消す。
+            let length = match left.last() {
+                Some(last) if self.cursor_moved => last.raw.len(),
+                _ => backspace_len(&self.raw[start..cursor]),
+            };
+            let kept = cursor - start - length;
+            let (left, _) = split_units_at(left, kept);
+            (left, right, start, end)
+        };
+        let head = joined_raw(&left);
+        let mut expected = vec![joined_out(&left)];
+        if !self.cursor_moved {
+            expected.extend([romaji_display(&head), kana_reading(&head)]);
+        }
+        let (head, fixed) = match fixed_count(&head, &expected, &right, converter) {
+            Some(fixed) => (head, fixed),
+            None => {
+                let mut left = left;
+                fix_last(&mut left);
+                let head = joined_raw(&left);
+                let fixed = fixed_count(&head, &expected, &right, converter).unwrap_or(0);
+                (head, fixed)
+            }
+        };
+        self.replace_piece(start, end, &head, &right, fixed, cursor);
+        true
+    }
+
+    /// キャレットの位置に、文節の区切りを付ける。もう区切りがあれば false。
+    ///
+    /// 大文字より後ろの英字に付けた区切りの後ろは、ローマ字として読み直す。`APIwoyobu` を途中で区切り忘れた時に、
+    /// 後から「API」「を呼ぶ」に分けられる。
+    fn mark_at_cursor(&mut self, cursor: usize) -> bool {
+        let (start, end) = self.piece_around(cursor);
+        if cursor == start {
+            // 先頭か、もう区切りのある所。
+            return false;
+        }
+        let (mut left, right) = split_units(&self.raw[start..end], cursor - start);
+        if self.cursor_moved {
+            // 区切りの手前で切って読んでも、読みが変わらないようにする (`tta` の「っ」など)。
+            if kana_reading(&joined_raw(&left)) != joined_out(&left) {
+                fix_last(&mut left);
+            }
+        }
+        self.replace_piece(start, end, &joined_raw(&left), &right, 0, cursor);
+        let at = self.cursor.expect("the cursor is before the right side");
+        let index = self.marks.partition_point(|mark| mark.at < at);
+        self.marks.insert(index, Mark { at, hard: true });
+        self.cursor_moved = true;
+        true
+    }
+
+    /// 打鍵列の `start..end` を、キャレットの手前 `head` と、後ろの `right` (先頭の `fixed` 組をかなに替える) に置き換える。
+    /// 区切りは、置き換えで動いた分だけずらす。キャレットの位置に付いていた手がかりは消す。
+    fn replace_piece(&mut self, start: usize, end: usize, head: &str, right: &[Unit], fixed: usize, cursor: usize) {
+        let new_cursor = start + head.len();
+        let mut tail = String::new();
+        // 後ろの組の終わりの、前の位置と新しい位置。
+        let mut moved = vec![(cursor, new_cursor)];
+        let mut old = cursor;
+        for (index, unit) in right.iter().enumerate() {
+            old += unit.raw.len();
+            tail.push_str(if index < fixed { &unit.out } else { &unit.raw });
+            moved.push((old, new_cursor + tail.len()));
+        }
+        let new_end = new_cursor + tail.len();
+        self.raw.replace_range(start..end, &format!("{head}{tail}"));
+        self.marks.retain_mut(|mark| {
+            if mark.at <= start || mark.at < cursor && mark.at <= new_cursor {
+                return true;
+            }
+            if mark.at <= cursor {
+                return false;
+            }
+            mark.at = if mark.at >= end {
+                mark.at - end + new_end
+            } else {
+                moved.iter().rev().find(|(old, _)| *old <= mark.at).map_or(new_cursor, |&(_, new)| new)
+            };
+            true
+        });
+        // 消した所に残った手がかりは、かなの途中を指すことがある。
+        let raw = &self.raw;
+        self.marks.retain(|mark| mark.at > 0 && raw.is_char_boundary(mark.at));
+        self.cursor = Some(new_cursor);
     }
 
     fn has_mark_at_end(&self) -> bool {
@@ -1039,6 +1297,8 @@ impl Engine {
     pub fn handle(&mut self, key: Key, time_ms: u64) -> Output {
         // どのキーでも、変換に手を付けたとみなす。
         self.touch();
+        let typing = self.emoji_search.is_none() && self.menu.is_none() && matches!(self.state, State::Composing(_));
+        let key = if matches!(key, Key::Home | Key::End) && !typing { Key::Other } else { key };
         if self.emoji_search.is_some() && key != Key::Muhenkan {
             return self.handle_emoji(key);
         }
@@ -1242,7 +1502,7 @@ impl Engine {
                 Step::consume()
             }
             // カーソル移動やショートカットは、絵文字モードをやめてから入力先に通す。
-            Key::Other | Key::Forget => {
+            Key::Other | Key::Forget | Key::Home | Key::End => {
                 self.emoji_search = None;
                 Step::pass()
             }
@@ -1265,11 +1525,13 @@ impl Engine {
                 Some(reentry) => {
                     let start: usize = reentry.before().iter().map(|segment| segment.surface().chars().count()).sum();
                     let length = composing.kana().chars().count();
-                    (Some((start, length)), Some(start + length), lengths(composing.shown_clauses()))
+                    (Some((start, length)), Some(start + composing.caret().unwrap_or(length)), lengths(composing.shown_clauses()))
                 }
                 // 区切りが無ければ、文節に分けない。
-                None if composing.marks.iter().any(|mark| mark.hard) => (None, None, lengths(composing.shown_clauses())),
-                None => (None, None, Vec::new()),
+                None if composing.marks.iter().any(|mark| mark.hard) => {
+                    (None, composing.caret(), lengths(composing.shown_clauses()))
+                }
+                None => (None, composing.caret(), Vec::new()),
             },
         };
         Output {
@@ -1320,7 +1582,37 @@ impl Engine {
 
     fn handle_composing(&mut self, mut composing: Composing, key: Key, time_ms: u64) -> Step {
         let restored = std::mem::take(&mut composing.restored);
+        if let Some(cursor) = composing.cursor {
+            let changed = match key {
+                Key::Char(c) => {
+                    let paused = !composing.cursor_moved && self.paused(&composing, time_ms);
+                    composing.insert_at_cursor(cursor, c, paused, &self.converter);
+                    Some(true)
+                }
+                Key::Backspace => Some(composing.delete_before_cursor(cursor, &self.converter)),
+                Key::Henkan => Some(composing.mark_at_cursor(cursor)),
+                _ => None,
+            };
+            if let Some(changed) = changed {
+                composing.restored = restored && !changed;
+                if key != Key::Backspace {
+                    composing.last_key_ms = Some(time_ms);
+                }
+                self.refresh_live(&mut composing);
+                self.state = State::Composing(composing);
+                return Step::consume();
+            }
+        }
         match key {
+            Key::Left | Key::Right | Key::Home | Key::End => {
+                if composing.move_cursor(key) {
+                    composing.last_key_ms = Some(time_ms);
+                }
+                // 動かしただけなら、確定した入力から戻したままの内容。
+                composing.restored = restored;
+                self.state = State::Composing(composing);
+                Step::consume()
+            }
             Key::Char(c) => {
                 if self.paused(&composing, time_ms) {
                     composing.marks.push(Mark {
@@ -1407,7 +1699,7 @@ impl Engine {
             }
             Key::ForceEnglish => Step::commit(composing.raw),
             // 日本語の入力は、確定の操作があるまで続ける。カーソル移動のキーでは確定しない。
-            Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right | Key::ShiftLeft | Key::ShiftRight => {
+            Key::Tab | Key::Up | Key::Down | Key::ShiftLeft | Key::ShiftRight => {
                 self.state = State::Composing(composing);
                 Step::consume()
             }
@@ -1426,11 +1718,13 @@ impl Engine {
     /// かなになっていない打鍵 (`k`) の後では付けない。ローマ字の途中で考え込んだだけ。
     fn paused(&self, composing: &Composing, time_ms: u64) -> bool {
         let pause = self.config.pause_mark_ms;
+        let end = composing.cursor.unwrap_or(composing.raw.len());
+        let start = composing.marks.iter().filter(|mark| mark.hard && mark.at <= end).map(|mark| mark.at).max().unwrap_or(0);
         pause > 0
             && !composing.raw.is_empty()
-            && !composing.has_mark_at_end()
+            && !composing.marks.iter().any(|mark| mark.at == end)
             && composing.last_key_ms.is_some_and(|last| time_ms.saturating_sub(last) >= pause)
-            && RomajiTable::global().parse(composing.last_piece()).pending.is_empty()
+            && RomajiTable::global().parse(&composing.raw[start..end]).pending.is_empty()
     }
 
     /// 文節の打ち直しをやめて、打ち直す前の変換に戻る。打ち直していなければ、何も入力していない状態に戻る。
@@ -2135,10 +2429,8 @@ impl Engine {
                     raw: converting.raw,
                     marks: converting.marks,
                     last_key_ms: Some(time_ms),
-                    reentry: None,
-                    live: Vec::new(),
                     rejected,
-                    restored: false,
+                    ..Composing::default()
                 };
                 self.refresh_live(&mut composing);
                 self.state = State::Composing(composing);
@@ -2180,7 +2472,7 @@ impl Engine {
                 step.commit.insert_str(0, &committed.commit);
                 step
             }
-            Key::Tab | Key::Other => {
+            Key::Tab | Key::Other | Key::Home | Key::End => {
                 converting.decline_emoji_search();
                 let committed = self.commit(converting);
                 self.reset();
@@ -2232,7 +2524,7 @@ impl Engine {
             }
             // Tab やショートカットは表示中の候補で確定してから通すので、絞り込みで選んでいる候補を
             // 文節の候補にしてから渡す。
-            Key::Tab | Key::Other => {
+            Key::Tab | Key::Other | Key::Home | Key::End => {
                 converting.finish_narrowing();
                 return self.handle_converting(converting, key, time_ms);
             }
@@ -2466,6 +2758,58 @@ fn spaced(word: &str, rest: &str, leading: bool, trailing: bool) -> String {
     let before = if leading { " " } else { "" };
     let after = if trailing || !rest.is_empty() { " " } else { "" };
     format!("{before}{word}{after}{rest}")
+}
+
+/// 最後の組の読みが、次に続く打鍵で変わるなら、かなに替える (「かん」の `n`、「かった」の 1 つ目の `t`)。
+fn fix_last(units: &mut [Unit]) {
+    if romaji_display(&joined_raw(units)) == joined_out(units) {
+        return;
+    }
+    if let Some(last) = units.last_mut().filter(|last| last.is_kana()) {
+        *last = last.fixed();
+    }
+}
+
+/// 組の並びを、打鍵の `at` バイト目で分ける。
+fn split_units_at(units: Vec<Unit>, at: usize) -> (Vec<Unit>, Vec<Unit>) {
+    let mut end = 0;
+    let count = units
+        .iter()
+        .take_while(|unit| {
+            end += unit.raw.len();
+            end <= at
+        })
+        .count();
+    let kept: usize = units[..count].iter().map(|unit| unit.raw.len()).sum();
+    let mut left = units;
+    let mut right = left.split_off(count);
+    // 組の途中までを残す時は、残す打鍵を 1 文字ずつの組にする。
+    if kept < at && !right.is_empty() {
+        let unit = right.remove(0);
+        left.extend(unit.raw[..at - kept].chars().map(|c| Unit::literal(&c.to_string())));
+    }
+    (left, right)
+}
+
+/// `head` に `right` をつなげた時に、それぞれの読みが変わらないように、`right` の先頭からかなに替える組の数。
+/// `heads` は、`head` の読みとして認めるもの。替えても読みが変わるなら `None`。
+///
+/// 英単語の綴りを直している所と、英単語の手前では、かなに替えない。替えると、英単語として読めなくなる。
+fn fixed_count(head: &str, heads: &[String], right: &[Unit], converter: &Converter) -> Option<usize> {
+    let out = joined_out(right);
+    let keeps = |fixed: usize| {
+        let tail: String = right.iter().enumerate().map(|(index, unit)| if index < fixed { &*unit.out } else { &*unit.raw }).collect();
+        let shown = romaji_display(&format!("{head}{tail}"));
+        shown.strip_suffix(out.as_str()).is_some_and(|shown| heads.iter().any(|head| head == shown))
+    };
+    if keeps(0) {
+        return Some(0);
+    }
+    let raw = joined_raw(right);
+    if converter.starts_with_english(&raw) || converter.has_english_across(&format!("{head}{raw}"), head.len()) {
+        return None;
+    }
+    (1..=right.len()).find(|&fixed| keeps(fixed))
 }
 
 /// かなの入力中の Backspace で、打鍵列の末尾から消すバイト数。かな 1 文字分の打鍵を消す。
@@ -6054,5 +6398,215 @@ pub(crate) mod tests {
         assert_eq!(simulator.text, "きょうはあめ");
         simulator.run(" ");
         assert_eq!(simulator.text, "今日は雨");
+    }
+
+    /// 打鍵の列を打った後の、未確定文字列とキャレットの位置。
+    fn caret_after(script: &str) -> (String, Option<usize>) {
+        let mut simulator = simulator();
+        simulator.run(script);
+        let output = simulator.engine.output(Step::consume());
+        (output.preedit, output.caret)
+    }
+
+    #[test]
+    fn the_caret_moves_by_one_romaji_unit_and_stops_at_both_ends() {
+        let cases = [
+            ("kyouwa", "きょうわ", None),
+            ("kyouwa{left}", "きょうわ", Some(3)),
+            ("kyouwa{left}{left}{left}", "きょうわ", Some(0)),
+            ("kyouwa{left}{left}{left}{left}", "きょうわ", Some(0)),
+            ("kyouwa{home}{right}", "きょうわ", Some(2)),
+            ("kyouwa{home}{right}{right}{right}{right}", "きょうわ", None),
+            ("kyouwa{home}{end}", "きょうわ", None),
+            ("katta{left}", "かった", Some(2)),
+            ("kaigik{left}", "かいぎk", Some(3)),
+            ("kyou{henkan}ha{left}", "きょうは", Some(3)),
+            ("kyou{henkan}ha{left}{left}", "きょうは", Some(2)),
+        ];
+        for (script, shown, caret) in cases {
+            assert_eq!(caret_after(script), (shown.to_string(), caret), "{script}");
+        }
+    }
+
+    #[test]
+    fn typing_and_deleting_in_the_middle_keep_the_kana_around_the_caret() {
+        let cases = [
+            // 途中に入れる。打っている途中の子音も、後ろの母音とつながらない。後ろにかなが続く n は「ん」と出て、
+            // 続けて母音を打つと「な」になる。
+            ("kai{left}n", "かんい", Some(2)),
+            ("kai{left}na", "かない", Some(2)),
+            ("kai{left}s", "かsい", Some(2)),
+            ("kata{left}t", "かtた", Some(2)),
+            ("kata{left}te", "かてた", Some(2)),
+            ("kai{home}tta", "ったかい", Some(2)),
+            // 手前の「ん」「っ」は、次に打つ字で変わらない。
+            ("kanka{left}a", "かんあか", Some(3)),
+            ("katta{left}ka", "かっかた", Some(3)),
+            // 打っている途中の n は、まだ「ん」と決まっていない。
+            ("kaka{left}na", "かなか", Some(2)),
+            // 消す。
+            ("kyouwakaigi{left}{left}{left}{bs}ha", "きょうはかいぎ", Some(4)),
+            ("ansai{left}{bs}", "あんい", Some(2)),
+            ("gakkai{left}{bs}", "がっい", Some(2)),
+            ("kaki{left}n{bs}", "かき", Some(1)),
+            ("kakky{left}{left}{bs}", "かky", Some(1)),
+            ("kaki{home}{bs}", "かき", Some(0)),
+            ("kaki{left}{bs}{bs}", "き", Some(0)),
+            // 大文字より後ろは打ったままになるが、もう読んだかなは変わらない。
+            ("kakiku{home}A", "Aかきく", Some(1)),
+        ];
+        for (script, shown, caret) in cases {
+            assert_eq!(caret_after(script), (shown.to_string(), caret), "{script}");
+        }
+    }
+
+    #[test]
+    fn typing_in_the_middle_never_changes_the_kana_after_the_caret() {
+        // どの位置で何を打っても、後ろの読みは変わらず、打った字を消せば元に戻る。
+        for raw in ["kannaika", "kattanda", "konnnitiha", "kyannya", "onnanoko", "sinnyou"] {
+            let count = units(raw).len();
+            for left in 1..=count {
+                let place = format!("{raw}{}", "{left}".repeat(left));
+                let (before, caret) = caret_after(&place);
+                let caret = caret.expect("the caret is in the middle");
+                let tail: String = before.chars().skip(caret).collect();
+                let head: String = before.chars().take(caret).collect();
+                for typed in ["a", "k", "n", "ny", "nya", "tt", "-", "i", "x"] {
+                    let (shown, caret) = caret_after(&format!("{place}{typed}"));
+                    assert!(shown.ends_with(&tail) && shown.starts_with(&head), "{place}{typed}: {shown}");
+                    let after: String = shown.chars().skip(caret.expect("still in the middle")).collect();
+                    assert_eq!(after, tail, "{place}{typed}: {shown}");
+                }
+                assert_eq!(caret_after(&format!("{place}a{{bs}}")).0, before, "{place}");
+                assert_eq!(caret_after(&format!("{place}{{henkan}}")).0, before, "{place}");
+                assert_eq!(caret_after(&format!("{place}{{henkan}}{{bs}}")).0, before, "{place}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_boundary_can_be_put_in_the_middle_and_the_others_move_with_the_text() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouwahare{henkan}taberu{home}{right}{right}{right}{bs}");
+
+        // Act
+        simulator.run("ha{henkan}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().live, ["今日は", "晴れ", "食べる"]);
+        simulator.run("{bs}");
+        assert_eq!(simulator.engine.view().live, ["今日は", "晴れ", "食べる"]);
+        simulator.run(" ");
+        assert_eq!(simulator.text, "今日は晴れ食べる");
+    }
+
+    #[test]
+    fn unreadable_letters_and_pauses_around_the_caret_are_kept() {
+        let cases = [
+            ("qkaki{home}A", "Aqかき", Some(1)),
+            ("kan{left}n", "かんん", Some(2)),
+            ("kan{left}i", "かいn", Some(2)),
+        ];
+        for (script, shown, caret) in cases {
+            assert_eq!(caret_after(script), (shown.to_string(), caret), "{script}");
+        }
+        // 大文字より後ろは、区切った所から読み直す。
+        assert_eq!(caret_after("APIwo{left}{left}{henkan}").0, "APIを");
+
+        // 打鍵が止まった手がかり。打鍵列の位置で比べる。
+        let soft = |script: &str| {
+            let mut simulator = simulator();
+            simulator.run(script);
+            let State::Composing(composing) = &simulator.engine.state else {
+                panic!("typing kana");
+            };
+            let marks = composing.marks.iter().map(|mark| composing.raw[..mark.at].to_string()).collect::<Vec<_>>();
+            (composing.raw.clone(), marks)
+        };
+        let cases = [
+            ("ki{home}ha{wait}me", "hameki", vec!["ha"]),
+            ("ki{home}{wait}ha", "haki", vec![]),
+            ("ha{wait}{right}me", "hame", vec!["ha"]),
+            ("ha{wait}meaki{left}{left}{bs}", "haaki", vec!["ha"]),
+            ("ha{wait}me{home}ki", "kihame", vec!["kiha"]),
+        ];
+        for (script, raw, marks) in cases {
+            assert_eq!(soft(script), (raw.to_string(), marks.into_iter().map(String::from).collect()), "{script}");
+        }
+    }
+
+    #[test]
+    fn keys_that_change_nothing_at_the_start_do_not_make_a_restored_input_a_cancelled_one() {
+        // Arrange: 確定した入力をかなに戻す
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {enter}{henkan}{henkan}{enter}");
+        assert_eq!(simulator.engine.view().mode, Mode::Composing);
+
+        // Act
+        simulator.run("{home}{bs}{henkan}{esc}");
+
+        // Assert
+        assert!(simulator.engine.cancelled.is_empty());
+    }
+
+    #[test]
+    fn space_and_enter_use_the_whole_input_wherever_the_caret_is() {
+        for keys in ["", "{left}", "{home}"] {
+            assert_eq!(typed(&format!("kyouhahare{keys} ")), "今日は晴れ");
+            let mut simulator = simulator();
+            simulator.run(&format!("kyouhahare{keys}{{enter}}"));
+            assert_eq!((simulator.text.as_str(), simulator.engine.view().mode), ("きょうははれ", Mode::Direct));
+        }
+    }
+
+    #[test]
+    fn moving_the_caret_and_coming_back_changes_nothing() {
+        // 打ち間違いの補正と英単語は、打鍵のままの列から読む。
+        for script in ["kyouhahaer", "korehagoogle", "kan"] {
+            let mut moved = simulator();
+            moved.run(&format!("{script}{{home}}{{right}}{{end}}"));
+            let mut still = simulator();
+            still.run(script);
+            for rest in ["a", " "] {
+                moved.run(rest);
+                still.run(rest);
+                assert_eq!(moved.text, still.text, "{script}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_english_word_can_be_corrected_and_stays_readable_when_typing_before_it() {
+        assert_eq!(typed("korewogoglewotaberu{home}{right}{right}{right}{right}o "), "これを google を食べる");
+        assert_eq!(typed("korewogooglwotaberu{home}{right}{right}{right}{right}{right}{right}{right}e "), "これを google を食べる");
+        assert_eq!(typed("koregoogle{home}{right}{right}wo "), "これを google");
+        assert_eq!(typed("korewogookgle{left}{left}{bs} "), "これを google");
+    }
+
+    #[test]
+    fn the_caret_works_while_a_segment_is_retyped() {
+        // Arrange: 「晴れ」を打ち直す
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {right}{henkan}hre{left}");
+        let caret = |simulator: &Simulator| simulator.engine.output(Step::consume()).caret;
+        assert_eq!((simulator.text.as_str(), caret(&simulator)), ("今日はhれ", Some(4)));
+
+        // Act
+        simulator.run("a");
+
+        // Assert
+        assert_eq!((simulator.text.as_str(), caret(&simulator)), ("今日ははれ", Some(4)));
+        simulator.run("{bs}ha ");
+        assert_eq!(simulator.text, "今日は晴れ");
+    }
+
+    #[test]
+    fn home_and_end_belong_to_the_application_unless_kana_is_being_typed() {
+        let mut simulator = simulator();
+        assert!(!simulator.engine.handle(Key::Home, 0).consumed);
+        simulator.run("kyou ");
+        let output = simulator.engine.handle(Key::End, 1000);
+        assert_eq!((output.consumed, output.commit.as_str()), (false, "今日"));
     }
 }

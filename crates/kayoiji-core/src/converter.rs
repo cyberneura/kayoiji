@@ -1065,8 +1065,6 @@ impl Converter {
         self.anglicize_rest(raw, &mut HashMap::new())
     }
 
-    /// `anglicize` の本体。`raw` は元の打鍵列の後ろの部分で、`known` は、後ろの部分の長さごとの結果。
-    /// 英単語の切り方を変えても、同じ後ろの部分が何度も現れるので、1 度だけ調べる。
     /// `raw` の中で、`at` (バイト数) をまたぐ英単語があるかどうか。
     pub fn has_english_across(&self, raw: &str, at: usize) -> bool {
         let Some(anglicized) = self.anglicize(raw) else {
@@ -1082,6 +1080,8 @@ impl Converter {
         self.anglicize(raw).is_some_and(|anglicized| anglicized.words.iter().any(|&(position, _)| position == 0))
     }
 
+    /// `anglicize` の本体。`raw` は元の打鍵列の後ろの部分で、`known` は、後ろの部分の長さごとの結果。
+    /// 英単語の切り方を変えても、同じ後ろの部分が何度も現れるので、1 度だけ調べる。
     fn anglicize_rest(&self, raw: &str, known: &mut HashMap<usize, Option<Anglicized>>) -> Option<Anglicized> {
         if let Some(found) = known.get(&raw.len()) {
             return found.clone();

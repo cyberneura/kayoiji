@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "dictionary",
+  "description": "単語登録のウインドウは、イベントの受信とアプリのコマンド呼び出しだけを行う",
+  "windows": ["dictionary"],
+  "permissions": ["core:event:default"]
+}

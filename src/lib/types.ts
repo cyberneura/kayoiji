@@ -119,3 +119,35 @@ export interface TextpadEntry {
   modified_ms: number;
   preview: string;
 }
+
+/** 登録した語の品詞。Rust 側の `user_dictionary::PartOfSpeech` の名前と同じ。 */
+export const PARTS_OF_SPEECH = ['名詞', '固有名詞', '人名', '地名', '名詞サ変', '短縮よみ'] as const;
+
+/** 利用者が登録した語。Rust 側の `user_dictionary::UserWord` と同じ形。 */
+export interface UserWord {
+  reading: string;
+  surface: string;
+  pos: (typeof PARTS_OF_SPEECH)[number];
+  comment: string;
+}
+
+/** ファイルの中の、読めずに飛ばした行。 */
+export interface DictionaryProblem {
+  line: number;
+  reason: string;
+}
+
+export interface DictionaryListing {
+  words: UserWord[];
+  problems: DictionaryProblem[];
+  path: string;
+}
+
+export interface DictionaryImport {
+  added: number;
+  /** もう登録してあったので足さなかった数。 */
+  known: number;
+  /** 知らない品詞だったので、名詞にした語の数。 */
+  treated_as_noun: number;
+  problems: DictionaryProblem[];
+}

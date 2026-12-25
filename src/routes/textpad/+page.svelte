@@ -274,6 +274,15 @@
     }
   }
 
+  /** 選んでいる文字列を表記の欄に入れて、単語登録のウインドウを開く。 */
+  async function registerWord() {
+    try {
+      await invoke('dictionary_open', { surface: editorContext().selection });
+    } catch (cause) {
+      error = String(cause);
+    }
+  }
+
   async function toggleHistory() {
     showHistory = !showHistory;
     if (!showHistory) return;
@@ -399,6 +408,14 @@
       onclick={() => setChat(!chatOpen)}
     >
       {chatOpen ? 'チャットを閉じる' : 'チャット'}
+    </button>
+    <button
+      data-annotate="button-textpad-dictionary"
+      class="rounded border border-neutral-300 bg-neutral-50 px-2 py-0.5 hover:bg-white dark:border-neutral-600 dark:bg-neutral-700 dark:hover:bg-neutral-600"
+      title="選んでいる文字列を、表記の欄に入れて開く"
+      onclick={registerWord}
+    >
+      単語登録
     </button>
     <button
       data-annotate="button-textpad-history"

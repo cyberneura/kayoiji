@@ -21,7 +21,7 @@ macOS の日本語入力メソッド。技術者・開発者が技術的な文�
   書いた文章を入力先へ流し込む。`Kayoiji.app/Contents/Helpers` に入れて配り (`tauri.conf.json` の
   `beforeBuildCommand` と `bundle.macOS.files`)、入力メソッドが常駐させる (`src-tauri/src/textpad.rs`)。
   エディターの横のチャットの AI (Claude Code、Codex、fm) を子プロセスとして起動し、出力を画面へ中継する (`agent.rs`)
-- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、テキストパッドの `/textpad`)。
+- `src`: SvelteKit のフロントエンド (`/overlay`、`/settings`、補助アプリの `/textpad` と `/dictionary`)。
   テキストパッドのチャットは `src/lib/chat` にある。会話の状態と AI のプロセスの管理は `chat.svelte.ts`、
   AI ごとの通信の解釈は共有のエンジン `vendor/beckwell-ai-chat` (git submodule、import は `$ai-chat/<名前>.ts`)。
   Kayoiji の側にあるのは、プロトコルの選択と Codex への Kayoiji 固有のオプション (`agents.ts`)、コードブロックの
@@ -121,6 +121,9 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   ファイルは、入力を始める打鍵で更新時刻を見て読み直す。入力の途中では読み直さない (区切りや候補が途中で変わる)。
   登録を消した語を使った学習は、記録から消さずに、使う時に除く (`Engine::usable_conversions`)。ファイルは、
   書き換えている途中に空に見えることがある
+- 単語登録の画面 (`/dictionary`) は、文字を入力する欄があるので、テキストパッドの補助アプリに置く (`textpad/src-tauri/src/dictionary.rs`)。
+  入力メソッドは `Request::Dictionary` で開くように頼むだけ。画面が書き換えるのは変えた行だけで、読めない行も残す
+  (`user_dictionary.rs` の `Document`)
 - キーの動作を変えたら、その動作を説明している 3 か所を合わせる。`README.md` のキー操作の表、
   設定画面の表 (`src/routes/settings`)、候補ウインドウの案内 (`src/routes/overlay`)
 - 変換器やそのコスト (`SOFT_BOUNDARY_COST` など) を変えたら、`kayoiji-cli evaluate` と `kayoiji-cli sentences` を実行して、

@@ -130,8 +130,12 @@ conversion and press Ctrl+Delete: only that candidate is forgotten, and the conv
 
 ## Register your own words
 
-Put product names, in-house terms and abbreviations that the dictionary does not have into `user_dictionary.tsv` in the
-Kayoiji data folder: one word per line, with the reading, the word, the part of speech and a comment separated by tabs.
+Add product names, in-house terms and abbreviations that the dictionary does not have. On macOS, choose 「単語登録…」 in
+the input menu to add, edit, remove, import and export words. In the text pad, the 「単語登録」 button opens the same window
+with the selected text filled in.
+
+The words are kept in `user_dictionary.tsv` in the Kayoiji data folder, which you can also edit yourself (on Windows there
+is no window for it): one word per line, with the reading, the word, the part of speech and a comment separated by tabs.
 It is the format that the dictionary tools of Google Japanese Input and Mozc export, so an exported file works as it is.
 
 ```

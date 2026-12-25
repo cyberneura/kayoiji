@@ -60,6 +60,8 @@ enum Change {
     Phrase(Phrase),
     ForgetPhrase(String),
     ForgetSurface { reading: String, surface: String },
+    /// 登録を消した語の `(読み, 表記)`。
+    ForgetWords(Vec<(String, String)>),
     ForgetAll,
 }
 
@@ -223,6 +225,11 @@ impl Learning {
         })
     }
 
+    /// 登録を消した語 `(読み, 表記)` を使って確定した表記を忘れる。残すと、登録を消した後も候補に出続ける。
+    pub fn forget_words(&mut self, words: Vec<(String, String)>) -> io::Result<()> {
+        self.record(Change::ForgetWords(words))
+    }
+
     /// すべての記録を忘れる。
     pub fn forget_all(&mut self) -> io::Result<()> {
         self.record(Change::ForgetAll)
@@ -321,6 +328,24 @@ impl Learning {
                     changed |= self.apply(&Change::ForgetPhrase(reading));
                 }
                 changed
+            }
+            Change::ForgetWords(words) => {
+                let uses = |reading: &str, surface: &str| {
+                    words.iter().any(|(word, written)| reading.contains(word.as_str()) && surface.contains(written.as_str()))
+                };
+                let mut changed = false;
+                for (reading, surfaces) in &mut self.conversions {
+                    let count = surfaces.len();
+                    surfaces.retain(|surface| !uses(reading, surface));
+                    if surfaces.len() != count {
+                        self.picked.remove(reading);
+                        changed = true;
+                    }
+                }
+                self.conversions.retain(|_, surfaces| !surfaces.is_empty());
+                let count = self.phrases.len();
+                self.phrases.retain(|phrase| !phrase.words.iter().any(|word| words.contains(word)));
+                changed || self.phrases.len() != count
             }
             Change::ForgetAll => {
                 let changed = !self.conversions.is_empty() || !self.picked.is_empty() || !self.phrases.is_empty();

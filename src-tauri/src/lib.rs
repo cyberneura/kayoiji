@@ -24,6 +24,7 @@ use kayoiji_core::engine::Key;
 use kayoiji_core::engine::Engine;
 use kayoiji_core::learning::Learning;
 use kayoiji_core::resources::open_engine;
+use kayoiji_core::user_dictionary::USER_DICTIONARY_FILE;
 use serde::Serialize;
 use tauri::path::BaseDirectory;
 use tauri::{App, AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
@@ -280,7 +281,18 @@ fn setup(app: &mut App) -> Result<(), Box<dyn Error>> {
         eprintln!("kayoiji: {warning}");
     }
 
-    let engine = open_engine(&data_dir(app)?, learning, settings.engine_config())?;
+    let mut engine = open_engine(&data_dir(app)?, learning, settings.engine_config())?;
+    let user_dictionary = data_directory.join(USER_DICTIONARY_FILE);
+    engine.watch_user_dictionary(user_dictionary.clone());
+    let unreadable = engine.take_error().map(|error| error.to_string());
+    let skipped = engine
+        .user_dictionary_problems()
+        .iter()
+        .map(|problem| format!("{} の {} 行目: {}", user_dictionary.display(), problem.line, problem.reason));
+    for warning in unreadable.into_iter().chain(skipped) {
+        eprintln!("kayoiji: {warning}");
+        startup_warnings.push(warning);
+    }
     let view = engine.view();
     let engine = Arc::new(Mutex::new(engine));
 

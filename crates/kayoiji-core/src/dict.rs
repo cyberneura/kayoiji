@@ -14,7 +14,9 @@ use fst::raw::Output;
 use fst::MapBuilder;
 use memmap2::Mmap;
 
-const MAGIC: &[u8; 8] = b"KYJDICT2";
+use crate::user_dictionary::PartOfSpeech;
+
+const MAGIC: &[u8; 8] = b"KYJDICT3";
 const HEADER_LEN: usize = 56;
 const ENTRY_LEN: usize = 12;
 
@@ -25,6 +27,16 @@ fn is_kana_supplement(c: char) -> bool {
 
 /// Mozc の `id.def` で、未知語に割り当てる品詞。
 const UNKNOWN_POS: &str = "名詞,一般,*,*,*,*,*";
+
+/// 利用者が登録した語に、名詞のほかに割り当てる品詞。
+const REGISTERED_POS: [(PartOfSpeech, &str); 4] = [
+    (PartOfSpeech::ProperNoun, "名詞,固有名詞,一般,*,*,*,*"),
+    (PartOfSpeech::Person, "名詞,固有名詞,人名,一般,*,*,*"),
+    (PartOfSpeech::Place, "名詞,固有名詞,地域,一般,*,*,*"),
+    (PartOfSpeech::VerbalNoun, "名詞,サ変接続,*,*,*,*,*"),
+];
+/// 文脈 ID の種類 (`Dictionary::kinds`) で、付属語を表すビット。残りの上のビットは `REGISTERED_POS` の何番目か (1 から)。
+const FUNCTION_BIT: u8 = 1;
 
 /// 品詞が付属語 (直前の語と同じ文節に入る語) かどうか。`pos` は `id.def` の品詞の列。
 fn is_function_pos(pos: &str) -> bool {
@@ -95,8 +107,10 @@ pub struct Dictionary {
     entries: Range<usize>,
     strings: Range<usize>,
     connections: Range<usize>,
-    /// 文脈 ID ごとに、付属語なら 1。
-    functions: Range<usize>,
+    /// 文脈 ID ごとの種類 (`FUNCTION_BIT`)。
+    kinds: Range<usize>,
+    /// `REGISTERED_POS` のそれぞれの文脈 ID。辞書に無い品詞は、未知語の文脈 ID。
+    registered_ids: [u16; REGISTERED_POS.len()],
     id_count: usize,
     entry_count: usize,
     unknown_id: u16,
@@ -144,11 +158,11 @@ impl Dictionary {
         let entries = section(24)?;
         let strings = section(32)?;
         let connections = section(40)?;
-        let functions = section(48)?;
+        let kinds = section(48)?;
         let connections_len = id_count.checked_mul(id_count).and_then(|cells| cells.checked_mul(2));
-        if functions.end != bytes.len()
+        if kinds.end != bytes.len()
             || Some(connections.len()) != connections_len
-            || functions.len() != id_count
+            || kinds.len() != id_count
             || entries.len() % ENTRY_LEN != 0
             || usize::from(unknown_id) >= id_count
         {
@@ -166,6 +180,10 @@ impl Dictionary {
             }
         }
 
+        let registered_ids = std::array::from_fn(|index| {
+            let id = bytes[kinds.clone()].iter().position(|kind| usize::from(kind >> 1) == index + 1);
+            id.map_or(unknown_id, |id| id as u16)
+        });
         let entry_count = entries.len() / ENTRY_LEN;
         let data = Arc::new(data);
         let map = fst::Map::new(Section {
@@ -181,7 +199,8 @@ impl Dictionary {
             entries,
             strings,
             connections,
-            functions,
+            kinds,
+            registered_ids,
             id_count,
             entry_count,
             unknown_id,
@@ -196,7 +215,15 @@ impl Dictionary {
 
     /// 文脈 ID が付属語 (助詞・助動詞・接尾語など) のものかどうか。
     pub fn is_function(&self, id: u16) -> bool {
-        self.data.bytes()[self.functions.start + id as usize] != 0
+        self.data.bytes()[self.kinds.start + id as usize] & FUNCTION_BIT != 0
+    }
+
+    /// 利用者が登録した語の、品詞の文脈 ID。
+    pub fn registered_id(&self, pos: PartOfSpeech) -> u16 {
+        REGISTERED_POS
+            .iter()
+            .position(|(known, _)| *known == pos)
+            .map_or(self.unknown_id, |index| self.registered_ids[index])
     }
 
     /// 未知語のノードに使う文脈 ID。
@@ -299,7 +326,7 @@ struct SourceEntry {
 pub struct DictionaryBuilder {
     entries: Vec<SourceEntry>,
     connections: Vec<i16>,
-    functions: Vec<u8>,
+    kinds: Vec<u8>,
     id_count: usize,
     unknown_id: u16,
 }
@@ -311,7 +338,7 @@ impl DictionaryBuilder {
         Self {
             entries: Vec::new(),
             connections,
-            functions: vec![0; id_count],
+            kinds: vec![0; id_count],
             id_count,
             unknown_id,
         }
@@ -319,7 +346,14 @@ impl DictionaryBuilder {
 
     /// 文脈 ID を付属語として登録する。
     pub fn mark_function(&mut self, id: u16) {
-        self.functions[id as usize] = 1;
+        self.kinds[id as usize] |= FUNCTION_BIT;
+    }
+
+    /// `pos` で登録した語に割り当てる文脈 ID を決める。
+    pub fn mark_registered(&mut self, id: u16, pos: PartOfSpeech) {
+        if let Some(index) = REGISTERED_POS.iter().position(|(known, _)| *known == pos) {
+            self.kinds[id as usize] |= (index as u8 + 1) << 1;
+        }
     }
 
     /// 読みから表記を引くだけの辞書を作る。連接コストを持たず、かな漢字変換には使わない。
@@ -366,6 +400,7 @@ impl DictionaryBuilder {
 
         let mut unknown_id = None;
         let mut function_ids = Vec::new();
+        let mut registered = Vec::new();
         for line in BufReader::new(File::open(dir.join("id.def"))?).lines() {
             let line = line?;
             let Some((id, pos)) = line.split_once(' ') else {
@@ -380,6 +415,7 @@ impl DictionaryBuilder {
             if is_function_pos(pos) {
                 function_ids.push(id);
             }
+            registered.extend(REGISTERED_POS.iter().filter(|(_, name)| *name == pos).map(|(pos, _)| (id, *pos)));
         }
         let unknown_id = unknown_id.ok_or_else(|| invalid(format!("id.def has no entry for {UNKNOWN_POS}")))?;
 
@@ -408,6 +444,9 @@ impl DictionaryBuilder {
         let mut builder = Self::new(id_count, connections, unknown_id);
         for id in function_ids {
             builder.mark_function(id);
+        }
+        for (id, pos) in registered {
+            builder.mark_registered(id, pos);
         }
         for number in 0..10 {
             let path = dir.join(format!("dictionary{number:02}.txt"));
@@ -509,7 +548,7 @@ impl DictionaryBuilder {
                 + records.len()
                 + strings.len()
                 + self.connections.len() * 2
-                + self.functions.len(),
+                + self.kinds.len(),
         );
         output.extend_from_slice(MAGIC);
         output.extend_from_slice(&(self.id_count as u32).to_le_bytes());
@@ -519,14 +558,14 @@ impl DictionaryBuilder {
         output.extend_from_slice(&(records.len() as u64).to_le_bytes());
         output.extend_from_slice(&(strings.len() as u64).to_le_bytes());
         output.extend_from_slice(&((self.connections.len() * 2) as u64).to_le_bytes());
-        output.extend_from_slice(&(self.functions.len() as u64).to_le_bytes());
+        output.extend_from_slice(&(self.kinds.len() as u64).to_le_bytes());
         output.extend_from_slice(&fst_bytes);
         output.extend_from_slice(&records);
         output.extend_from_slice(&strings);
         for cost in &self.connections {
             output.extend_from_slice(&cost.to_le_bytes());
         }
-        output.extend_from_slice(&self.functions);
+        output.extend_from_slice(&self.kinds);
         output
     }
 }

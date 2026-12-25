@@ -17,3 +17,4 @@ pub mod simulate;
 pub mod suggest;
 pub mod textpad;
 mod typo;
+pub mod user_dictionary;

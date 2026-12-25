@@ -55,6 +55,9 @@ enum Command {
         /// 打鍵の間隔 (ミリ秒)。
         #[arg(long, default_value_t = 50)]
         interval: u64,
+        /// 登録した語のファイル (`user_dictionary.tsv`)。
+        #[arg(long)]
+        user_dictionary: Option<PathBuf>,
     },
     /// 変換の精度を、Mozc の評価データで測る。
     Evaluate {
@@ -113,8 +116,19 @@ fn main() -> io::Result<()> {
             }
             Ok(())
         }
-        Command::Type { script, interval } => {
-            let mut simulator = Simulator::new(load_engine(&cli.data)?);
+        Command::Type {
+            script,
+            interval,
+            user_dictionary,
+        } => {
+            let mut engine = load_engine(&cli.data)?;
+            if let Some(path) = user_dictionary {
+                engine.watch_user_dictionary(path);
+                for problem in engine.user_dictionary_problems() {
+                    eprintln!("line {}: {}", problem.line, problem.reason);
+                }
+            }
+            let mut simulator = Simulator::new(engine);
             simulator.interval_ms = interval;
             simulator.run(&script);
             println!("{}", simulator.text);

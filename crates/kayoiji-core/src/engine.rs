@@ -9,7 +9,9 @@
 //!
 //! 直接入力 (`InputMode::Direct`) の間は、入力モードを切り替えるキー以外の打鍵をそのまま入力先へ通す。
 
+use std::collections::HashSet;
 use std::io;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +20,7 @@ use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
 use crate::learning::{Learning, Retain};
 use crate::romaji::{kana_reading, RomajiTable};
+use crate::user_dictionary::{Problem, UserWord, Watched};
 
 /// 区切り直した範囲を 1 語として覚える時の、読みの長さの上限 (文字数)。前の文節を区切り直すと後ろの
 /// 文節も変換し直されるので、文の大半が 1 つの範囲になることがある。それは語ではないので覚えない。
@@ -748,6 +751,11 @@ pub struct Engine {
     advised: bool,
     /// 学習の内容が変わるたびに増える番号 (`Engine::learning_revision`)。
     learning_revision: u64,
+    /// 利用者が登録した語のファイル (`Engine::watch_user_dictionary`)。
+    user_dictionary: Option<Watched>,
+    /// 今使っている登録した語。
+    registered: Vec<UserWord>,
+    user_dictionary_problems: Vec<Problem>,
 }
 
 impl Engine {
@@ -768,8 +776,67 @@ impl Engine {
             last_henkan_ms: None,
             advised: false,
             learning_revision: 0,
+            user_dictionary: None,
+            registered: Vec::new(),
+            user_dictionary_problems: Vec::new(),
             config,
         }
+    }
+
+    /// 利用者が登録した語をファイルから読む。変わったら、次に入力を始める時に読み直す。
+    /// 読めなかった時は、`take_error` で原因を返す。
+    pub fn watch_user_dictionary(&mut self, path: PathBuf) {
+        self.user_dictionary = Some(Watched::new(path));
+        self.reload_user_dictionary();
+    }
+
+    /// 登録した語のファイルの、読めずに飛ばした行。
+    pub fn user_dictionary_problems(&self) -> &[Problem] {
+        &self.user_dictionary_problems
+    }
+
+    /// 登録した語のファイルが変わっていれば読み直す。入力の途中では呼ばない。区切りや候補が、途中で変わる。
+    fn reload_user_dictionary(&mut self) {
+        let Some(file) = &mut self.user_dictionary else {
+            return;
+        };
+        match file.read_if_changed() {
+            None => {}
+            Some(Ok(parsed)) => {
+                self.user_dictionary_problems = parsed.problems;
+                // ファイルごと無くなった時は、登録を消したことにしない。置き換えている途中かもしれない。
+                let deleted = file.exists();
+                self.register(parsed.words, deleted);
+            }
+            // 書き込みの途中かもしれないので、前に読んだ語を使い続ける。
+            Some(Err(error)) => {
+                let error = io::Error::new(error.kind(), format!("{}: {error}", file.path().display()));
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    /// 登録した語を差し替える。`forget` なら、無くなった語を使って確定した表記を、学習からも忘れる。
+    fn register(&mut self, words: Vec<UserWord>, forget: bool) {
+        if words == self.registered {
+            return;
+        }
+        let kept: HashSet<(&str, &str)> = words.iter().map(|word| (word.reading.as_str(), word.surface.as_str())).collect();
+        let removed: Vec<(String, String)> = self
+            .registered
+            .iter()
+            .filter(|word| !kept.contains(&(word.reading.as_str(), word.surface.as_str())))
+            .map(|word| (word.reading.clone(), word.surface.clone()))
+            .collect();
+        self.converter.register(&words);
+        self.registered = words;
+        if forget && !removed.is_empty() {
+            let saved = self.learning.forget_words(removed);
+            self.learning_saved(saved);
+        }
+        self.learning_revision += 1;
+        // 登録した語を含む覚えた語は、登録した語を引けるようになってから覚えさせる。
+        self.relearn_phrases();
     }
 
     /// 設定を差し替える。入力中の文字列は変えない。
@@ -1019,6 +1086,9 @@ impl Engine {
         self.last_henkan_ms = None;
         if let Some(output) = self.leave_japanese_for_english(key) {
             return output;
+        }
+        if matches!((&self.state, key), (State::Idle, Key::Char(_))) {
+            self.reload_user_dictionary();
         }
         let state = std::mem::replace(&mut self.state, State::Idle);
         let step = match state {
@@ -1781,11 +1851,14 @@ impl Engine {
             segments.iter().map(ConvertingSegment::surface).collect()
         };
         let (before, after) = (text(&converting.segments), text(&segments));
+        // 登録した語も同じ。
         let keeps_phrases = self
             .learning
             .phrase_surfaces()
             .filter(|(phrase, _)| reading.contains(phrase))
-            .all(|(_, surface)| after.matches(surface).count() >= before.matches(surface).count());
+            .map(|(_, surface)| surface)
+            .chain(self.converter.registered_in(reading))
+            .all(|surface| after.matches(surface).count() >= before.matches(surface).count());
         if !keeps_choices || !keeps_phrases {
             return None;
         }
@@ -2741,6 +2814,121 @@ pub(crate) mod tests {
         // Assert
         assert!(!simulator.engine.learning.is_picked("あめ"));
         assert!(!simulator.engine.learning.remembers("あめ", &picked));
+    }
+
+    /// `user_dictionary.tsv` の内容 `text` を登録した語にしたエンジン。
+    fn simulator_with_words(text: &str) -> Simulator {
+        let mut simulator = simulator();
+        simulator.engine.register(crate::user_dictionary::parse(text).words, true);
+        simulator
+    }
+
+    #[test]
+    fn a_registered_word_is_converted_alone_with_particles_and_inside_a_sentence() {
+        for (script, expected) in [
+            ("kayoizi ", "Kayoiji"),
+            ("kayoiziwo ", "Kayoijiを"),
+            ("watashinokayoizigataberu ", "私のKayoijiが食べる"),
+            ("kyouhakayoizidesu ", "今日はKayoijiです"),
+        ] {
+            let mut simulator = simulator_with_words("かよいじ\tKayoiji\t固有名詞\n");
+            simulator.run(script);
+            assert_eq!(simulator.text, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn every_word_registered_for_a_reading_is_a_candidate() {
+        // Arrange: 辞書にある読みにも登録できる
+        let mut simulator = simulator_with_words("あめ\tAMeDAS\t名詞\nあめ\tアメ株\t名詞\n");
+
+        // Act
+        simulator.run("ame ");
+
+        // Assert
+        let candidates = simulator.engine.view().candidates;
+        assert_eq!(candidates[..2], ["AMeDAS", "アメ株"]);
+        assert!(candidates.contains(&"雨".to_string()));
+    }
+
+    #[test]
+    fn an_abbreviation_is_used_only_for_the_whole_reading() {
+        let words = "かね\tよろしくお願いします。\t短縮よみ\n";
+        for (script, expected) in [("kane ", "よろしくお願いします。"), ("kanewo ", "鐘を")] {
+            let mut simulator = simulator_with_words(words);
+            simulator.run(script);
+            assert_eq!(simulator.text, expected, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_registered_word_stays_when_the_learning_is_forgotten() {
+        // Arrange
+        let mut simulator = simulator_with_words("かよいじ\tKayoiji\t固有名詞\n");
+        simulator.run("kayoiziwo {enter}kayoizi {forget}{enter}");
+
+        // Act
+        simulator.engine.forget_learning().expect("in memory");
+        simulator.clear();
+        simulator.run("kayoiziwo ");
+
+        // Assert
+        assert_eq!(simulator.text, "Kayoijiを");
+    }
+
+    #[test]
+    fn a_removed_word_is_no_longer_a_candidate_even_after_it_was_used() {
+        // Arrange: 単独でも助詞付きでも確定して、学習にも覚えさせる
+        let mut simulator = simulator_with_words("かよいじ\tKayoiji\t固有名詞\n");
+        simulator.run("kayoizi {enter}kayoiziwo {enter}");
+        assert!(simulator.engine.learning.remembers("かよいじを", "Kayoijiを"));
+        simulator.clear();
+
+        // Act
+        simulator.engine.register(Vec::new(), true);
+
+        // Assert
+        for script in ["kayoizi ", "{esc}{esc}kayoiziwo "] {
+            simulator.run(script);
+            let candidates = simulator.engine.view().candidates;
+            assert!(!candidates.iter().any(|candidate| candidate.contains("Kayoiji")), "{candidates:?}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_registered_words_is_read_again_when_typing_starts() {
+        // Arrange
+        let directory = std::env::temp_dir().join(format!("kayoiji-engine-{}-registered", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let path = directory.join("user_dictionary.tsv");
+        let mut simulator = simulator();
+        simulator.engine.watch_user_dictionary(path.clone());
+        simulator.run("kayoizi ");
+        assert!(!simulator.text.contains("Kayoiji"));
+
+        // Act: 変換している間に登録して、次の入力を始める
+        std::fs::create_dir_all(&directory).expect("directory");
+        std::fs::write(&path, "かよいじ\tKayoiji\t固有名詞\n読めない行\n").expect("written");
+        simulator.run("{esc}{esc}kayoizi ");
+
+        // Assert
+        assert_eq!(simulator.text, "Kayoiji");
+        assert_eq!(simulator.engine.user_dictionary_problems()[0].line, 2);
+        assert!(simulator.engine.take_error().is_none());
+    }
+
+    #[test]
+    fn a_registered_word_is_not_replaced_by_the_model() {
+        // Arrange
+        let mut simulator = simulator_with_words("きょう\tKyo\t固有名詞\n");
+        simulator.run("kyouhahare ");
+        assert_eq!(simulator.text, "Kyoは晴れ");
+
+        // Act
+        let replaced = simulator.engine.prefer_conversion("きょうははれ", "今日は晴れ", 10);
+
+        // Assert
+        assert_eq!(replaced, None);
     }
 
     #[test]

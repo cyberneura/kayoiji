@@ -14,6 +14,8 @@ const KEY_F7: u16 = 98;
 const KEY_JIS_EISU: u16 = 102;
 const KEY_JIS_KANA: u16 = 104;
 const KEY_F10: u16 = 109;
+const KEY_HOME: u16 = 115;
+const KEY_END: u16 = 119;
 const KEY_LEFT: u16 = 123;
 const KEY_RIGHT: u16 = 124;
 const KEY_DOWN: u16 = 125;
@@ -34,6 +36,14 @@ pub struct KeyPress {
 /// `mode` によって意味が変わるキーがある。
 pub fn translate(press: KeyPress, mode: Mode) -> Key {
     if press.option || press.command {
+        // かなの入力中のほかは、入力先のショートカット。
+        if mode == Mode::Composing && press.command && !press.option && !press.control && !press.shift {
+            match press.key_code {
+                KEY_LEFT => return Key::Home,
+                KEY_RIGHT => return Key::End,
+                _ => {}
+            }
+        }
         return Key::Other;
     }
     if press.control {
@@ -60,6 +70,8 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
         KEY_RIGHT if press.shift => Key::ShiftRight,
         KEY_LEFT => Key::Left,
         KEY_RIGHT => Key::Right,
+        KEY_HOME if mode == Mode::Composing && !press.shift => Key::Home,
+        KEY_END if mode == Mode::Composing && !press.shift => Key::End,
         // JIS 配列の「かな」「英数」。PC 用のキーボードの「変換」「無変換」も、macOS では同じキーとして届く。
         KEY_JIS_KANA => Key::Henkan,
         KEY_JIS_EISU => Key::Muhenkan,
@@ -134,6 +146,24 @@ mod tests {
             ..character('E')
         };
         assert!(matches(press, &shortcut));
+    }
+
+    #[test]
+    fn command_arrows_move_the_caret_only_while_typing_kana() {
+        let command = |key_code| KeyPress {
+            command: true,
+            ..code(key_code)
+        };
+        assert_eq!(translate(command(KEY_LEFT), Mode::Composing), Key::Home);
+        assert_eq!(translate(command(KEY_RIGHT), Mode::Composing), Key::End);
+        assert_eq!(translate(code(KEY_HOME), Mode::Composing), Key::Home);
+        assert_eq!(translate(code(KEY_END), Mode::Composing), Key::End);
+        for mode in [Mode::Direct, Mode::Converting, Mode::Emoji, Mode::Menu] {
+            assert_eq!(translate(command(KEY_LEFT), mode), Key::Other);
+            assert_eq!(translate(code(KEY_HOME), mode), Key::Other);
+        }
+        let shifted = KeyPress { shift: true, ..command(KEY_LEFT) };
+        assert_eq!(translate(shifted, Mode::Composing), Key::Other);
     }
 
     #[test]

@@ -217,6 +217,7 @@
         <div class="flex items-center gap-2">
           <KeyHint key="Space" label="変換" />
           <KeyHint key="かな" label="文節の区切り" />
+          <KeyHint key="← →" label="途中を直す" />
           <KeyHint key="Enter" label="確定" />
           <KeyHint key="Esc" label="取消" />
           {#if textpadKey}<KeyHint key={textpadKey} label="テキストパッド" />{/if}

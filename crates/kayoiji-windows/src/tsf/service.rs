@@ -377,7 +377,7 @@ impl TextService_Impl {
                 range.SetText(cookie, 0, &text)?;
                 let caret = range.Clone()?;
                 match output.caret {
-                    // 文節を打ち直している間は、後ろの文節の手前にキャレットを置く。
+                    // 文節を打ち直している間や、かなの途中を直している間は、その位置にキャレットを置く。
                     Some(position) => {
                         let units: usize = output.preedit.chars().take(position).map(char::len_utf16).sum();
                         let mut moved = 0;

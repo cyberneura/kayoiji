@@ -1114,8 +1114,8 @@ fn apply(client: &AnyObject, output: Output) {
     let text = NSString::from_str(&output.preedit);
     let utf16_len =
         |skip: usize, take: usize| -> usize { output.preedit.chars().skip(skip).take(take).map(char::len_utf16).sum() };
-    // 変換中は、候補を選んでいる文節を選択範囲として示す。文節を打ち直している間は、打っているかなの後ろに
-    // キャレットを置く。それ以外は末尾に置く。
+    // 変換中は、候補を選んでいる文節を選択範囲として示す。文節を打ち直している間や、かなの途中を直している間は、
+    // 打っている位置にキャレットを置く。それ以外は末尾に置く。
     let selection = match (output.caret, output.focus) {
         (Some(caret), _) => NSRange::new(utf16_len(0, caret), 0),
         (None, Some((start, length))) => NSRange::new(utf16_len(0, start), utf16_len(start, length)),

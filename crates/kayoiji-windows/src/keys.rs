@@ -7,6 +7,8 @@ pub const VK_TAB: u16 = 0x09;
 pub const VK_RETURN: u16 = 0x0D;
 pub const VK_ESCAPE: u16 = 0x1B;
 pub const VK_SPACE: u16 = 0x20;
+pub const VK_END: u16 = 0x23;
+pub const VK_HOME: u16 = 0x24;
 pub const VK_LEFT: u16 = 0x25;
 pub const VK_UP: u16 = 0x26;
 pub const VK_RIGHT: u16 = 0x27;
@@ -105,6 +107,9 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
         VK_RIGHT if stroke.shift => Key::ShiftRight,
         VK_LEFT => Key::Left,
         VK_RIGHT => Key::Right,
+        // かなの入力中のほかは、入力先のキー。
+        VK_HOME if mode == Mode::Composing && !stroke.shift => Key::Home,
+        VK_END if mode == Mode::Composing && !stroke.shift => Key::End,
         VK_F7 => Key::Katakana,
         VK_F10 => Key::ForceEnglish,
         _ => match stroke.character {
@@ -181,6 +186,18 @@ mod tests {
         };
         assert_eq!(translate(shift_left, Mode::Converting), Mapped::Engine(Key::ShiftLeft));
         assert_eq!(translate(KeyStroke::new(VK_RIGHT), Mode::Converting), Mapped::Engine(Key::Right));
+    }
+
+    #[test]
+    fn home_and_end_move_the_caret_only_while_typing_kana() {
+        assert_eq!(translate(KeyStroke::new(VK_HOME), Mode::Composing), Mapped::Engine(Key::Home));
+        assert_eq!(translate(KeyStroke::new(VK_END), Mode::Composing), Mapped::Engine(Key::End));
+        assert_eq!(translate(KeyStroke::new(VK_HOME), Mode::Converting), Mapped::Engine(Key::Other));
+        let shifted = KeyStroke {
+            shift: true,
+            ..KeyStroke::new(VK_END)
+        };
+        assert_eq!(translate(shifted, Mode::Composing), Mapped::Engine(Key::Other));
     }
 
     #[test]

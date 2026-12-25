@@ -113,6 +113,8 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   変換の結果を変えるのは後者だけなので、覚える条件 (`Engine::learn_phrase`) やコスト (`PHRASE_COST`) を
   変えたら、実辞書で確かめる (`kayoiji-cli type` で区切り直して確定し、続けて別の読みを変換する)。
   テスト用の辞書と実辞書では、付属語の範囲が違う (実辞書は「路」のような接尾語も付属語)
+- 覚えた表記を忘れる操作 (`Key::Forget`、`Learning::forget_surface`) は、文節で選んだ表記と、その表記を作っている語の両方を消す。
+  どの語を消すかは、変更を重ねる記録の側で決める (`Phrase::makes`)。候補の印 (`View::learned`) も同じ判定 (`Learning::remembers`) を使う
 - キーの動作を変えたら、その動作を説明している 3 か所を合わせる。`README.md` のキー操作の表、
   設定画面の表 (`src/routes/settings`)、候補ウインドウの案内 (`src/routes/overlay`)
 - 変換器やそのコスト (`SOFT_BOUNDARY_COST` など) を変えたら、`kayoiji-cli evaluate` と `kayoiji-cli sentences` を実行して、

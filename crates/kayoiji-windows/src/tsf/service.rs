@@ -457,6 +457,7 @@ impl TextService_Impl {
             };
             match keys::translate(stroke, engine.view().mode) {
                 Mapped::Modifier => return false,
+                Mapped::Swallow => return true,
                 Mapped::Toggle if engine.input_mode() == InputMode::Direct => Key::Henkan,
                 Mapped::Toggle => Key::Muhenkan,
                 Mapped::Engine(key) => key,
@@ -538,7 +539,8 @@ impl TextService_Impl {
             Some(decision) => decision,
             None if self.decide(context, wparam, lparam) => match take() {
                 Some(decision) => decision,
-                None => return false,
+                // エンジンに渡さずに使う打鍵 (`Mapped::Swallow`)。
+                None => return true,
             },
             None => return false,
         };

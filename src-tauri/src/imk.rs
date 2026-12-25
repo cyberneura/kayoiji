@@ -510,6 +510,10 @@ fn handle_key(event: &NSEvent, client: &AnyObject) -> bool {
     if key == Key::Henkan && press.repeat {
         return true;
     }
+    // 押し続けると、忘れるたびに選ばれる次の候補まで忘れてしまう。
+    if key == Key::Forget && press.repeat {
+        return true;
+    }
     // エンジンには渡さないが、入力先にも通さない。通すと、このキーで空白を入力する入力先がある。
     if key == Key::Henkan && settles_mode_switch() {
         return true;

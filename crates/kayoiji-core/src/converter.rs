@@ -326,11 +326,11 @@ impl<'a> Lattice<'a> {
                         best: i32::MAX,
                     });
                 }
-                let limit = (position + phrases.longest_registered).min(length);
+                let limit = (position + phrases.registered.longest).min(length);
                 let kana_end = (position..limit).find(|&index| !is_kana(chars[index])).unwrap_or(limit);
                 for end in position + 1..=kana_end {
                     let matched = &reading[start_offset..offsets[end]];
-                    let Some(words) = phrases.registered.get(matched) else {
+                    let Some(words) = phrases.registered.words.get(matched) else {
                         continue;
                     };
                     if Hints::crosses(&hints.hard, position, end) > 0 {
@@ -424,7 +424,7 @@ impl<'a> Lattice<'a> {
             }
             Surface::Registered(order) => {
                 let phrases = self.phrases.expect("a registered node exists only with phrases");
-                &phrases.registered[self.node_reading(node)][order].surface
+                &phrases.registered.words[self.node_reading(node)][order].surface
             }
         }
     }
@@ -592,14 +592,20 @@ struct Phrases {
     /// 覚えた語の読みの長さの上限 (文字数)。ラティスの各位置で、この長さまでの読みを引く。
     /// 語を忘れても縮めない。
     longest: usize,
-    registered: HashMap<String, Vec<Registered>>,
-    /// 登録した語の読みの長さの上限 (文字数)。
-    longest_registered: usize,
+    registered: Arc<RegisteredWords>,
+}
+
+/// 利用者が登録した語。読みから引く。
+#[derive(Default)]
+struct RegisteredWords {
+    words: HashMap<String, Vec<Registered>>,
+    /// 読みの長さの上限 (文字数)。
+    longest: usize,
 }
 
 impl Phrases {
     fn contains(&self, reading: &str) -> bool {
-        self.words.contains_key(reading) || self.registered.contains_key(reading)
+        self.words.contains_key(reading) || self.registered.words.contains_key(reading)
     }
 }
 
@@ -660,10 +666,9 @@ impl Converter {
 
     /// 利用者が登録した語を差し替える。短い読みの語も、同じ読みの辞書の語と並ぶ。
     pub fn register(&mut self, words: &[UserWord]) {
-        self.phrases.registered.clear();
-        self.phrases.longest_registered = 0;
+        let mut registered = RegisteredWords::default();
         for word in words {
-            let same = self.phrases.registered.entry(word.reading.clone()).or_default();
+            let same = registered.words.entry(word.reading.clone()).or_default();
             same.push(Registered {
                 surface: word.surface.clone(),
                 pos: word.pos,
@@ -671,20 +676,38 @@ impl Converter {
                 order: same.len(),
                 cost: OnceLock::new(),
             });
-            let length = word.reading.chars().count();
-            self.phrases.longest_registered = self.phrases.longest_registered.max(length);
+            registered.longest = registered.longest.max(word.reading.chars().count());
         }
+        self.phrases.registered = Arc::new(registered);
     }
 
-    /// 登録した語のうち、`reading` のどこかに読みが現れるものの表記。
-    pub fn registered_in(&self, reading: &str) -> Vec<&str> {
+    pub fn is_registered(&self, reading: &str, surface: &str) -> bool {
+        self.registered(reading, surface).is_some()
+    }
+
+    fn registered(&self, reading: &str, surface: &str) -> Option<&Registered> {
+        self.phrases.registered.words.get(reading)?.iter().find(|word| word.surface == surface)
+    }
+
+    /// `reading` を `surface` にした表記に使った、登録した語の `(読み, 表記)`。辞書にもある語は含めない。
+    /// 登録を消しても、その表記は辞書から作れる。
+    pub fn registered_word(&self, reading: &str, surface: &str) -> Option<(String, String)> {
+        self.registered_in(reading)
+            .into_iter()
+            .find(|(_, word, written)| surface.contains(written) && self.entry(word, written).is_none())
+            .map(|(_, word, written)| (word.to_string(), written.to_string()))
+    }
+
+    /// 登録した語のうち、`reading` のどこかに読みが現れるものの、現れる位置 (文字数) と読みと表記。
+    pub fn registered_in<'a>(&'a self, reading: &'a str) -> Vec<(usize, &'a str, &'a str)> {
         let offsets: Vec<usize> = reading.char_indices().map(|(offset, _)| offset).chain([reading.len()]).collect();
         let mut found = Vec::new();
         for begin in 0..offsets.len() {
-            let limit = (begin + self.phrases.longest_registered).min(offsets.len() - 1);
+            let limit = (begin + self.phrases.registered.longest).min(offsets.len() - 1);
             for end in begin + 1..=limit {
-                if let Some(words) = self.phrases.registered.get(&reading[offsets[begin]..offsets[end]]) {
-                    found.extend(words.iter().map(|word| word.surface.as_str()));
+                let matched = &reading[offsets[begin]..offsets[end]];
+                if let Some(words) = self.phrases.registered.words.get(matched) {
+                    found.extend(words.iter().map(|word| (begin, matched, word.surface.as_str())));
                 }
             }
         }
@@ -711,7 +734,12 @@ impl Converter {
                 function: self.dictionary.is_function(entry.lid),
             }]);
         }
-        // 覚えた語や登録した語を使わない並びを先に探す。使う並びは、登録した語を含む表記のためだけに調べる。
+        // 登録した語を使わない並びを先に探す。使う並びは、登録した語を含む表記のためだけに調べる。
+        // 覚えた語は使わない。覚えた語は辞書の語に分けられないので、同じ表記の並びを隠す。
+        let registered = Phrases {
+            registered: Arc::clone(&self.phrases.registered),
+            ..Phrases::default()
+        };
         let search = |phrases| {
             let lattice = Lattice::build(&self.dictionary, &self.technical, phrases, reading, false);
             let path = lattice
@@ -721,9 +749,9 @@ impl Converter {
                 .1;
             Some((lattice, path))
         };
-        let registered = !self.registered_in(reading).is_empty();
+        let uses_registered = !self.registered_in(reading).is_empty();
         let Some((lattice, path)) =
-            search(None).or_else(|| registered.then(|| search(Some(&self.phrases))).flatten())
+            search(None).or_else(|| uses_registered.then(|| search(Some(&registered))).flatten())
         else {
             let entry = self.borrowed_entry(reading, surface)?;
             return Some(vec![Word {
@@ -755,7 +783,7 @@ impl Converter {
 
     /// 登録した語を、辞書の語の形で返す。
     fn registered_entry(&self, reading: &str, surface: &str) -> Option<crate::dict::Entry<'_>> {
-        let word = self.phrases.registered.get(reading)?.iter().find(|word| word.surface == surface)?;
+        let word = self.registered(reading, surface)?;
         Some(crate::dict::Entry {
             lid: word.id,
             rid: word.id,
@@ -1188,6 +1216,10 @@ impl Converter {
         let mut candidates: Vec<Candidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut push = |candidates: &mut Vec<Candidate>, surface: String, learnable: bool| {
+            // 短縮よみは、読み全体の時だけ先頭に出す。覚えると、文の途中の文節でも先頭に出る。
+            let registered = self.registered(reading, &surface);
+            let abbreviation = registered.is_some_and(|word| word.pos == PartOfSpeech::Abbreviation);
+            let learnable = learnable && !abbreviation;
             if seen.insert(surface.clone()) {
                 candidates.push(Candidate { surface, learnable });
             }
@@ -1210,7 +1242,7 @@ impl Converter {
             push(&mut candidates, conversion.surface.clone(), true);
         }
         // 読みを変換した上位に入らなかった、登録した語。
-        for word in self.phrases.registered.get(reading).into_iter().flatten() {
+        for word in self.phrases.registered.words.get(reading).into_iter().flatten() {
             push(&mut candidates, word.surface.clone(), true);
         }
         if let Some(range) = self.dictionary.lookup(reading) {

@@ -17,6 +17,8 @@ pub const USER_DICTIONARY_FILE: &str = "user_dictionary.tsv";
 /// 読みの長さの上限 (文字数)。変換のたびに、読みの各位置からこの長さまでを引く。
 pub const READING_MAX_CHARS: usize = 60;
 pub const SURFACE_MAX_CHARS: usize = 300;
+/// ファイルの大きさの上限。打鍵の処理の中で読むので、辞書ではない大きなファイルで打鍵を止めない。
+pub const FILE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// 登録した語の品詞。前後の語とのつながりを決める。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -275,9 +277,12 @@ fn same(a: &UserWord, b: &UserWord) -> bool {
 
 /// UTF-8 か、BOM の付いた UTF-16 のファイルの中身を文字列にする。
 pub fn decode(bytes: &[u8]) -> io::Result<String> {
-    let units = |order: fn([u8; 2]) -> u16| bytes[2..].as_chunks::<2>().0.iter().map(|&pair| order(pair)).collect::<Vec<u16>>();
+    let units = |order: fn([u8; 2]) -> u16| -> Vec<u16> {
+        bytes[2..].as_chunks::<2>().0.iter().map(|&pair| order(pair)).collect()
+    };
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "UTF-8 でも UTF-16 でもない");
     match bytes {
+        [0xff, 0xfe, ..] | [0xfe, 0xff, ..] if !bytes.len().is_multiple_of(2) => Err(invalid()),
         [0xff, 0xfe, ..] => String::from_utf16(&units(u16::from_le_bytes)).map_err(|_| invalid()),
         [0xfe, 0xff, ..] => String::from_utf16(&units(u16::from_be_bytes)).map_err(|_| invalid()),
         _ => String::from_utf8(bytes.to_vec()).map_err(|_| invalid()),
@@ -286,9 +291,17 @@ pub fn decode(bytes: &[u8]) -> io::Result<String> {
 
 /// ファイルが無ければ、空の辞書として読む。
 pub fn load(path: &Path) -> io::Result<Parsed> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(parse(&decode(&bytes)?)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Parsed::default()),
+    Ok(parse(&read(path)?))
+}
+
+fn read(path: &Path) -> io::Result<String> {
+    let invalid = |message: &str| io::Error::new(io::ErrorKind::InvalidData, message);
+    match fs::metadata(path) {
+        // 名前付きパイプなどは、読むと書き手が現れるまで止まる。
+        Ok(metadata) if !metadata.is_file() => Err(invalid("ファイルではない")),
+        Ok(metadata) if metadata.len() > FILE_MAX_BYTES as u64 => Err(invalid("ファイルが大きすぎる")),
+        Ok(_) => decode(&fs::read(path)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         Err(error) => Err(error),
     }
 }
@@ -314,11 +327,7 @@ impl Watched {
         &self.path
     }
 
-    pub fn exists(&self) -> bool {
-        self.stamp.is_some()
-    }
-
-    /// 前に読んだ時から変わっていれば読む。
+    /// 前に読んだ時から変わっていれば読む。読めなかった時は、次も読んでみる。
     pub fn read_if_changed(&mut self) -> Option<io::Result<Parsed>> {
         let stamp = fs::metadata(&self.path)
             .ok()
@@ -327,9 +336,10 @@ impl Watched {
             return None;
         }
         // 読む前の状態を覚える。読んでいる間に書き換えられたら、次に読み直す。
-        self.read_once = true;
         self.stamp = stamp;
-        Some(load(&self.path))
+        let loaded = load(&self.path);
+        self.read_once = loaded.is_ok();
+        Some(loaded)
     }
 }
 
@@ -451,5 +461,7 @@ mod tests {
         bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
         assert_eq!(decode(&bytes).expect("UTF-16"), text);
         assert!(decode(&[0x82, 0xa0]).is_err());
+        bytes.push(0);
+        assert!(decode(&bytes).is_err());
     }
 }

@@ -60,7 +60,7 @@ impl Retain {
 enum Change {
     /// `picked` は、利用者が候補を選び直したかどうか。出たままの表記を確定した時は false。
     /// `registered` は、表記に使った、利用者が登録した語の `(読み, 表記)`。
-    Conversion { reading: String, surface: String, picked: bool, registered: Option<(String, String)> },
+    Conversion { reading: String, surface: String, picked: bool, registered: Vec<(String, String)> },
     RetainConversions { reading: String, retain: Retain },
     Phrase(Phrase),
     ForgetPhrase(String),
@@ -78,10 +78,10 @@ pub struct Learning {
     #[serde(default)]
     picked: BTreeSet<String>,
     /// `conversions` の表記のうち、利用者が登録した語を使ったものと、その語の `(読み, 表記)`。読み、表記の順に引く。
-    /// 登録を消した語を使った表記は、記録から消さずに、使う時に除く (`Learning::registered_word`)。登録した語のファイルは、
+    /// 登録を消した語を使った表記は、記録から消さずに、使う時に除く (`Learning::registered_words`)。登録した語のファイルは、
     /// 書き換えている途中に空に見えることがあり、そこで消すと、書き終わった後も戻らない。
     #[serde(default)]
-    registered: BTreeMap<String, BTreeMap<String, (String, String)>>,
+    registered: BTreeMap<String, BTreeMap<String, Vec<(String, String)>>>,
     /// 新しく覚えたものが先頭。読みは重複しない。
     #[serde(default)]
     phrases: Vec<Phrase>,
@@ -175,12 +175,12 @@ impl Learning {
 
     /// 文節で確定した表記を記録する。出たままの表記を確定した時に使う。
     pub fn record_conversion(&mut self, reading: &str, surface: &str) -> io::Result<()> {
-        self.record_choice(reading, surface, false, None)
+        self.record_choice(reading, surface, false, Vec::new())
     }
 
     /// 文節で、利用者が候補を選び直して確定した表記を記録する。
     pub fn record_pick(&mut self, reading: &str, surface: &str) -> io::Result<()> {
-        self.record_choice(reading, surface, true, None)
+        self.record_choice(reading, surface, true, Vec::new())
     }
 
     /// 文節で確定した表記を記録する。`picked` は候補を選び直したかどうか、`registered` は表記に使った登録した語。
@@ -189,7 +189,7 @@ impl Learning {
         reading: &str,
         surface: &str,
         picked: bool,
-        registered: Option<(String, String)>,
+        registered: Vec<(String, String)>,
     ) -> io::Result<()> {
         self.record(Change::Conversion {
             reading: reading.to_string(),
@@ -200,8 +200,8 @@ impl Learning {
     }
 
     /// `reading` の文節で確定した表記 `surface` に使った、利用者が登録した語の `(読み, 表記)`。
-    pub fn registered_word(&self, reading: &str, surface: &str) -> Option<&(String, String)> {
-        self.registered.get(reading)?.get(surface)
+    pub fn registered_words(&self, reading: &str, surface: &str) -> &[(String, String)] {
+        self.registered.get(reading).and_then(|surfaces| surfaces.get(surface)).map_or(&[], Vec::as_slice)
     }
 
     /// `reading` の文節で、利用者が候補を選び直して確定したことがあるかどうか。
@@ -289,7 +289,7 @@ impl Learning {
                 let conflicting = self.phrase(reading).is_some_and(|known| known != surface);
                 let forgotten = conflicting && self.apply(&Change::ForgetPhrase(reading.clone()));
                 let marked = *picked && self.picked.insert(reading.clone());
-                let marked = self.mark_registered(reading, surface, registered.as_ref()) || marked;
+                let marked = self.mark_registered(reading, surface, registered) || marked;
                 let surfaces = self.conversions.entry(reading.clone()).or_default();
                 if surfaces.first() == Some(surface) {
                     return forgotten || marked;
@@ -369,15 +369,16 @@ impl Learning {
     }
 
     /// 表記に使った登録した語を覚えて、記録が変わったかどうかを返す。
-    fn mark_registered(&mut self, reading: &str, surface: &str, word: Option<&(String, String)>) -> bool {
-        if self.registered_word(reading, surface) == word {
+    fn mark_registered(&mut self, reading: &str, surface: &str, words: &[(String, String)]) -> bool {
+        if self.registered_words(reading, surface) == words {
             return false;
         }
         let surfaces = self.registered.entry(reading.to_string()).or_default();
-        match word {
-            Some(word) => surfaces.insert(surface.to_string(), word.clone()),
-            None => surfaces.remove(surface),
-        };
+        if words.is_empty() {
+            surfaces.remove(surface);
+        } else {
+            surfaces.insert(surface.to_string(), words.to_vec());
+        }
         true
     }
 

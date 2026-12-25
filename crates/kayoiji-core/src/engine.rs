@@ -1056,7 +1056,7 @@ impl Engine {
             };
         }
         // 「かな」は、かよいじメニューで前の入力を変換し直すことがある。
-        if self.menu.is_none() && matches!((&self.state, key), (State::Idle, Key::Char(_) | Key::Henkan)) {
+        if self.menu.is_none() && matches!((&self.state, key), (State::Idle, Key::Henkan)) {
             self.reload_user_dictionary();
         }
         if self.menu.is_some() {
@@ -1311,6 +1311,7 @@ impl Engine {
         let Key::Char(c) = key else {
             return Step::pass();
         };
+        self.reload_user_dictionary();
         self.state = State::Composing(Composing::typing(c, time_ms));
         Step::consume()
     }
@@ -1536,7 +1537,7 @@ impl Engine {
                     let trailing = index + 1 < count && !plan.english.iter().any(|(at, _)| *at == begin);
                     spaced(word, rest, index > 0, trailing)
                 }
-                None => self.learning.conversions(&reading).first().cloned().unwrap_or(surface),
+                None => self.usable_conversions(&reading).into_iter().next().unwrap_or(surface),
             };
             composing.live.push(shown);
         }
@@ -1602,6 +1603,7 @@ impl Engine {
             let converted = self.converter.segments_with(&plan.reading, &plan.hints);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
+        self.drop_abbreviations(&mut segments);
         self.space_english(&mut segments, &plan.english, false);
         let converted_ends = if form != Form::Words { Vec::new() } else { segment_ends(&segments) };
         let mut converting = Converting {
@@ -1710,6 +1712,7 @@ impl Engine {
         let focus = before.len();
         let mut segments = before;
         segments.append(&mut tail);
+        self.drop_abbreviations(&mut segments);
         // かなに戻った時に続きから打てるように、読みを打鍵列の代わりにする。区切りは、読みの位置から作り直す。
         let raw: String = segments.iter().map(|segment| segment.reading.as_str()).collect();
         let offset = |position: usize| raw.char_indices().nth(position).map(|(offset, _)| offset);
@@ -1849,7 +1852,10 @@ impl Engine {
             let mut shown = Vec::new();
             for segment in segments {
                 let words = self.converter.registered_in(&segment.reading).into_iter();
-                let used = words.filter(|(_, _, word)| segment.surface().contains(word));
+                let used = words.filter(|(position, _, word)| match position {
+                    0 => segment.surface().starts_with(word),
+                    _ => segment.surface().contains(word),
+                });
                 shown.extend(used.map(|(position, _, word)| (begin + position, word.to_string())));
                 begin += segment.reading.chars().count();
             }
@@ -1879,7 +1885,7 @@ impl Engine {
     /// それがその読みの辞書の変換の先頭と同じなら、選んだものとは扱わない。
     fn chosen(&self, reading: &str) -> Vec<String> {
         let learned = self.usable_conversions(reading);
-        if self.learning.is_picked(reading) {
+        if self.is_picked(reading) {
             return learned;
         }
         let [only] = &learned[..] else {
@@ -1892,11 +1898,17 @@ impl Engine {
         learned
     }
 
+    /// 文節の読みの候補を、利用者が選び直して確定したかどうか。最後に選んだ表記が、登録を消した語を使ったものなら false。
+    fn is_picked(&self, reading: &str) -> bool {
+        self.learning.is_picked(reading)
+            && self.learning.conversions(reading).first() == self.usable_conversions(reading).first()
+    }
+
     /// 文節の読みに覚えている表記のうち、今も作れるもの。登録を消した語を使った表記を除く。
     fn usable_conversions(&self, reading: &str) -> Vec<String> {
         let usable = |surface: &&String| {
-            let word = self.learning.registered_word(reading, surface);
-            word.is_none_or(|(reading, surface)| self.converter.is_registered(reading, surface))
+            let mut words = self.learning.registered_words(reading, surface).iter();
+            words.all(|(reading, surface)| self.converter.is_registered(reading, surface))
         };
         self.learning.conversions(reading).iter().filter(usable).cloned().collect()
     }
@@ -1905,12 +1917,30 @@ impl Engine {
     fn learned(&self, segment: converter::Segment) -> ConvertingSegment {
         // 出たままの表記を確定しただけの記録は、後から登録した語より先に出さない。
         let registered = !self.converter.registered_in(&segment.reading).is_empty();
-        let first = if registered && !self.learning.is_picked(&segment.reading) {
+        let first = if registered && !self.is_picked(&segment.reading) {
             Vec::new()
         } else {
             self.usable_conversions(&segment.reading)
         };
         self.with_candidates_first(first, segment)
+    }
+
+    /// 短縮よみは、入力の全体が 1 つの文節の時だけ候補にする。
+    fn drop_abbreviations(&self, segments: &mut [ConvertingSegment]) {
+        if segments.len() < 2 {
+            return;
+        }
+        for segment in segments {
+            let mut index = 0;
+            while index < segment.candidates.len() {
+                if self.converter.is_abbreviation(&segment.reading, &segment.candidates[index].surface) {
+                    segment.candidates.remove(index);
+                    segment.selected -= usize::from(segment.selected > index);
+                } else {
+                    index += 1;
+                }
+            }
+        }
     }
 
     /// `first` の表記を、文節の候補の先頭に置く。
@@ -2013,6 +2043,7 @@ impl Engine {
         for segment in self.converter.segments_with(&tail, &hints) {
             converting.segments.push(self.learned(segment));
         }
+        self.drop_abbreviations(&mut converting.segments);
         // 作り直した文節にも、英単語の空白と、覚えない扱いを付け直す。
         let english: Vec<(usize, String)> = converting
             .english
@@ -2233,6 +2264,7 @@ impl Engine {
         let mut renewed = self.learned(self.converter.segment(&reading, None));
         renewed.english = segment.english;
         *segment = renewed;
+        self.drop_abbreviations(&mut converting.segments);
         self.offer_emoji_search(converting);
     }
 
@@ -2342,7 +2374,7 @@ impl Engine {
         if self.learning.phrase(reading).is_some_and(|known| known != surface) {
             self.forget_phrase(reading);
         }
-        let registered = self.converter.registered_word(reading, surface);
+        let registered = self.converter.registered_words(reading, surface);
         let saved = self.learning.record_choice(reading, surface, picked, registered);
         self.learning_saved(saved);
     }
@@ -2941,6 +2973,10 @@ pub(crate) mod tests {
 
         // Assert
         assert!(!simulator.text.contains("よろしく"), "{}", simulator.text);
+        simulator.clear();
+        simulator.run("kanewo {sleft}");
+        let candidates = simulator.engine.view().candidates;
+        assert!(!candidates.iter().any(|candidate| candidate.contains("よろしく")), "{candidates:?}");
     }
 
     #[test]

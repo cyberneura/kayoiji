@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::converter::{self, Candidate, Conversion, Converter, Hints};
 use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
-use crate::learning::{Learning, Retain};
+use crate::learning::{is_made_of, Learning, Retain};
 use crate::romaji::{kana_reading, RomajiTable};
 use crate::user_dictionary::{Problem, UserWord, Watched};
 
@@ -350,7 +350,7 @@ struct Converting {
     preferred: bool,
     /// この変換を始める前に、利用者が見てかなに戻した変換。
     rejected: Vec<String>,
-    /// 変換を始めてから学習を忘れた `(読み, 表記)`。忘れる前に作った候補がほかの文節に残っているので、
+    /// 変換を始めてから学習を忘れた、表記と語の `(読み, 表記)`。忘れる前に作った候補がほかの文節に残っているので、
     /// 選び直さずに確定した時に、覚え直さない。
     forgotten: Vec<(String, String)>,
 }
@@ -2209,6 +2209,8 @@ impl Engine {
         if !self.learning.remembers(&reading, &surface) {
             return;
         }
+        let words = self.learning.phrase_surfaces().filter(|&word| is_made_of(word, &reading, &surface));
+        converting.forgotten.extend(words.map(|(reading, surface)| (reading.to_string(), surface.to_string())));
         let saved = self.learning.forget_surface(&reading, &surface);
         converting.forgotten.push((reading.clone(), surface));
         self.learning_saved(saved);
@@ -2269,7 +2271,7 @@ impl Engine {
             let latin = segment.english || segment.reading.chars().any(|c| c.is_ascii_lowercase());
             let forgotten = segment.selected == 0
                 && converting.forgotten.iter().any(|(reading, surface)| {
-                    *reading == segment.reading && *surface == candidate.surface
+                    is_made_of((reading, surface), &segment.reading, &candidate.surface)
                 });
             if candidate.learnable && !latin && !forgotten && (picked || !only_picked) {
                 self.learn_conversion(&segment.reading, &candidate.surface, picked);
@@ -2929,6 +2931,23 @@ pub(crate) mod tests {
 
         // Assert
         assert_eq!(replaced, None);
+    }
+
+    #[test]
+    fn a_forgotten_word_left_with_another_particle_is_not_learned_again() {
+        // Arrange: 「はめ」を「歯目」と覚えてから、助詞の違う 2 つの文節に出す
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("は", "歯"), ("め", "目")])).expect("recorded");
+        let mut simulator = Simulator::new(Engine::new(sample_converter(), learning, EngineConfig::default()));
+        simulator.run("hamega{henkan}hamewo ");
+        assert_eq!(simulator.text, "歯目が歯目を");
+
+        // Act
+        simulator.run("{forget}{enter}");
+
+        // Assert
+        assert!(!simulator.engine.learning.remembers("はめを", "歯目を"));
+        assert!(!simulator.engine.learning.remembers("はめ", "歯目"));
     }
 
     #[test]

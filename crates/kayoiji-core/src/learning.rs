@@ -23,13 +23,17 @@ struct Phrase {
 }
 
 impl Phrase {
-    /// `reading` を `surface` にした文節が、この語でできているかどうか。語そのものか、後ろに助詞などが
-    /// かなのまま続くもの (「かよいじを」の「通い路を」)。
     fn makes(&self, reading: &str, surface: &str) -> bool {
-        match (reading.strip_prefix(&self.reading), surface.strip_prefix(&self.surface)) {
-            (Some(reading), Some(surface)) => reading == surface,
-            _ => false,
-        }
+        is_made_of((&self.reading, &self.surface), reading, surface)
+    }
+}
+
+/// `reading` を `surface` にした文節が、語 `(読み, 表記)` でできているかどうか。語そのものか、後ろに助詞などが
+/// かなのまま続くもの (「かよいじを」の「通い路を」)。
+pub fn is_made_of(word: (&str, &str), reading: &str, surface: &str) -> bool {
+    match (reading.strip_prefix(word.0), surface.strip_prefix(word.1)) {
+        (Some(reading), Some(surface)) => reading == surface,
+        _ => false,
     }
 }
 

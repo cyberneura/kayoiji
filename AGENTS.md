@@ -119,7 +119,8 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   (`Dictionary::registered_id`。辞書をビルドする時に `id.def` から取って、辞書に入れておく)。コストは覚えた語と同じ決め方
   (`winning_cost`) で、初めて使う時に求める。起動の時に求めると、数千語を取り込んだ利用者の起動が遅れる。
   ファイルは、入力を始める打鍵で更新時刻を見て読み直す。入力の途中では読み直さない (区切りや候補が途中で変わる)。
-  登録を消した語は、学習からも忘れる (`Learning::forget_words`)。残すと、消した後も候補に出続ける
+  登録を消した語を使った学習は、記録から消さずに、使う時に除く (`Engine::usable_conversions`)。ファイルは、
+  書き換えている途中に空に見えることがある
 - キーの動作を変えたら、その動作を説明している 3 か所を合わせる。`README.md` のキー操作の表、
   設定画面の表 (`src/routes/settings`)、候補ウインドウの案内 (`src/routes/overlay`)
 - 変換器やそのコスト (`SOFT_BOUNDARY_COST` など) を変えたら、`kayoiji-cli evaluate` と `kayoiji-cli sentences` を実行して、

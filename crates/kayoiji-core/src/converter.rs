@@ -18,6 +18,7 @@ use crate::english::EnglishLexicon;
 use crate::kana::{is_kana, to_katakana};
 use crate::romaji::{kana_reading, RomajiTable};
 use crate::typo;
+use crate::learning::is_made_of;
 use crate::user_dictionary::{PartOfSpeech, UserWord};
 
 /// 文頭・文末の文脈 ID (Mozc の `BOS/EOS`)。
@@ -710,8 +711,16 @@ impl Converter {
         if self.registered_in(reading).is_empty() {
             return Vec::new();
         }
-        let words = self.words(reading, surface).unwrap_or_default();
-        self.registered_among(words.into_iter().map(|word| (word.reading, word.surface)).collect())
+        let words = match self.words(reading, surface) {
+            Some(words) => words.into_iter().map(|word| (word.reading, word.surface)).collect(),
+            // 同じ読みに多くの語を登録すると、並びを探す数 (`WORD_PATHS`) に入らないことがある。
+            None => {
+                let registered = self.registered_in(reading).into_iter();
+                let used = registered.filter(|&(at, word, written)| at == 0 && is_made_of((word, written), reading, surface));
+                used.map(|(_, word, written)| (word.to_string(), written.to_string())).collect()
+            }
+        };
+        self.registered_among(words)
     }
 
     /// 登録した短縮よみで、辞書には無い表記かどうか。

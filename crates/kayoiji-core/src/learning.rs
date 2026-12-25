@@ -22,6 +22,17 @@ struct Phrase {
     words: Vec<(String, String)>,
 }
 
+impl Phrase {
+    /// `reading` を `surface` にした文節が、この語でできているかどうか。語そのものか、後ろに助詞などが
+    /// かなのまま続くもの (「かよいじを」の「通い路を」)。
+    fn makes(&self, reading: &str, surface: &str) -> bool {
+        match (reading.strip_prefix(&self.reading), surface.strip_prefix(&self.surface)) {
+            (Some(reading), Some(surface)) => reading == surface,
+            _ => false,
+        }
+    }
+}
+
 /// 文節で選んだ表記のうち、残すもの。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retain {
@@ -48,6 +59,8 @@ enum Change {
     RetainConversions { reading: String, retain: Retain },
     Phrase(Phrase),
     ForgetPhrase(String),
+    ForgetSurface { reading: String, surface: String },
+    ForgetAll,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -196,6 +209,25 @@ impl Learning {
         self.record(Change::ForgetPhrase(reading.to_string()))
     }
 
+    /// `reading` の文節の表記 `surface` を、覚えているかどうか。文節で選んだ表記と、覚えた語でできた表記の両方を見る。
+    pub fn remembers(&self, reading: &str, surface: &str) -> bool {
+        self.conversions(reading).iter().any(|known| known == surface)
+            || self.phrases.iter().any(|phrase| phrase.makes(reading, surface))
+    }
+
+    /// `reading` の文節の表記 `surface` を忘れる。覚えた語でできた表記なら、その語も忘れる。
+    pub fn forget_surface(&mut self, reading: &str, surface: &str) -> io::Result<()> {
+        self.record(Change::ForgetSurface {
+            reading: reading.to_string(),
+            surface: surface.to_string(),
+        })
+    }
+
+    /// すべての記録を忘れる。
+    pub fn forget_all(&mut self) -> io::Result<()> {
+        self.record(Change::ForgetAll)
+    }
+
     /// 保存の時に、ほかのプロセスの記録で、覚えた語 (`phrases`) が変わったかどうかを返し、
     /// 知らせを消す。変わっていたら、変換器に覚えさせ直す。
     pub fn take_outside_changes(&mut self) -> bool {
@@ -274,7 +306,48 @@ impl Learning {
                 self.conversions.retain(|_, surfaces| !surfaces.is_empty());
                 true
             }
+            Change::ForgetSurface { reading, surface } => {
+                // 忘れる語は、変更を重ねる記録から探す。ほかのプロセスが同じ語を覚えていれば、それも忘れる。
+                let phrases: Vec<(String, String)> = self
+                    .phrases
+                    .iter()
+                    .filter(|phrase| phrase.makes(reading, surface))
+                    .map(|phrase| (phrase.reading.clone(), phrase.surface.clone()))
+                    .collect();
+                let mut changed = self.forget_conversion(reading, surface);
+                for (reading, surface) in phrases {
+                    // 語と同じ読みの文節で確定した表記も忘れる。残すと、その読みだけを変換した時に出続ける。
+                    changed |= self.forget_conversion(&reading, &surface);
+                    changed |= self.apply(&Change::ForgetPhrase(reading));
+                }
+                changed
+            }
+            Change::ForgetAll => {
+                let changed = !self.conversions.is_empty() || !self.picked.is_empty() || !self.phrases.is_empty();
+                self.conversions.clear();
+                self.picked.clear();
+                self.phrases.clear();
+                changed
+            }
         }
+    }
+
+    /// 文節で選んだ表記を 1 つ忘れて、記録が変わったかどうかを返す。
+    fn forget_conversion(&mut self, reading: &str, surface: &str) -> bool {
+        let Some(known) = self.conversions.get_mut(reading) else {
+            return false;
+        };
+        let count = known.len();
+        known.retain(|known| known != surface);
+        if known.len() == count {
+            return false;
+        }
+        if known.is_empty() {
+            self.conversions.remove(reading);
+        }
+        // 忘れた表記が、選び直したものかもしれない。残った表記を、選び直したものとして扱わない。
+        self.picked.remove(reading);
+        true
     }
 
     /// 書けていない変更があれば保存する。
@@ -640,6 +713,105 @@ mod tests {
 
         // Assert
         assert!(Learning::load(&path).expect("loads").conversions("かよいじを").is_empty());
+    }
+
+    #[test]
+    fn forgetting_a_surface_leaves_the_others_and_applies_to_a_phrase_with_a_particle() {
+        // Arrange
+        let mut learning = Learning::in_memory();
+        learning.record_pick("あめ", "雨").expect("recorded");
+        learning.record_pick("あめ", "飴").expect("recorded");
+        learning.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("recorded");
+        learning.record_conversion("かよいじ", "通い路").expect("recorded");
+        learning.record_conversion("かよいじが", "通い路が").expect("recorded");
+
+        // Act
+        learning.forget_surface("あめ", "飴").expect("recorded");
+        learning.forget_surface("かよいじを", "通い路を").expect("recorded");
+
+        // Assert
+        assert_eq!(learning.conversions("あめ"), ["雨"]);
+        assert!(!learning.is_picked("あめ"));
+        assert!(learning.remembers("あめ", "雨"));
+        assert!(!learning.remembers("あめ", "飴"));
+        assert_eq!(learning.phrase("かよいじ"), None);
+        assert!(learning.conversions("かよいじ").is_empty());
+        assert!(learning.conversions("かよいじが").is_empty());
+    }
+
+    #[test]
+    fn a_phrase_is_remembered_only_for_the_surfaces_made_from_it() {
+        let mut learning = Learning::in_memory();
+        learning.record_phrase(&words(&[("ゆき", "雪"), ("が", "賀")])).expect("recorded");
+
+        assert!(learning.remembers("ゆきが", "雪賀"));
+        assert!(learning.remembers("ゆきがを", "雪賀を"));
+        assert!(!learning.remembers("ゆきが", "雪が"));
+        assert!(!learning.remembers("ゆきがは", "雪賀葉"));
+        assert!(!learning.remembers("ゆき", "雪"));
+    }
+
+    #[test]
+    fn a_forgotten_surface_does_not_come_back_from_another_process() {
+        // Arrange: 2 つのプロセスが、同じ記録を読み込んでいる
+        let path = temporary_file("forget-surface");
+        let mut first = Learning::load(&path).expect("empty");
+        first.record_pick("あめ", "飴").expect("saved");
+        first.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("saved");
+        let mut second = Learning::load(&path).expect("loads");
+
+        // Act: 忘れた後に、忘れる前の記録を持ったままのプロセスが、別の選択を保存する
+        first.forget_surface("あめ", "飴").expect("saved");
+        first.forget_surface("かよいじ", "通い路").expect("saved");
+        second.record_conversion("はれ", "晴れ").expect("saved");
+
+        // Assert
+        for learning in [&second, &Learning::load(&path).expect("loads")] {
+            assert!(!learning.remembers("あめ", "飴"));
+            assert_eq!(learning.phrase("かよいじ"), None);
+            assert_eq!(learning.conversions("はれ"), ["晴れ"]);
+        }
+        assert!(second.take_outside_changes());
+    }
+
+    #[test]
+    fn a_surface_learned_by_another_process_is_forgotten_too() {
+        // Arrange: このプロセスが読み込んだ後に、もう一方が「飴」と「通い路」を覚えた
+        let path = temporary_file("forget-outside");
+        let mut first = Learning::load(&path).expect("empty");
+        let mut second = Learning::load(&path).expect("empty");
+        second.record_pick("あめ", "飴").expect("saved");
+        second.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("saved");
+
+        // Act
+        first.forget_surface("あめ", "飴").expect("saved");
+        first.forget_surface("かよいじを", "通い路を").expect("saved");
+
+        // Assert
+        let saved = Learning::load(&path).expect("loads");
+        assert!(saved.conversions("あめ").is_empty());
+        assert_eq!(saved.phrase("かよいじ"), None);
+    }
+
+    #[test]
+    fn everything_is_forgotten_at_once() {
+        // Arrange
+        let path = temporary_file("forget-all");
+        let mut first = Learning::load(&path).expect("empty");
+        first.record_pick("あめ", "飴").expect("saved");
+        first.record_phrase(&words(&[("かよい", "通い"), ("じ", "路")])).expect("saved");
+        let mut second = Learning::load(&path).expect("loads");
+
+        // Act
+        first.forget_all().expect("saved");
+        second.record_conversion("はれ", "晴れ").expect("saved");
+
+        // Assert: 残るのは、忘れた後に覚えたものだけ。
+        let saved = Learning::load(&path).expect("loads");
+        assert!(saved.conversions("あめ").is_empty());
+        assert!(!saved.is_picked("あめ"));
+        assert_eq!(saved.phrases().count(), 0);
+        assert_eq!(saved.conversions("はれ"), ["晴れ"]);
     }
 
     #[test]

@@ -123,6 +123,10 @@ Kayoiji remembers the candidate you choose for each phrase. When you change wher
 and enter the result, it learns the range as one word: split かよいじ into かよい and じ, choose 通い and 路, and next
 time かよいじ becomes 通い路, also with a particle after it. Choosing another candidate for the same reading forgets it.
 
+Learned candidates have a small dot in the candidate window. If Kayoiji learned something by mistake, select it during a
+conversion and press Ctrl+Delete: only that candidate is forgotten, and the conversion goes on. The settings window
+(macOS) has a button that forgets everything.
+
 ## Let a language model choose the first candidate
 
 With the setting "choose the first candidate with a language model" (off by default, macOS only), a small language

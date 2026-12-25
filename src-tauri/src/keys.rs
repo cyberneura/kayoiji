@@ -8,6 +8,7 @@ const KEY_TAB: u16 = 48;
 const KEY_SPACE: u16 = 49;
 const KEY_DELETE: u16 = 51;
 const KEY_ESCAPE: u16 = 53;
+const KEY_FORWARD_DELETE: u16 = 117;
 const KEY_KEYPAD_ENTER: u16 = 76;
 const KEY_F7: u16 = 98;
 const KEY_JIS_EISU: u16 = 102;
@@ -36,6 +37,10 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
         return Key::Other;
     }
     if press.control {
+        // 変換中のほかは、入力先のショートカット。
+        if mode == Mode::Converting && !press.shift && matches!(press.key_code, KEY_DELETE | KEY_FORWARD_DELETE) {
+            return Key::Forget;
+        }
         return match press.character {
             Some(';') => Key::ForceEnglish,
             Some('k') => Key::Katakana,
@@ -197,6 +202,21 @@ mod tests {
         assert_eq!(translate(control(';'), Mode::Composing), Key::ForceEnglish);
         assert_eq!(translate(control('k'), Mode::Composing), Key::Katakana);
         assert_eq!(translate(control('c'), Mode::Composing), Key::Other);
+    }
+
+    #[test]
+    fn control_delete_forgets_a_candidate_only_while_converting() {
+        for key_code in [KEY_DELETE, KEY_FORWARD_DELETE] {
+            let press = KeyPress {
+                control: true,
+                ..code(key_code)
+            };
+            assert_eq!(translate(press, Mode::Converting), Key::Forget);
+            for mode in [Mode::Direct, Mode::Composing, Mode::Emoji, Mode::Menu] {
+                assert_eq!(translate(press, mode), Key::Other);
+            }
+            assert_eq!(translate(KeyPress { command: true, ..press }, Mode::Converting), Key::Other);
+        }
     }
 
     #[test]

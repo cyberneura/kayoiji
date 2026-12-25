@@ -66,7 +66,7 @@ impl Simulator {
 
     /// 打鍵の列を順に入力する。空白は変換・区切りのキー、改行は Enter として扱う。
     /// `{enter}` `{esc}` `{bs}` `{tab}` `{up}` `{down}` `{left}` `{right}` `{sleft}` `{sright}` (Shift + 矢印)
-    /// `{henkan}` `{muhenkan}` `{en}` `{kata}` `{hira}` `{sym}` `{other}` で特殊キーを、`{wait}` で打鍵の間隔を空けることを表す。
+    /// `{henkan}` `{muhenkan}` `{en}` `{kata}` `{hira}` `{sym}` `{forget}` `{other}` で特殊キーを、`{wait}` で打鍵の間隔を空けることを表す。
     pub fn run(&mut self, script: &str) {
         let mut rest = script;
         while let Some(c) = rest.chars().next() {
@@ -110,6 +110,7 @@ fn special_key(name: &str) -> Option<Key> {
         "kata" => Key::Katakana,
         "hira" => Key::Hiragana,
         "sym" => Key::Symbols,
+        "forget" => Key::Forget,
         "other" => Key::Other,
         _ => return None,
     })

@@ -18,6 +18,10 @@
     ['Shift + ← / →', '変換中: 文節を縮める / 伸ばす'],
     ['1 - 9', '候補を番号で選ぶ'],
     ['/', '日本語の入力中: 「・」を入力する。変換中: 候補を別の読みで絞り込む (Enter で選ぶ、Esc でやめる)'],
+    [
+      'Ctrl + delete',
+      '変換中: 選んでいる候補を学習から消す。候補の横に • が付いている時だけ働き、辞書の候補は消えない'
+    ],
     ['Cmd + Space', 'テキストパッドを開く (キーは設定で変えられる)。Cmd + Enter で入力先に送る'],
     ['Cmd + I / Ctrl + K / F7', 'カタカナにする (Cmd + I は設定で変えられる)'],
     ['Cmd + U', 'ひらがなにする (キーは設定で変えられる)'],
@@ -90,6 +94,22 @@
       error = String(cause);
     }
     await refresh();
+  }
+
+  // 設定画面は入力メソッドのプロセスの中にあるので、確認のダイアログも出さずに、ボタンを 2 段にする。
+  let forgetting = $state<'idle' | 'confirming' | 'running' | 'done'>('idle');
+  let forgetError = $state('');
+
+  async function forgetLearning() {
+    forgetError = '';
+    forgetting = 'running';
+    try {
+      await invoke('forget_learning');
+      forgetting = 'done';
+    } catch (cause) {
+      forgetting = 'idle';
+      forgetError = String(cause);
+    }
   }
 
   onMount(() => {
@@ -296,6 +316,51 @@
           </span>
         </span>
       </label>
+
+      <div data-annotate="forget-learning" class="flex flex-col gap-1">
+        <div class="flex items-center gap-3">
+          <span>変換の学習</span>
+          {#if forgetting === 'confirming' || forgetting === 'running'}
+            <span class="font-medium">覚えた候補と語をすべて消しますか? 元に戻せません。</span>
+            <button
+              data-annotate="button-forget-learning-confirm"
+              type="button"
+              disabled={forgetting === 'running'}
+              class="rounded border border-red-600 bg-red-600 px-2 py-1 text-xs text-white hover:bg-red-700 disabled:opacity-50"
+              onclick={forgetLearning}
+            >
+              すべて消す
+            </button>
+            <button
+              data-annotate="button-forget-learning-cancel"
+              type="button"
+              disabled={forgetting === 'running'}
+              class="rounded border border-gray-300 bg-white px-2 py-1 text-xs hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:hover:bg-gray-600"
+              onclick={() => (forgetting = 'idle')}
+            >
+              やめる
+            </button>
+          {:else}
+            <button
+              data-annotate="button-forget-learning"
+              type="button"
+              class="rounded border border-gray-300 bg-white px-2 py-1 text-xs hover:bg-gray-100 dark:border-gray-600 dark:bg-gray-700 dark:hover:bg-gray-600"
+              onclick={() => (forgetting = 'confirming')}
+            >
+              学習をすべて消す
+            </button>
+            {#if forgetting === 'done'}
+              <span class="text-xs text-gray-500 dark:text-gray-400">消しました。</span>
+            {/if}
+          {/if}
+        </div>
+        <span class="text-xs text-gray-500 dark:text-gray-400">
+          選んだ候補と、区切り直して覚えた語を消します。1 つだけ消す時は、変換中にその候補を選んで Ctrl + delete を押します。
+        </span>
+        {#if forgetError}
+          <p class="text-red-600">ファイルから消せませんでした。次に学習を保存する時に、もう一度消します: {forgetError}</p>
+        {/if}
+      </div>
 
       {#if error}
         <p class="text-red-600">{error}</p>

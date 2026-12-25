@@ -94,6 +94,8 @@ pub enum Key {
     Hiragana,
     /// 候補を、記号・絵文字・顔文字だけにする。
     Symbols,
+    /// 変換中に、選んでいる候補を学習から消す。
+    Forget,
     /// カーソル移動やショートカットなど、入力位置が変わりうる操作。
     Other,
 }
@@ -183,6 +185,8 @@ pub struct View {
     pub candidates: Vec<String>,
     /// `candidates` の中で選択されている位置。
     pub selected: Option<usize>,
+    /// 変換中の `candidates` のそれぞれを、学習で覚えているかどうか。`Key::Forget` で消せる。絞り込み中とほかの状態では空。
+    pub learned: Vec<bool>,
     /// かよいじメニューの `candidates` の中で、選ぶとかなの入力に戻る項目 (最後に確定した入力) の位置。
     pub recall: Option<usize>,
     pub page: usize,
@@ -343,6 +347,9 @@ struct Converting {
     preferred: bool,
     /// この変換を始める前に、利用者が見てかなに戻した変換。
     rejected: Vec<String>,
+    /// 変換を始めてから学習を忘れた `(読み, 表記)`。忘れる前に作った候補がほかの文節に残っているので、
+    /// 選び直さずに確定した時に、覚え直さない。
+    forgotten: Vec<(String, String)>,
 }
 
 impl Converting {
@@ -892,6 +899,7 @@ impl Engine {
             reading: String::new(),
             candidates: Vec::new(),
             selected: None,
+            learned: Vec::new(),
             recall: None,
             page: 0,
             page_count: 0,
@@ -941,6 +949,15 @@ impl Engine {
                 };
                 let per_page = self.config.candidates_per_page.max(1);
                 let page = selected / per_page;
+                let learned = match &converting.narrowing {
+                    Some(_) => Vec::new(),
+                    None => candidates
+                        .iter()
+                        .skip(page * per_page)
+                        .take(per_page)
+                        .map(|candidate| self.learning.remembers(&segment.reading, &candidate.surface))
+                        .collect(),
+                };
                 View {
                     mode: Mode::Converting,
                     reading: segment.reading.clone(),
@@ -951,6 +968,7 @@ impl Engine {
                         .map(|candidate| candidate.surface.clone())
                         .collect(),
                     selected: (!candidates.is_empty()).then_some(selected % per_page),
+                    learned,
                     page,
                     page_count: candidates.len().div_ceil(per_page),
                     segments: converting.shown_surfaces(),
@@ -1165,7 +1183,7 @@ impl Engine {
                 Step::consume()
             }
             // カーソル移動やショートカットは、絵文字モードをやめてから入力先に通す。
-            Key::Other => {
+            Key::Other | Key::Forget => {
                 self.emoji_search = None;
                 Step::pass()
             }
@@ -1334,7 +1352,7 @@ impl Engine {
                 Step::consume()
             }
             Key::Muhenkan => unreachable!("handled before the state"),
-            Key::Other => {
+            Key::Other | Key::Forget => {
                 // ショートカットは入力先のもの。表示されているとおりに確定してから渡す。
                 let text = composing.settled_text();
                 self.reset();
@@ -1541,6 +1559,7 @@ impl Engine {
             narrowing: None,
             preferred: false,
             rejected: composing.rejected,
+            forgotten: Vec::new(),
         };
         if form != Form::Symbols {
             self.offer_emoji_search(&mut converting);
@@ -1657,6 +1676,7 @@ impl Engine {
             untouched: false,
             preferred: reentry.original.preferred,
             rejected: reentry.original.rejected,
+            forgotten: reentry.original.forgotten,
             raw,
         };
         if form != Form::Symbols {
@@ -2015,6 +2035,11 @@ impl Engine {
                 self.state = State::Converting(converting);
                 Step::consume()
             }
+            Key::Forget => {
+                self.forget_candidate(&mut converting);
+                self.state = State::Converting(converting);
+                Step::consume()
+            }
             Key::Muhenkan => unreachable!("handled before the state"),
             Key::Char(NARROW_KEY) => {
                 converting.start_narrowing();
@@ -2103,6 +2128,40 @@ impl Engine {
         Step::consume()
     }
 
+    /// 選んでいる候補を学習から消して、文節の候補を出し直す。覚えていない候補では何もしない。
+    /// 文節の区切りは変えない。見ている変換の、ほかの文節まで変わらないようにする。
+    fn forget_candidate(&mut self, converting: &mut Converting) {
+        let segment = converting.focused();
+        let (reading, surface) = (segment.reading.clone(), segment.surface().to_string());
+        if !self.learning.remembers(&reading, &surface) {
+            return;
+        }
+        let saved = self.learning.forget_surface(&reading, &surface);
+        converting.forgotten.push((reading.clone(), surface));
+        self.learning_saved(saved);
+        self.relearn_phrases();
+        let segment = converting.focused();
+        let mut renewed = self.learned(self.converter.segment(&reading, None));
+        renewed.english = segment.english;
+        *segment = renewed;
+        self.offer_emoji_search(converting);
+    }
+
+    /// 学習をすべて消す。入力中の文字列は変えない。ファイルに書けなかった時は、その原因を返す
+    /// (このエンジンの記録は消えていて、ファイルは次に記録する時に消し直す)。
+    pub fn forget_learning(&mut self) -> io::Result<()> {
+        if let State::Converting(converting) = &mut self.state {
+            for segment in &converting.segments {
+                let shown = &segment.candidates[segment.selected].surface;
+                converting.forgotten.push((segment.reading.clone(), shown.clone()));
+            }
+        }
+        let saved = self.learning.forget_all();
+        self.learning_revision += 1;
+        self.relearn_phrases();
+        saved
+    }
+
     fn refresh_narrowing(&self, converting: &mut Converting) {
         let (base, unnarrowed_selected) = converting.unnarrowed();
         let narrowing = converting.narrowing.as_mut().expect("narrowing");
@@ -2135,7 +2194,11 @@ impl Engine {
             // 英小文字が残る読みは、英単語かその断片か、かなにならなかった打鍵。英単語の文節の印 (`english`) は、
             // 伸び縮みや打ち直しで文節を作り直すと外れることがあるので、読みでも確かめる。
             let latin = segment.english || segment.reading.chars().any(|c| c.is_ascii_lowercase());
-            if candidate.learnable && !latin && (picked || !only_picked) {
+            let forgotten = segment.selected == 0
+                && converting.forgotten.iter().any(|(reading, surface)| {
+                    *reading == segment.reading && *surface == candidate.surface
+                });
+            if candidate.learnable && !latin && !forgotten && (picked || !only_picked) {
                 self.learn_conversion(&segment.reading, &candidate.surface, picked);
             }
             begin = end;
@@ -2171,9 +2234,13 @@ impl Engine {
             self.last_error = Some(error);
         }
         self.learning_revision += 1;
-        if !self.learning.take_outside_changes() {
-            return;
+        if self.learning.take_outside_changes() {
+            self.relearn_phrases();
         }
+    }
+
+    /// 変換器が覚えている語を、記録に合わせる。
+    fn relearn_phrases(&mut self) {
         self.converter.forget_phrases();
         for words in self.learning.phrases() {
             self.converter.learn_phrase(words);
@@ -2567,6 +2634,132 @@ pub(crate) mod tests {
         simulator.run("{enter}");
         assert_eq!(simulator.text, "京は腫れ");
         assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn forgetting_the_selected_candidate_restores_the_order_and_keeps_converting() {
+        // Arrange: 「京」と「教」を覚えている
+        let mut simulator = simulator();
+        simulator.run("kyou 2{enter}");
+        simulator.clear();
+        simulator.run("kyou {down}{down}{enter}");
+        simulator.clear();
+        simulator.run("kyou ");
+        assert_eq!(simulator.text, "教");
+        assert_eq!(simulator.engine.view().learned[..3], [true, true, false]);
+
+        // Act
+        let revision = simulator.engine.learning_revision();
+        simulator.run("{forget}");
+
+        // Assert: 消えるのは「教」だけ。残りの覚えた候補が先頭に来て、辞書の候補としての「教」は残る。
+        let view = simulator.engine.view();
+        assert_eq!(view.mode, Mode::Converting);
+        assert_eq!(simulator.text, "京");
+        assert_eq!(view.candidates[..3], ["京", "今日", "教"]);
+        assert_eq!(view.learned[..3], [true, false, false]);
+        assert_ne!(simulator.engine.learning_revision(), revision);
+
+        // もう一度押すと「京」も忘れて、学習の無い時の並びに戻る。次の変換でも出ない。
+        simulator.run("{forget}");
+        assert_eq!(simulator.text, "今日");
+        simulator.run("{esc} ");
+        assert_eq!(simulator.text, "今日");
+    }
+
+    #[test]
+    fn forgetting_does_nothing_for_a_candidate_that_is_not_learned() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyou 2{enter}");
+        simulator.clear();
+        simulator.run("kyou  ");
+        let view = simulator.engine.view();
+        let revision = simulator.engine.learning_revision();
+
+        // Act
+        simulator.run("{forget}");
+
+        // Assert
+        assert_eq!(simulator.engine.view(), view);
+        assert_eq!(simulator.engine.learning_revision(), revision);
+    }
+
+    #[test]
+    fn forgetting_changes_only_the_focused_segment() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouhahare {down}{right}{down}{enter}");
+        simulator.clear();
+        simulator.run("kyouhahare ");
+        assert_eq!(simulator.text, "京は腫れ");
+
+        // Act
+        simulator.run("{right}{forget}");
+
+        // Assert
+        assert_eq!(simulator.text, "京は晴れ");
+        assert_eq!(simulator.engine.view().focus, Some(1));
+    }
+
+    #[test]
+    fn forgetting_a_regrouped_word_removes_it_from_the_middle_of_a_sentence() {
+        // Arrange: 「はめ」を「は」「め」に区切り直して覚えると、助詞が続いてもその語になる
+        let mut simulator = simulator();
+        simulator.run("hamega ");
+        let before = simulator.text.clone();
+        simulator.clear();
+        simulator.run("hame {sleft}{enter}");
+        let learned = simulator.text.clone();
+        simulator.clear();
+        simulator.run("hamega ");
+        assert_eq!(simulator.text, format!("{learned}が"));
+        assert!(simulator.engine.view().learned[0]);
+
+        // Act: 助詞の付いた文節で忘れる
+        simulator.run("{forget}");
+        assert_eq!(simulator.text, before);
+
+        // Assert
+        simulator.clear();
+        simulator.run("hamegahamega ");
+        assert!(!simulator.text.contains(&learned), "{}", simulator.text);
+    }
+
+    #[test]
+    fn a_forgotten_candidate_left_in_another_segment_is_not_learned_again() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("ame {down}{enter}");
+        let picked = simulator.engine.learning.conversions("あめ")[0].clone();
+        simulator.run("ame{henkan}ame ");
+        assert!(simulator.engine.learning.remembers("あめ", &picked));
+
+        // Act
+        simulator.run("{forget}{enter}");
+
+        // Assert
+        assert!(!simulator.engine.learning.is_picked("あめ"));
+        assert!(!simulator.engine.learning.remembers("あめ", &picked));
+    }
+
+    #[test]
+    fn forgetting_everything_applies_to_the_running_engine() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyou 2{enter}hame {sleft}{enter}");
+        simulator.clear();
+
+        // Act
+        simulator.engine.forget_learning().expect("in memory");
+
+        // Assert
+        simulator.run("kyou ");
+        assert_eq!(simulator.text, "今日");
+        simulator.clear();
+        simulator.run("hame ");
+        assert!(!simulator.engine.view().learned.contains(&true));
+        assert_eq!(simulator.engine.view().segments.len(), 1);
     }
 
     #[test]

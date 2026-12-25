@@ -7,6 +7,8 @@ use kayoiji_core::engine::{Mode, View};
 const EMOJI_VISIBLE_ROWS: usize = 6;
 /// 区切りを付けた読みの変換結果を 1 行に並べる時の、文節の間の印。
 const LIVE_SEPARATOR: &str = " | ";
+/// 学習で覚えている候補に付ける印。
+const LEARNED_MARK: &str = " •";
 const COMPOSING_GUIDE: &str = "Space 変換  変換キー 区切り  Enter 確定  Esc 取消";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,12 +108,20 @@ fn converting_panel(view: &View) -> Panel {
         view.candidates
             .iter()
             .enumerate()
-            .map(|(index, candidate)| vec![cell(format!("{} {candidate}", index + 1), view.selected == Some(index))]),
+            .map(|(index, candidate)| {
+                let mark = if view.learned.get(index) == Some(&true) { LEARNED_MARK } else { "" };
+                vec![cell(format!("{} {candidate}{mark}", index + 1), view.selected == Some(index))]
+            }),
     );
     if view.candidates.is_empty() {
         rows.push(vec![cell("見つかりません", false)]);
     }
-    let guide = if view.narrowing.is_some() { "Enter 選択  Esc 戻る" } else { "/ 絞り込み" };
+    let forgettable = view.selected.is_some_and(|selected| view.learned.get(selected) == Some(&true));
+    let guide = match (&view.narrowing, forgettable) {
+        (Some(_), _) => "Enter 選択  Esc 戻る",
+        (None, true) => "/ 絞り込み  Ctrl+Delete 忘れる",
+        (None, false) => "/ 絞り込み",
+    };
     Panel {
         rows,
         footer: format!("{}  {}/{}  {guide}", view.reading, view.page + 1, view.page_count.max(1)),
@@ -172,6 +182,7 @@ mod tests {
             reading: String::new(),
             candidates: Vec::new(),
             selected: None,
+            learned: Vec::new(),
             recall: None,
             page: 0,
             page_count: 0,
@@ -210,6 +221,27 @@ mod tests {
         // Assert
         assert!(panel.rows.is_empty());
         assert_eq!(panel.footer, COMPOSING_GUIDE);
+    }
+
+    #[test]
+    fn a_learned_candidate_is_marked_and_can_be_forgotten_when_selected() {
+        // Arrange
+        let on = |selected| View {
+            reading: "きょう".to_string(),
+            candidates: vec!["京".to_string(), "今日".to_string()],
+            learned: vec![true, false],
+            selected: Some(selected),
+            page_count: 1,
+            ..view(Mode::Converting)
+        };
+
+        // Act
+        let (learned, other) = (panel(&on(0)), panel(&on(1)));
+
+        // Assert
+        assert_eq!(texts(&learned), [["1 京 •"], ["2 今日"]]);
+        assert!(learned.footer.contains("Ctrl+Delete 忘れる"));
+        assert!(!other.footer.contains("Ctrl+Delete"));
     }
 
     #[test]

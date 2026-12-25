@@ -11,6 +11,7 @@ pub const VK_LEFT: u16 = 0x25;
 pub const VK_UP: u16 = 0x26;
 pub const VK_RIGHT: u16 = 0x27;
 pub const VK_DOWN: u16 = 0x28;
+pub const VK_DELETE: u16 = 0x2E;
 pub const VK_F7: u16 = 0x76;
 pub const VK_F10: u16 = 0x79;
 /// 日本語キーボードの「変換」。
@@ -62,6 +63,8 @@ pub enum Mapped {
     Toggle,
     /// 修飾キーだけの打鍵。エンジンにも渡さず、入力も区切らない。
     Modifier,
+    /// エンジンに渡さず、入力先にも通さない。
+    Swallow,
 }
 
 pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
@@ -78,6 +81,11 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
         return Mapped::Engine(Key::Other);
     }
     if stroke.control {
+        // 変換中のほかは、入力先のショートカット。
+        if stroke.vk == VK_DELETE && !stroke.shift && mode == Mode::Converting {
+            // 押し続けると、忘れるたびに選ばれる次の候補まで忘れてしまう。
+            return if stroke.repeat { Mapped::Swallow } else { Mapped::Engine(Key::Forget) };
+        }
         return Mapped::Engine(match stroke.character.map(|c| c.to_ascii_lowercase()) {
             Some(';') => Key::ForceEnglish,
             Some('k') => Key::Katakana,
@@ -185,6 +193,19 @@ mod tests {
         assert_eq!(translate(control(';'), Mode::Composing), Mapped::Engine(Key::ForceEnglish));
         assert_eq!(translate(control('k'), Mode::Composing), Mapped::Engine(Key::Katakana));
         assert_eq!(translate(control('c'), Mode::Composing), Mapped::Engine(Key::Other));
+    }
+
+    #[test]
+    fn control_delete_forgets_a_candidate_only_while_converting() {
+        let press = KeyStroke {
+            control: true,
+            ..KeyStroke::new(VK_DELETE)
+        };
+        assert_eq!(translate(press, Mode::Converting), Mapped::Engine(Key::Forget));
+        assert_eq!(translate(KeyStroke { repeat: true, ..press }, Mode::Converting), Mapped::Swallow);
+        assert_eq!(translate(press, Mode::Composing), Mapped::Engine(Key::Other));
+        assert_eq!(translate(press, Mode::Direct), Mapped::Engine(Key::Other));
+        assert_eq!(translate(KeyStroke { alt: true, ..press }, Mode::Converting), Mapped::Engine(Key::Other));
     }
 
     #[test]

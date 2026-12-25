@@ -133,6 +133,12 @@ async fn show_third_party_licenses(app: AppHandle) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+/// 変換の学習をすべて消す。動いているエンジンにもすぐに効く。
+#[tauri::command]
+fn forget_learning(state: State<'_, AppState>) -> Result<(), String> {
+    state.engine.lock().expect("engine lock").forget_learning().map_err(|error| error.to_string())
+}
+
 /// 言語モデルのダウンロードを始める。進み具合と結果は、設定画面に知らせる。
 #[tauri::command]
 fn download_neural_model(app: AppHandle) {
@@ -317,6 +323,7 @@ pub fn run() {
             app_status,
             update_settings,
             download_neural_model,
+            forget_learning,
             third_party_notices,
             show_third_party_licenses,
             #[cfg(target_os = "macos")]

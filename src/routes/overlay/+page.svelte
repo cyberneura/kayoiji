@@ -13,6 +13,7 @@
     reading: '',
     candidates: [],
     selected: null,
+    learned: [],
     recall: null,
     page: 0,
     page_count: 0,
@@ -125,6 +126,9 @@
         >
           <span class="w-3 text-xs opacity-60">{index + 1}</span>
           <span>{candidate}</span>
+          {#if view.learned[index]}
+            <span data-annotate="learned-candidate" class="text-xs opacity-60" title="覚えている候補">•</span>
+          {/if}
         </li>
       {:else}
         <li class="px-3 py-0.5 text-xs text-gray-500 dark:text-gray-400">見つかりません</li>
@@ -141,6 +145,9 @@
         {:else}
           <KeyHint key="/" label="絞り込み" />
           <KeyHint key="かな" label="打ち直す" />
+          {#if view.selected !== null && view.learned[view.selected]}
+            <KeyHint key="Ctrl+Delete" label="忘れる" />
+          {/if}
         {/if}
       </span>
       {#if view.narrowing === null && conversionKeys.length > 0}

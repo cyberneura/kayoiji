@@ -17,6 +17,8 @@ export interface View {
   reading: string;
   candidates: string[];
   selected: number | null;
+  /** 変換中の `candidates` のそれぞれを、学習で覚えているかどうか。絞り込み中とほかの状態では空。 */
+  learned: boolean[];
   /** かよいじメニューの `candidates` の中で、選ぶとかなの入力に戻る項目 (最後に確定した入力) の位置。 */
   recall: number | null;
   page: number;

@@ -18,7 +18,7 @@ const WINDOW: &str = "dictionary";
 /// 開いているウインドウに、開き直したことを知らせるイベント。
 const OPEN_EVENT: &str = "dictionary-open";
 /// 取り込むファイルの大きさの上限。辞書ではない大きなファイルを選んだ時に、読み終わるまで固まらないようにする。
-const IMPORT_MAX_BYTES: usize = 32 * 1024 * 1024;
+const IMPORT_MAX_BYTES: usize = kayoiji_core::user_dictionary::FILE_MAX_BYTES;
 
 pub struct Dictionary {
     path: PathBuf,

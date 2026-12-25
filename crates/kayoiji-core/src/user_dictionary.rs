@@ -205,7 +205,12 @@ impl Document {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        write_replacing(path, self.text().as_bytes())
+        let text = self.text();
+        // 読めない大きさのファイルを残すと、登録した語が全部使えなくなる。
+        if text.len() > FILE_MAX_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "登録した語が多すぎる"));
+        }
+        write_replacing(path, text.as_bytes())
     }
 
     pub fn text(&self) -> String {

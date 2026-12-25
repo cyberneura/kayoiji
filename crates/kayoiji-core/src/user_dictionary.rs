@@ -194,11 +194,7 @@ impl Document {
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => Ok(Self::parse(&decode(&bytes)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        Ok(Self::parse(&read(path)?))
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {

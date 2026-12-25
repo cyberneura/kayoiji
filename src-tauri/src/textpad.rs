@@ -76,7 +76,13 @@ fn send(app: &AppHandle, request: &Request) -> io::Result<u64> {
         // 書けなかったのは、補助プロセスが終わっていたから。片付けて起動し直す。
         if let Some(mut stopped) = helper.take() {
             let _ = stopped.child.kill();
+            let generation = stopped.generation;
             reap(stopped);
+            // 開いていたテキストパッドは、補助プロセスと一緒に無くなった。出力を読むスレッドは、もう残っていない
+            // 補助プロセスのことは知らせない。テキストパッドを開く指示なら、新しく開くものに置き換わる。
+            if matches!(request, Request::Dictionary { .. }) {
+                let _ = app.run_on_main_thread(move || crate::imk::textpad_stopped(generation));
+            }
         }
     }
     Err(io::Error::other("the text pad helper does not accept requests"))

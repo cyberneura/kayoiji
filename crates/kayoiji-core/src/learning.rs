@@ -20,6 +20,9 @@ struct Phrase {
     /// 語を作っている辞書の語の `(読み, 表記)`。辞書を作り直すと文脈 ID が変わりうるので、
     /// ID ではなく語を覚えておき、起動のたびに辞書から引き直す。
     words: Vec<(String, String)>,
+    /// `words` のうち、利用者が登録した語。登録を消したら、この語を変換に使わない。
+    #[serde(default)]
+    registered: Vec<(String, String)>,
 }
 
 impl Phrase {
@@ -143,6 +146,14 @@ impl Learning {
         self.phrases.iter().map(|phrase| phrase.words.as_slice())
     }
 
+    /// 覚えた語のうち、今も使えるもの。`is_registered` は、読みと表記の語を今も登録してあるかどうか。
+    pub fn usable_phrases(&self, is_registered: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = &[(String, String)]> {
+        self.phrases
+            .iter()
+            .filter(move |phrase| phrase.registered.iter().all(|(reading, surface)| is_registered(reading, surface)))
+            .map(|phrase| phrase.words.as_slice())
+    }
+
     /// 覚えた語を `(読み, 表記)` の組で返す。
     pub fn phrase_surfaces(&self) -> impl Iterator<Item = (&str, &str)> {
         self.phrases.iter().map(|phrase| (phrase.reading.as_str(), phrase.surface.as_str()))
@@ -219,10 +230,20 @@ impl Learning {
 
     /// 辞書の語の並びを、1 語として覚える。
     pub fn record_phrase(&mut self, words: &[(String, String)]) -> io::Result<()> {
+        self.record_phrase_with(words, Vec::new())
+    }
+
+    /// 語を覚える。`registered` は、`words` のうち、利用者が登録した語。
+    pub fn record_phrase_with(
+        &mut self,
+        words: &[(String, String)],
+        registered: Vec<(String, String)>,
+    ) -> io::Result<()> {
         self.record(Change::Phrase(Phrase {
             reading: words.iter().map(|(reading, _)| reading.as_str()).collect(),
             surface: words.iter().map(|(_, surface)| surface.as_str()).collect(),
             words: words.to_vec(),
+            registered,
         }))
     }
 

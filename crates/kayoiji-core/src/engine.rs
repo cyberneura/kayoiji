@@ -2622,7 +2622,8 @@ impl Engine {
     /// 変換器が覚えている語を、記録に合わせる。
     fn relearn_phrases(&mut self) {
         self.converter.forget_phrases();
-        for words in self.learning.phrases() {
+        let registered = self.converter.registered_checker();
+        for words in self.learning.usable_phrases(registered) {
             self.converter.learn_phrase(words);
         }
     }
@@ -2691,7 +2692,8 @@ impl Engine {
         if !self.converter.learn_phrase(&words) {
             return;
         }
-        let saved = self.learning.record_phrase(&words);
+        let registered = self.converter.registered_among(words.clone());
+        let saved = self.learning.record_phrase_with(&words, registered);
         self.learning_saved(saved);
         // 同じ読みの文節で以前に選んだ表記は忘れる。残すと、語より先に出る。
         // ここで語の表記を文節の選択として記録することはしない。「ゆきが」を「雪賀」と覚えた時に
@@ -3253,6 +3255,42 @@ pub(crate) mod tests {
         // 登録し直せば、また出る。書き換えている途中のファイルが空に見えても、学習は失わない。
         simulator.engine.register(crate::user_dictionary::parse("かよいじ\tKayoiji\t固有名詞\n").words);
         assert_eq!(simulator.engine.learned(simulator.engine.converter.segment("かよいじ", None)).surface(), "Kayoiji");
+    }
+
+    #[test]
+    fn a_choice_that_did_not_use_a_removed_word_stays() {
+        // Arrange: 「は → 飴」は登録してあるだけで、選んだ「飴は」は「あめ」と助詞の「は」でできている
+        let mut simulator = simulator_with_words("は\t飴\t名詞\n");
+        simulator.run("ameha ");
+        while simulator.text != "飴は" {
+            simulator.run("{down}");
+        }
+        simulator.run("{enter}");
+        simulator.clear();
+
+        // Act
+        simulator.engine.register(Vec::new());
+
+        // Assert
+        simulator.run("ameha ");
+        assert_eq!(simulator.text, "飴は");
+    }
+
+    #[test]
+    fn a_learned_span_with_a_removed_word_in_the_middle_is_not_used() {
+        // Arrange
+        let mut simulator = simulator_with_words("ぬぬ\tNU\t名詞\n");
+        let words = words(&[("あめ", "雨"), ("ぬぬ", "NU"), ("あめ", "雨")]);
+        simulator.engine.learn_phrase(&words, false);
+        assert_eq!(simulator.engine.converter.convert("あめぬぬあめ", 1)[0].surface, "雨NU雨");
+
+        // Act
+        simulator.engine.register(Vec::new());
+
+        // Assert: 登録し直せば、また使う
+        assert!(!simulator.engine.converter.convert("あめぬぬあめ", 1)[0].surface.contains("NU"));
+        simulator.engine.register(crate::user_dictionary::parse("ぬぬ\tNU\t名詞\n").words);
+        assert_eq!(simulator.engine.converter.phrase_surface_for_test("あめぬぬあめ"), Some("雨NU雨"));
     }
 
     #[test]

@@ -110,16 +110,14 @@ fn close(app: &AppHandle) -> tauri::Result<()> {
         window.hide()?;
     }
     let target_pid = app.state::<Dictionary>().target_pid.lock().expect("target lock").take();
-    if let Some(editor) = editor(app) {
-        return editor.set_focus();
-    }
     #[cfg(target_os = "macos")]
     if let Some(pid) = target_pid {
         crate::activate(pid);
+        return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
     let _ = target_pid;
-    Ok(())
+    editor(app).map_or(Ok(()), |editor| editor.set_focus())
 }
 
 /// テキストパッドから開く。
@@ -127,12 +125,12 @@ fn close(app: &AppHandle) -> tauri::Result<()> {
 pub async fn dictionary_open(app: AppHandle, surface: String) -> Result<(), String> {
     // 同期のコマンドの中でウインドウを作ると、OS によっては止まる。
     let handle = app.clone();
+    let (opened, result) = std::sync::mpsc::channel();
     app.run_on_main_thread(move || {
-        if let Err(error) = open(&handle, surface, None) {
-            eprintln!("kayoiji-textpad: {error}");
-        }
+        let _ = opened.send(open(&handle, surface, None).map_err(|error| error.to_string()));
     })
-    .map_err(|error| error.to_string())
+    .map_err(|error| error.to_string())?;
+    result.recv().map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -201,11 +199,12 @@ fn import(path: &Path, bytes: &[u8]) -> Result<Import, String> {
     let parsed = parse(&decode(bytes).map_err(|error| error.to_string())?);
     let count = parsed.words.len();
     let mut added = 0;
+    let mut document = Document::load(path).map_err(|error| error.to_string())?;
     if count > 0 {
-        change(path, |document| {
-            added = document.merge(parsed.words);
-            Ok(())
-        })?;
+        added = document.merge(parsed.words);
+    }
+    if added > 0 {
+        document.save(path).map_err(|error| error.to_string())?;
     }
     Ok(Import {
         added,

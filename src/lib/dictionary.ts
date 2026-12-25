@@ -2,6 +2,8 @@ import type { UserWord } from './types';
 
 /** 一覧に 1 度に並べる語の数。数万語を取り込んだ時に、画面が固まらないようにする。 */
 export const LISTED_WORDS = 300;
+/** 取り込むファイルの大きさの上限。`kayoiji-core` の `FILE_MAX_BYTES` と同じ。 */
+export const IMPORT_MAX_BYTES = 8 * 1024 * 1024;
 
 function toHiragana(text: string): string {
   return text.replace(/[ァ-ヶ]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0x60));

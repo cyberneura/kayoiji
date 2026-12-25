@@ -681,6 +681,14 @@ impl Converter {
         self.phrases.registered = Arc::new(registered);
     }
 
+    /// `is_registered` と同じ判定。変換器を変えている間も使える。
+    pub fn registered_checker(&self) -> impl Fn(&str, &str) -> bool + use<> {
+        let registered = Arc::clone(&self.phrases.registered);
+        move |reading, surface| {
+            registered.words.get(reading).is_some_and(|words| words.iter().any(|word| word.surface == surface))
+        }
+    }
+
     pub fn is_registered(&self, reading: &str, surface: &str) -> bool {
         self.registered(reading, surface).is_some()
     }
@@ -689,14 +697,21 @@ impl Converter {
         self.phrases.registered.words.get(reading)?.iter().find(|word| word.surface == surface)
     }
 
-    /// `reading` を `surface` にした表記に使った、登録した語の `(読み, 表記)`。辞書にもある語は含めない。
-    /// 登録を消しても、その表記は辞書から作れる。
-    pub fn registered_words(&self, reading: &str, surface: &str) -> Vec<(String, String)> {
-        self.registered_in(reading)
+    /// 語の並びのうち、登録した語。辞書にもある語は含めない。登録を消しても、その表記は辞書から作れる。
+    pub fn registered_among(&self, words: Vec<(String, String)>) -> Vec<(String, String)> {
+        words
             .into_iter()
-            .filter(|(_, word, written)| surface.contains(written) && self.entry(word, written).is_none())
-            .map(|(_, word, written)| (word.to_string(), written.to_string()))
+            .filter(|(reading, surface)| self.is_registered(reading, surface) && self.entry(reading, surface).is_none())
             .collect()
+    }
+
+    /// `reading` を `surface` にした表記に使った、登録した語。
+    pub fn registered_words(&self, reading: &str, surface: &str) -> Vec<(String, String)> {
+        if self.registered_in(reading).is_empty() {
+            return Vec::new();
+        }
+        let words = self.words(reading, surface).unwrap_or_default();
+        self.registered_among(words.into_iter().map(|word| (word.reading, word.surface)).collect())
     }
 
     /// 登録した短縮よみで、辞書には無い表記かどうか。
@@ -723,6 +738,11 @@ impl Converter {
 
     pub fn forget_phrase(&mut self, reading: &str) {
         self.phrases.words.remove(reading);
+    }
+
+    #[cfg(test)]
+    pub fn phrase_surface_for_test(&self, reading: &str) -> Option<&str> {
+        self.phrases.words.get(reading).map(|phrase| phrase.surface.as_str())
     }
 
     /// 覚えた語をすべて忘れる。学習の記録から覚えさせ直す前に呼ぶ。

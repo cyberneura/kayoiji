@@ -312,6 +312,11 @@ pub fn write_replacing(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(format!(".{}.tmp", std::process::id()));
     std::fs::write(&temporary, bytes)?;
+    // 利用者がほかの人に読めなくしたファイルを、読めるファイルに置き換えない。
+    #[cfg(unix)]
+    if let Ok(metadata) = std::fs::metadata(path) {
+        std::fs::set_permissions(&temporary, metadata.permissions())?;
+    }
     std::fs::rename(&temporary, path)
 }
 

@@ -137,6 +137,16 @@ conversion and press Ctrl+Delete: only that candidate is forgotten, and the conv
 To keep names or one-off spellings out, turn off "変換を学習する" (learn conversions) in the input menu or the settings
 window. While it is off, nothing is learned or forgotten on its own, and what Kayoiji already learned still comes first.
 
+## Finish a word before you type all of it
+
+After two kana, the candidate window lists up to three words whose reading starts with what you typed: the words you
+registered, then the words Kayoiji learned when you changed phrase breaks, then the candidates you chose before. Press
+Tab to pick one (Tab again for the next, Shift+Tab for the previous) and Enter to enter it, or Esc to go back to the kana.
+
+Until you press Tab, Space, Enter and the letter keys work as if the list were not there. Nothing is predicted from the
+dictionary or a language model, so words you never used do not appear. You can turn the list off with the setting
+「入力中に候補を出す」 (show candidates while typing).
+
 ## Register your own words
 
 Add product names, in-house terms and abbreviations that the dictionary does not have. On macOS, choose 「単語登録…」 in

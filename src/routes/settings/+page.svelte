@@ -17,6 +17,10 @@
     ['← / →', 'かなの入力中: キャレットを動かして、途中を直す。変換中: 候補を選ぶ文節を移る'],
     ['Cmd + ← / →', 'かなの入力中: キャレットを先頭 / 末尾へ動かす (Home / End でも動く)'],
     ['Shift + ← / →', '変換中: 文節を縮める / 伸ばす'],
+    [
+      'Tab / Shift + Tab',
+      'かなの入力中に候補が出ている時: 選び始める・次の候補 / 前の候補 (Enter で確定、Esc でかなの入力に戻る)'
+    ],
     ['1 - 9', '候補を番号で選ぶ'],
     ['/', '日本語の入力中: 「・」を入力する。変換中: 候補を別の読みで絞り込む (Enter で選ぶ、Esc でやめる)'],
     [
@@ -188,6 +192,22 @@
           <span>入力が止まった所を、文節の区切りの手がかりにする</span>
           <span class="text-xs text-gray-500 dark:text-gray-400">
             かなの入力中に打鍵が 1 秒止まると、その位置で語が切れやすくなります。「かな」キーで付ける区切りと違い、語の途中で止まっただけなら、語はつながったままです。
+          </span>
+        </span>
+      </label>
+
+      <label class="flex items-start gap-2">
+        <input
+          data-annotate="input-completions"
+          type="checkbox"
+          class="mt-0.5"
+          bind:checked={status.settings.completions}
+          onchange={save}
+        />
+        <span class="flex flex-col gap-1">
+          <span>入力中に候補を出す</span>
+          <span class="text-xs text-gray-500 dark:text-gray-400">
+            かなを 2 文字以上打つと、読みがその文字で始まる語を、登録した語と覚えた語から 3 つまで出します。Tab で選び、Enter で確定します。Tab を押すまでは、Space や Enter の働きは変わりません。
           </span>
         </span>
       </label>

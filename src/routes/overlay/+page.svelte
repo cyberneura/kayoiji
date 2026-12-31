@@ -212,6 +212,33 @@
           <span class="whitespace-pre">{clause}</span>
         {/each}
       </div>
+    {:else if view.candidates.length > 0}
+      <!-- 番号で選べるのは、Tab で選び始めてから。それまでの数字は、文字の入力になる。 -->
+      <ol data-annotate="completions" class="flex flex-col py-1">
+        {#each view.candidates as candidate, index}
+          <li
+            class="flex items-center gap-2 px-3 py-0.5 {index === view.selected
+              ? 'bg-indigo-600 text-white'
+              : ''}"
+          >
+            {#if view.selected !== null}<span class="w-3 text-xs opacity-60">{index + 1}</span>{/if}
+            <span>{candidate}</span>
+          </li>
+        {/each}
+      </ol>
+      <div
+        class="flex items-center gap-2 border-t border-gray-200 px-3 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
+      >
+        {#if view.selected === null}
+          <KeyHint key="Tab" label="選ぶ" />
+          <KeyHint key="Space" label="変換" />
+        {:else}
+          <KeyHint key="Tab" label="次" />
+          <KeyHint key="Shift+Tab" label="前" />
+          <KeyHint key="Enter" label="確定" />
+          <KeyHint key="Esc" label="戻る" />
+        {/if}
+      </div>
     {:else}
       <div class="flex flex-col gap-1 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
         <div class="flex items-center gap-2">

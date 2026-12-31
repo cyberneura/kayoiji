@@ -76,6 +76,9 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   `Converting::typed` から引く。つないだかなが読み全体と同じになるように保ち、打鍵の分からない所は読みを、「かな」の
   区切りには空の組 (`Unit::boundary`) を入れる。
   文節や候補を作り直す所を足したら、`offer_english_words` も呼ぶ
+- 入力中の候補 (補完。`Engine::completions`) は、入力の状態に持たず、表示する時に作る。学習・登録した語・設定が変わったら、次の表示に
+  そのまま反映する。Tab を押した時の並びは `State::Completing` に固定する。選んでいる間も `View::mode` は `Composing` で、
+  `View::selected` で見分ける。出す元は、登録した語と学習だけ。辞書全体や言語モデルから足さない。Tab を押すまで、ほかのキーの働きを変えない
 - 文節の打ち直しは、打ち直す前の変換を持ち続ける (`Reentry::original`)。何も打たない Space / Backspace と Esc で、そこへ戻る。
   変換し直す時は、前の文節の右文脈 ID (`Converter::right_id`) を左の文脈 (`Hints::left`) として渡し、打ち直した文節と
   後ろだけを変換する。変換し直した後は、打ち直した読みを元の打鍵の代わりに使う (元の打鍵は、もう読みと合わない)

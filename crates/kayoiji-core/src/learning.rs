@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io;
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -148,10 +149,27 @@ impl Learning {
 
     /// 覚えた語のうち、今も使えるもの。`is_registered` は、読みと表記の語を今も登録してあるかどうか。
     pub fn usable_phrases(&self, is_registered: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = &[(String, String)]> {
-        self.phrases
-            .iter()
-            .filter(move |phrase| phrase.registered.iter().all(|(reading, surface)| is_registered(reading, surface)))
+        self.usable(is_registered)
             .map(|phrase| phrase.words.as_slice())
+    }
+
+    fn usable(&self, is_registered: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = &Phrase> {
+        let usable = move |phrase: &&Phrase| phrase.registered.iter().all(|(reading, surface)| is_registered(reading, surface));
+        self.phrases.iter().filter(usable)
+    }
+
+    /// 覚えた語のうち、今も使えるもの (`usable_phrases`) を `(読み, 表記)` の組で返す。
+    pub fn usable_phrase_surfaces(&self, is_registered: impl Fn(&str, &str) -> bool) -> impl Iterator<Item = (&str, &str)> {
+        self.usable(is_registered)
+            .map(|phrase| (phrase.reading.as_str(), phrase.surface.as_str()))
+    }
+
+    /// 読みが `prefix` で始まる文節で選んだ表記を、`(読み, 表記)` の組で返す。同じ読みの中では、新しく選んだものが先。
+    pub fn conversions_from<'a>(&'a self, prefix: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.conversions
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .take_while(move |(reading, _)| reading.starts_with(prefix))
+            .flat_map(|(reading, surfaces)| surfaces.iter().map(move |surface| (reading.as_str(), surface.as_str())))
     }
 
     /// 覚えた語を `(読み, 表記)` の組で返す。

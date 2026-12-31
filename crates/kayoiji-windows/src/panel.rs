@@ -10,6 +10,10 @@ const LIVE_SEPARATOR: &str = " | ";
 /// 学習で覚えている候補に付ける印。
 const LEARNED_MARK: &str = " •";
 const COMPOSING_GUIDE: &str = "Space 変換  変換キー 区切り  Enter 確定  Esc 取消";
+/// 補完が出ている時の案内。
+const COMPLETIONS_GUIDE: &str = "Tab 選ぶ  Space 変換";
+/// 補完を選んでいる時の案内。
+const COMPLETING_GUIDE: &str = "Tab 次  Shift+Tab 前  Enter 確定  Esc 戻る";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cell {
@@ -65,7 +69,15 @@ fn segments_row(view: &View) -> Option<Vec<Cell>> {
 fn composing_panel(view: &View) -> Panel {
     let mut rows: Vec<Vec<Cell>> = segments_row(view).into_iter().collect();
     // 区切りを付けた読みは、変換するとどうなるかを、案内の代わりに見せる。未確定文字列はかなのまま。
-    let footer = if view.live.is_empty() {
+    let footer = if !view.candidates.is_empty() {
+        // 補完。番号で選べるのは、Tab で選び始めてから。
+        rows.extend(view.candidates.iter().enumerate().map(|(index, candidate)| {
+            let number = if view.selected.is_some() { format!("{} ", index + 1) } else { String::new() };
+            vec![cell(format!("{number}{candidate}"), view.selected == Some(index))]
+        }));
+        let guide = if view.selected.is_some() { COMPLETING_GUIDE } else { COMPLETIONS_GUIDE };
+        guide.to_string()
+    } else if view.live.is_empty() {
         COMPOSING_GUIDE.to_string()
     } else {
         rows.push(vec![cell(view.live.join(LIVE_SEPARATOR), false)]);
@@ -221,6 +233,27 @@ mod tests {
         // Assert
         assert!(panel.rows.is_empty());
         assert_eq!(panel.footer, COMPOSING_GUIDE);
+    }
+
+    #[test]
+    fn completions_are_listed_and_numbered_only_while_choosing() {
+        // Arrange
+        let on = |selected| View {
+            reading: "かよ".to_string(),
+            candidates: vec!["通い".to_string(), "Kayoiji".to_string()],
+            selected,
+            ..view(Mode::Composing)
+        };
+
+        // Act
+        let (offered, choosing) = (panel(&on(None)), panel(&on(Some(1))));
+
+        // Assert
+        assert_eq!(texts(&offered), [["通い"], ["Kayoiji"]]);
+        assert_eq!(offered.footer, COMPLETIONS_GUIDE);
+        assert_eq!(texts(&choosing), [["1 通い"], ["2 Kayoiji"]]);
+        assert!(choosing.rows[1][0].selected);
+        assert_eq!(choosing.footer, COMPLETING_GUIDE);
     }
 
     #[test]

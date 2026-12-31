@@ -415,6 +415,28 @@ fn chooser_event(generation: u64, event: chooser::Event) {
     }
 }
 
+/// 候補ウインドウでクリックされた文節を、打ち直し始める。`shown` は、クリックした時に出ていた入力の番号と
+/// 内容。メインスレッドで呼ぶ。
+pub fn retype_clause(index: usize, shown: (u64, &[String])) {
+    let started = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let client = runtime.client.clone()?;
+        let now = runtime.started.elapsed().as_millis() as u64;
+        let mut engine = runtime.engine.lock().expect("engine lock");
+        let output = engine.retype_clause(index, shown, now)?;
+        // 打鍵と同じく、手を付けたとみなす。次の Esc は、テキストパッドを閉じずに、打ち直しをやめる。
+        if let Some(target) = &mut runtime.textpad {
+            target.untouched = false;
+        }
+        Some((client, output, engine.view()))
+    });
+    if let Some((client, output, view)) = started {
+        apply(&client, output);
+        refresh_overlay(&client, view);
+    }
+}
+
 /// 打鍵を入力先に反映した後に呼ぶ。かなを入力している間は、読みを言語モデルに渡しておく。
 /// 変換を始めた時に答えが届いていなければ、届くのを待つ (`chooser_event`)。`pressed_at` は、打鍵を受け取った時刻。
 fn suggest(client: &AnyObject, pressed_at: u64) {
@@ -1168,7 +1190,8 @@ fn marked_clauses(
     let mut start = 0;
     for (index, &length) in output.clauses.iter().enumerate() {
         let range = NSRange::new(utf16_len(0, start), utf16_len(start, length));
-        let focused = output.focus.is_some_and(|(focus, _)| focus == start);
+        // 打ち直し始めた文節はまだ空で、始まりが次の文節と同じになる。
+        let focused = output.focus.is_some_and(|(focus, length)| focus == start && length > 0);
         let style = if focused {
             NSUnderlineStyle::Thick
         } else {
@@ -1214,11 +1237,14 @@ fn preedit_rect(client: &AnyObject) -> Option<Rect> {
     })
 }
 
+/// 候補ウインドウの内容を、`view` に替える。入力先を呼び出している間に、その入力先が確定を求めて入力が終わっていれば、
+/// 何もしない。`commit_all` が隠したウインドウを、終わった入力の内容で出し直すと、残ったままクリックも受けてしまう。
 fn refresh_overlay(client: &AnyObject, view: View) {
+    let ended = |runtime: &Runtime| runtime.engine.lock().expect("engine lock").composition() != view.composition;
     let app = RUNTIME.with(|runtime| {
         let mut runtime = runtime.borrow_mut();
         let runtime = runtime.as_mut()?;
-        if runtime.last_view == view {
+        if runtime.last_view == view || ended(runtime) {
             return None;
         }
         runtime.last_view = view.clone();
@@ -1232,6 +1258,9 @@ fn refresh_overlay(client: &AnyObject, view: View) {
     } else {
         preedit_rect(client)
     };
+    if RUNTIME.with(|runtime| runtime.borrow().as_ref().is_none_or(ended)) {
+        return;
+    }
     if let Err(error) = overlay::update(&app, view, anchor) {
         eprintln!("kayoiji: candidate window: {error}");
     }

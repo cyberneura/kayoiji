@@ -36,6 +36,10 @@ export interface View {
   live: string[];
   /** 「かな」で付けた区切りがあるので、確定すると、かなではなく `live` のとおりに入る。 */
   commits_live: boolean;
+  /** `live` の文節を選んで打ち直している。`segments` と `focus` に、その文節を出す。 */
+  retyping: boolean;
+  /** 入力の番号。別の入力になると変わる。 */
+  composition: number;
 }
 
 /** 絵文字モードの内容。Rust 側の `kayoiji_core::emoji_search::EmojiView` と同じ形。 */

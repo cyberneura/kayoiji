@@ -49,6 +49,9 @@ After a break, the candidate window shows the conversion so far, phrase by phras
 (or just click somewhere else): the text goes in as shown, without pressing Space first. A pause of one second in your
 typing is also used as a hint for a break (you can turn this off); after a pause alone, Enter still enters the kana.
 
+If one phrase in that window is wrong, click it (on macOS) and type just that phrase again. Enter or Tab puts it back in
+its place and shows the conversion again; Esc leaves it as it was.
+
 ## Retype only one phrase
 
 During a conversion, the kana key lets you type the selected phrase again. The other phrases stay on the screen:

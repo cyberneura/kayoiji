@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use kayoiji_core::engine::{Mode, View};
+use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -30,6 +31,8 @@ pub struct Overlay {
     latest: Mutex<View>,
     /// 未確定文字列の先頭の位置。
     anchor: Mutex<Option<Rect>>,
+    /// クリックしても入力先が前面のままなので、クリックを受けてよいかどうか。
+    clickable: AtomicBool,
 }
 
 impl Overlay {
@@ -38,8 +41,25 @@ impl Overlay {
             wanted: AtomicBool::new(false),
             latest: Mutex::new(view),
             anchor: Mutex::new(None),
+            clickable: AtomicBool::new(false),
         }
     }
+
+    fn shown(&self, view: View) -> Shown {
+        Shown {
+            view,
+            clickable: self.clickable.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 候補ウインドウの画面へ渡す内容。
+#[derive(Debug, Clone, Serialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    view: View,
+    /// 文節をクリックで打ち直せるかどうか。できない時は、画面にもその案内を出さない。
+    clickable: bool,
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -53,12 +73,22 @@ pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .visible_on_all_workspaces(true)
         .focused(false)
         .focusable(false)
+        // フォーカスを持たないウインドウなので、付けないと、クリックが画面の中まで届かない。
+        .accept_first_mouse(true)
         .visible(false)
         .build()?;
-    // クリックを入力先のウインドウへ通す。候補は番号キーで選ぶ。
+    // ふだんは、クリックを入力先のウインドウへ通す (`takes_clicks`)。候補は番号キーで選ぶ。
     window.set_ignore_cursor_events(true)?;
     #[cfg(target_os = "macos")]
-    raise_above_apps(&window)?;
+    {
+        // SAFETY: Tauri が作った生きている NSWindow で、ウインドウの作成と同じメインスレッドから呼ばれる。
+        let clickable = unsafe { crate::overlay_panel::keep_app_inactive(window.ns_window()?) };
+        if !clickable {
+            eprintln!("kayoiji: clicks on the candidate window are off, because they would take the focus");
+        }
+        app.state::<Overlay>().clickable.store(clickable, Ordering::Relaxed);
+        raise_above_apps(&window)?;
+    }
     Ok(window)
 }
 
@@ -79,6 +109,12 @@ fn raise_above_apps(window: &WebviewWindow) -> tauri::Result<()> {
     Ok(())
 }
 
+/// クリックを受ける表示内容かどうか。ここまでの変換の文節は、クリックで打ち直せる。打ち直している間も受けて、何もしない。
+/// 続けて 2 度クリックした時の 2 度目を入力先へ通すと、入力先が未確定文字列を確定してしまう。
+fn takes_clicks(view: &View) -> bool {
+    view.commits_live || view.retyping
+}
+
 /// 候補ウインドウに出すものが無い表示内容かどうか。
 pub fn is_hidden(view: &View) -> bool {
     view.mode == Mode::Direct
@@ -95,13 +131,16 @@ pub fn update(app: &AppHandle, view: View, anchor: Option<Rect>) -> tauri::Resul
         overlay.wanted.store(false, Ordering::Relaxed);
         // 空の内容も渡す。次に表示する時に、前の内容が一瞬出ないようにする。
         window.hide()?;
-        return app.emit_to(LABEL, VIEW_EVENT, &view);
+        window.set_ignore_cursor_events(true)?;
+        return app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view));
     }
     overlay.wanted.store(true, Ordering::Relaxed);
+    let clicks = takes_clicks(&view) && overlay.clickable.load(Ordering::Relaxed);
+    window.set_ignore_cursor_events(!clicks)?;
     if anchor.is_some() {
         *overlay.anchor.lock().expect("overlay lock") = anchor;
     }
-    app.emit_to(LABEL, VIEW_EVENT, &view)
+    app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view))
 }
 
 /// 候補ウインドウを隠す。`view` は確定した後の内容で、確定した文字列を最後の内容として残さないために置き換える。
@@ -113,7 +152,8 @@ pub fn hide(app: &AppHandle, view: View) -> tauri::Result<()> {
         return Ok(());
     };
     window.hide()?;
-    app.emit_to(LABEL, VIEW_EVENT, &view)
+    window.set_ignore_cursor_events(true)?;
+    app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view))
 }
 
 /// 未確定文字列の下に置く。画面の下端からはみ出す時は上に置く。
@@ -148,8 +188,9 @@ fn screen_containing(window: &WebviewWindow, anchor: Rect) -> Option<Rect> {
 }
 
 #[tauri::command]
-pub fn current_view(overlay: State<'_, Overlay>) -> View {
-    overlay.latest.lock().expect("overlay lock").clone()
+pub fn current_view(overlay: State<'_, Overlay>) -> Shown {
+    let view = overlay.latest.lock().expect("overlay lock").clone();
+    overlay.shown(view)
 }
 
 /// 候補ウインドウの内容の大きさ (論理ピクセル) を受け取り、ウインドウを合わせて表示する。
@@ -172,6 +213,23 @@ pub fn overlay_resize(
         window.show()
     };
     apply().map_err(|error| error.to_string())
+}
+
+/// 候補ウインドウで、ここまでの変換の `index` 番目の文節がクリックされた。`composition` と `live` は、その時に
+/// 出ていた入力の番号と内容。
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub fn overlay_retype_clause(
+    window: WebviewWindow,
+    index: usize,
+    composition: u64,
+    live: Vec<String>,
+) -> Result<(), String> {
+    if window.label() != LABEL {
+        return Err("only the candidate window can do this".to_string());
+    }
+    let retype = move || crate::imk::retype_clause(index, (composition, &live));
+    window.run_on_main_thread(retype).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

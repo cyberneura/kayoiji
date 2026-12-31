@@ -65,6 +65,8 @@ export interface Settings {
   symbols_shortcut: string;
   /** 変換の先頭の候補を、言語モデルで選び直す。モデルは、利用者が別にダウンロードする。 */
   neural_conversion: boolean;
+  /** 確定した変換を学習に記録する。無効の間も、覚えている候補は変換に使う。 */
+  learning: boolean;
   /** ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。 */
   secure_input_notice: boolean;
 }

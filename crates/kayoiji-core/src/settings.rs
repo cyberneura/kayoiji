@@ -25,6 +25,8 @@ pub struct Settings {
     pub symbols_shortcut: String,
     /// 変換の先頭の候補を、言語モデル (zenz) で選び直す。モデルは、利用者が別にダウンロードする。
     pub neural_conversion: bool,
+    /// 確定した変換を学習に記録する。無効の間も、覚えている候補は変換に使う。
+    pub learning: bool,
     /// ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。
     pub secure_input_notice: bool,
 }
@@ -39,6 +41,7 @@ impl Default for Settings {
             hiragana_shortcut: "cmd+u".to_string(),
             symbols_shortcut: "cmd+o".to_string(),
             neural_conversion: false,
+            learning: true,
             secure_input_notice: true,
         }
     }
@@ -97,6 +100,7 @@ impl Settings {
         EngineConfig {
             pause_mark_ms: if self.pause_marks { EngineConfig::default().pause_mark_ms } else { 0 },
             leave_japanese_for_english: self.leave_japanese_for_english,
+            learning: self.learning,
             ..EngineConfig::default()
         }
     }
@@ -128,6 +132,7 @@ mod tests {
             hiragana_shortcut: String::new(),
             symbols_shortcut: "ctrl+o".to_string(),
             neural_conversion: true,
+            learning: false,
             secure_input_notice: false,
         };
 
@@ -139,6 +144,7 @@ mod tests {
         assert_eq!(loaded, settings);
         assert_eq!(loaded.engine_config().pause_mark_ms, 0);
         assert!(loaded.engine_config().leave_japanese_for_english);
+        assert!(!loaded.engine_config().learning);
     }
 
     #[test]
@@ -170,6 +176,7 @@ mod tests {
         assert!(settings.pause_marks);
         assert!(!settings.engine_config().leave_japanese_for_english);
         assert!(settings.secure_input_notice);
+        assert!(settings.engine_config().learning);
     }
 
     #[test]

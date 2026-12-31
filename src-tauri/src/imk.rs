@@ -16,7 +16,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{define_class, msg_send, sel, AllocAnyThread, ClassType, MainThreadMarker};
 use objc2_app_kit::{
-    NSEvent, NSEventMask, NSEventModifierFlags,
+    NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventType, NSMarkedClauseSegmentAttributeName, NSMenu, NSMenuItem, NSRunningApplication, NSScreen,
     NSUnderlineStyle, NSUnderlineStyleAttributeName, NSWorkspace,
 };
@@ -205,6 +205,16 @@ define_class!(
             open_dictionary();
         }
 
+        #[unsafe(method(toggleLearning:))]
+        fn toggle_learning(&self, _sender: Option<&AnyObject>) {
+            let Some(app) = app_handle() else {
+                return;
+            };
+            if let Err(error) = crate::toggle_learning(&app) {
+                eprintln!("kayoiji: could not save the learning setting: {error}");
+            }
+        }
+
         #[unsafe(method(showAbout:))]
         fn show_about(&self, _sender: Option<&AnyObject>) {
             show_window(crate::show_about_window);
@@ -233,6 +243,12 @@ fn input_menu() -> Option<Retained<NSMenu>> {
     let menu = NSMenu::new(mtm);
     menu.addItem(&menu_item(mtm, ns_string!("Kayoiji の設定…"), sel!(showPreferences:)));
     menu.addItem(&menu_item(mtm, ns_string!("単語登録…"), sel!(showDictionary:)));
+    // OS はメニューを開くたびに作らせるので、印は今の設定に合う。
+    let learning = menu_item(mtm, ns_string!("変換を学習する"), sel!(toggleLearning:));
+    if app_handle().is_some_and(|app| crate::learning_enabled(&app)) {
+        learning.setState(NSControlStateValueOn);
+    }
+    menu.addItem(&learning);
     menu.addItem(&menu_item(mtm, ns_string!("About Kayoiji"), sel!(showAbout:)));
     menu.addItem(&menu_item(mtm, ns_string!("Check for Updates"), sel!(showUpdates:)));
     menu.addItem(&menu_item(mtm, ns_string!("Third-Party Licenses"), sel!(showLicenses:)));

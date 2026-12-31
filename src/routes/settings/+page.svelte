@@ -97,6 +97,18 @@
     await refresh();
   }
 
+  // 入力メニューからも変わる設定なので、ほかの設定とまとめて送らない。
+  async function saveLearning() {
+    if (!status) return;
+    error = '';
+    try {
+      await invoke('set_learning', { enabled: status.settings.learning });
+    } catch (cause) {
+      error = String(cause);
+    }
+    await refresh();
+  }
+
   // 設定画面は入力メソッドのプロセスの中にあるので、確認のダイアログも出さずに、ボタンを 2 段にする。
   let forgetting = $state<'idle' | 'confirming' | 'running' | 'done'>('idle');
   let forgetError = $state('');
@@ -314,6 +326,22 @@
             Kayoiji が「/Library/Input Methods」以外の場所 (「~/Library/Input Methods」など) に入っている時だけ働きます。その場所では、パスワード欄にフォーカスを残したまま裏に回ったアプリがあると、macOS
             のセキュア入力がオンのままになり、その間に入力欄を移ると、「かな」を押しても日本語入力になりません。オンのままになっている間、画面の下の中央に、オンになった時に前面にあったアプリの名前を出します。「/Library/Input
             Methods」に入れ直すと、セキュア入力がオンの間も日本語入力に切り替えられます。
+          </span>
+        </span>
+      </label>
+
+      <label class="flex items-start gap-2">
+        <input
+          data-annotate="input-learning"
+          type="checkbox"
+          class="mt-0.5"
+          bind:checked={status.settings.learning}
+          onchange={saveLearning}
+        />
+        <span class="flex flex-col gap-1">
+          <span>変換を学習する</span>
+          <span class="text-xs text-gray-500 dark:text-gray-400">
+            切っている間は、確定しても何も覚えず、覚えている候補も自動では忘れません。それまでに覚えた候補は、そのまま変換に使います。入力メニューの「変換を学習する」でも切り替えられます。テキストパッドで書いた文章の控えと単語登録は、この設定に関わらず残ります。
           </span>
         </span>
       </label>

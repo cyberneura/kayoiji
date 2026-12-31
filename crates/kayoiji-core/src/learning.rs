@@ -278,6 +278,11 @@ impl Learning {
         std::mem::take(&mut self.outside_changes)
     }
 
+    /// 書けずに残っている変更があるかどうか。
+    pub fn has_unsaved(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// 変更を記録に適用して保存する。手元の記録で変わらなくても積む。ほかのプロセスが先に別の表記を
     /// 選んで保存していれば、ファイルの記録では変わる。
     fn record(&mut self, change: Change) -> io::Result<()> {
@@ -426,7 +431,7 @@ impl Learning {
     /// 同じファイルに書くプロセスは 1 つとは限らない (Windows の入力メソッドは入力先のプロセスごとに動く)。
     /// ファイル全体を書き直すと、ほかのプロセスが覚えた分が消えるので、ロックを取ってから読み直し、
     /// その上にこのプロセスの変更を重ねて書く。
-    fn save(&mut self) -> io::Result<()> {
+    pub fn save(&mut self) -> io::Result<()> {
         if self.pending.is_empty() {
             return Ok(());
         }

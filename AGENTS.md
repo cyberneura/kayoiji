@@ -118,6 +118,8 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
   テスト用の辞書と実辞書では、付属語の範囲が違う (実辞書は「路」のような接尾語も付属語)
 - 覚えた表記を忘れる操作 (`Key::Forget`、`Learning::forget_surface`) は、文節で選んだ表記と、その表記を作っている語の両方を消す。
   どの語を消すかは、変更を重ねる記録の側で決める (`Phrase::makes`)。候補の印 (`View::learned`) も同じ判定 (`Learning::remembers`) を使う
+- 学習を止めている間 (`EngineConfig::learning` が false) は、確定した変換から何も書かない。確定で覚える・忘れる処理は `Engine::learn` の中に
+  置く。明示的に忘れる操作は、止めている間も書く。設定の値は入力メニューからも変わるので、`update_settings` では変えず、`set_learning` で変える
 - 登録した語 (`user_dictionary.rs`、`Converter::register`) は、学習とは別に持つ。文脈 ID は品詞から決める
   (`Dictionary::registered_id`。辞書をビルドする時に `id.def` から取って、辞書に入れておく)。コストは覚えた語と同じ決め方
   (`winning_cost`) で、初めて使う時に求める。起動の時に求めると、数千語を取り込んだ利用者の起動が遅れる。

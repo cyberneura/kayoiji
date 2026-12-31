@@ -102,8 +102,8 @@ struct Resent {
 /// 文書への 1 回の書き込み。
 enum Edit {
     Output(Output),
-    /// 表示している未確定文字列を、書き直さずに終わらせる (入力先が切り替わる時)。
-    Finish,
+    /// 表示している未確定文字列を終わらせる (入力先が切り替わる時)。文字列があれば、それに書き直してから終わらせる。
+    Finish(Option<String>),
     /// 文書は変えずに、候補ウインドウだけを今の表示内容にする (絵文字モードを抜けてキーを通した時など)。
     Refresh,
     /// 確定してから入力先に通すキーを送り直す。前の書き込みが済んでから送らないと、確定より先にキーが届く。
@@ -312,7 +312,7 @@ impl TextService_Impl {
             };
             match edit {
                 Edit::Output(output) => self.edit(cookie, context, &output)?,
-                Edit::Finish => self.finish(cookie, context)?,
+                Edit::Finish(rewritten) => self.finish(cookie, context, rewritten.as_deref())?,
                 // SAFETY: 編集セッションの中で、未確定文字列かキャレットの位置を読む。
                 Edit::Refresh => unsafe { self.refresh(cookie, context) },
                 Edit::Resend(key) => resend(key),
@@ -327,13 +327,18 @@ impl TextService_Impl {
         Ok(())
     }
 
-    fn finish(&self, cookie: u32, context: &ITfContext) -> windows_core::Result<()> {
+    /// 未確定文字列を終わらせる。`rewritten` があれば、文書に出ている文字列をそれに書き直してから終わらせる。
+    fn finish(&self, cookie: u32, context: &ITfContext, rewritten: Option<&str>) -> windows_core::Result<()> {
         let Some(composition) = self.composition.borrow_mut().take() else {
             return Ok(());
         };
         // SAFETY: 編集セッションの中で、未確定文字列の後ろにキャレットを置いてから終わらせる。
         unsafe {
             if let Ok(range) = composition.GetRange() {
+                if let Some(text) = rewritten {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    range.SetText(cookie, 0, &text)?;
+                }
                 range.Collapse(cookie, TF_ANCHOR_END)?;
                 set_caret(cookie, context, &range)?;
             }
@@ -585,15 +590,7 @@ impl TextService_Impl {
         // 借りたまま apply を呼ばない。編集セッションが同期して動くと、finish が同じ RefCell を借りる。
         let composing = self.composition.borrow().is_some() || !self.queue.borrow().is_empty();
         if let (Some(context), true) = (context, composing) {
-            let edit = match rewritten {
-                Some(commit) => Edit::Output(Output {
-                    consumed: true,
-                    commit,
-                    ..Output::default()
-                }),
-                None => Edit::Finish,
-            };
-            self.apply(&context, edit, false);
+            self.apply(&context, Edit::Finish(rewritten), false);
         }
     }
 
@@ -618,9 +615,9 @@ impl TextService_Impl {
 
 /// 未確定文字列を確定する。文書に出ている文字列と違うもので確定する時だけ、その文字列を返す。
 fn commit_rewritten(engine: &mut Engine) -> Option<String> {
-    let rewrites = engine.view().commits_live;
+    let shown = engine.preedit();
     let text = engine.commit_composition();
-    rewrites.then_some(text)
+    (text != shown).then_some(text)
 }
 
 /// 確定の後に、キーを入力先に送り直す。目印を付けて、エンジンには渡さない。
@@ -794,17 +791,31 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         let owner = composition
             .as_ref()
             .and_then(|composition| unsafe { composition.GetRange().and_then(|range| range.GetContext()) }.ok());
-        if let Some(owner) = owner {
-            self.queue
-                .borrow_mut()
-                .retain(|(target, edit)| target != &owner || matches!(edit, Edit::Resend(_)));
-        }
+        // 確定した後 (`commit_all`) の `Edit::Finish` がまだ積んであれば、終わったのはその未確定文字列。書き直しは、ここで書く。
+        // エンジンと、その後ろに積んである書き込みは、次の入力のものなので触らない。
         let mut rewritten = None;
-        if let Some(active) = self.active.borrow_mut().as_mut() {
-            active.decided = None;
-            rewritten = active.engine.as_mut().and_then(commit_rewritten);
-            if let Some(window) = &active.window {
-                window.hide();
+        let mut finished = false;
+        if let Some(owner) = &owner {
+            self.queue.borrow_mut().retain_mut(|(target, edit)| {
+                if finished || target != owner || matches!(edit, Edit::Resend(_)) {
+                    return true;
+                }
+                if let Edit::Finish(text) = edit {
+                    rewritten = text.take();
+                    finished = true;
+                }
+                false
+            });
+        }
+        // 前の文書の知らせが遅れて届いた時は、エンジンはもう次の文書の入力を持っている。それを前の文書に書かない。
+        let current = self.active.borrow().as_ref().and_then(|active| active.context.clone());
+        if !finished && (owner.is_none() || owner == current) {
+            if let Some(active) = self.active.borrow_mut().as_mut() {
+                active.decided = None;
+                rewritten = active.engine.as_mut().and_then(commit_rewritten);
+                if let Some(window) = &active.window {
+                    window.hide();
+                }
             }
         }
         // 書くと、TSF がこちらのメソッドを呼び返すことがある。状態を借りたまま書かない。

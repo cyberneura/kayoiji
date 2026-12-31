@@ -83,6 +83,7 @@
     if (view.mode === 'composing' || (view.mode === 'converting' && view.narrowing === null)) await fit();
   }
 
+  // 押した時に送る。離すまで待つと、その間に内容が変わって、押した時とは違う文節を指すことがある。
   // クリックが届くまでに打鍵があると、番号は別の文節を指す。出ていた入力の番号と内容も送って、違っていれば何もしない。
   function retype(index: number) {
     invoke('overlay_retype_clause', { index, composition: view.composition, live: view.live }).catch(console.error);
@@ -230,7 +231,7 @@
               type="button"
               data-annotate="live-clause"
               class="cursor-pointer rounded px-0.5 whitespace-pre underline decoration-gray-300 decoration-dotted underline-offset-4 hover:bg-amber-200 hover:text-gray-900 dark:decoration-gray-500 dark:hover:bg-amber-400"
-              onclick={() => retype(index)}>{clause}</button
+              onmousedown={(event) => event.button === 0 && retype(index)}>{clause}</button
             >
           {:else}
             <span class="whitespace-pre">{clause}</span>

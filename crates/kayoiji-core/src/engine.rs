@@ -225,7 +225,7 @@ pub struct View {
     pub commits_live: bool,
     /// `live` の文節を選んで打ち直している (`Engine::retype_clause`)。`segments` と `focus` に、その文節を出す。
     pub retyping: bool,
-    /// 入力の番号。入力を始めた時と、最初の状態に戻した時 (`Engine::reset`) に変わる。遅れて届いた操作や表示を見分ける。
+    /// 入力の番号。入力を始めた時と終えた時に変わる。遅れて届いた操作や表示を見分ける。
     pub composition: u64,
 }
 
@@ -618,6 +618,33 @@ fn split_keystrokes(raw: &str, marks: &[Mark], typed: &[Unit], begin: usize, end
             .collect(),
     };
     (before, after)
+}
+
+/// 変換し直した結果 `live` のうち、打ち直した文節の前後を、打ち直す前の表記に戻す。変換し直すと、触っていない文節の
+/// 表記まで変わることがある。
+fn keep_clauses_around(live: &mut Vec<LiveClause>, before: &[LiveClause], after: &[LiveClause]) {
+    let chars = |clauses: &[LiveClause]| -> usize { clauses.iter().map(|clause| clause.chars).sum() };
+    let (begin, end) = (chars(before), chars(live).saturating_sub(chars(after)));
+    // 打ち直した文節の前後には区切りがあるので、文節はそこをまたがない。
+    let (mut at, mut head, mut middle) = (0, Vec::new(), Vec::new());
+    let mut tail = Vec::new();
+    for clause in live.drain(..) {
+        let part = match at {
+            _ if at < begin => &mut head,
+            _ if at < end => &mut middle,
+            _ => &mut tail,
+        };
+        at += clause.chars;
+        part.push(clause);
+    }
+    // 英単語の前後の空白は、隣の文節で決まるので、作り直したものを使う。
+    let kept = |old: &[LiveClause], new: Vec<LiveClause>| -> Vec<LiveClause> {
+        let same = old.iter().map(|clause| clause.surface.trim()).eq(new.iter().map(|clause| clause.surface.trim()));
+        if same { new } else { old.to_vec() }
+    };
+    live.extend(kept(before, head));
+    live.append(&mut middle);
+    live.extend(kept(after, tail));
 }
 
 /// 読みの `at` 文字目で組の列を分ける位置。戻り値は、そのまま残せる打鍵の終わりと始まり (バイト数) と、その間の打鍵の
@@ -1616,12 +1643,16 @@ impl Engine {
             return output;
         }
         let state = std::mem::replace(&mut self.state, State::Idle);
+        let typing = !matches!(state, State::Idle);
         let step = match state {
             State::Idle => self.idle_key(key, time_ms),
             State::Composing(composing) => self.handle_composing(composing, key, time_ms),
             State::Completing(completing) => self.handle_completing(completing, key, time_ms),
             State::Converting(converting) => self.handle_converting(converting, key, time_ms),
         };
+        if typing && matches!(self.state, State::Idle) {
+            self.composition += 1;
+        }
         self.output(step)
     }
 
@@ -1886,6 +1917,11 @@ impl Engine {
         let end = begin + composing.live[index].chars;
         let plan = self.plan(&composing.raw, &composing.marks, false);
         let (before, after) = split_keystrokes(&composing.raw, &composing.marks, &plan.typed, begin, end);
+        // 学習を消すと、同じ打鍵でも英単語の切り方が変わることがある。`live` を作った時の読みと合わなければ、位置も合わない。
+        let total: usize = composing.live.iter().map(|clause| clause.chars).sum();
+        if total != plan.reading.chars().count() {
+            return None;
+        }
         // 同じ区切りの中の大文字や英単語は、後ろの打鍵の読み方も変える。切り離すと前後の文節の読みが変わるなら、打ち直さない。
         let same = |part: &Keystrokes, from: usize, to: usize| {
             let alone = self.plan(&part.raw, &part.marks, false);
@@ -1893,7 +1929,7 @@ impl Engine {
             alone.reading.chars().eq(plan.reading.chars().skip(from).take(to - from))
                 && alone.english.into_iter().eq(english.map(|(at, word)| (at - from, word.clone())))
         };
-        if !same(&before, 0, begin) || !same(&after, end, plan.reading.chars().count()) {
+        if !same(&before, 0, begin) || !same(&after, end, total) {
             return None;
         }
         let retype = Retype {
@@ -1922,14 +1958,16 @@ impl Engine {
             return Composing { last_key_ms, ..retype.original };
         }
         let Keystrokes { raw, marks } = retype.joined(&composing.raw, &composing.marks);
+        let (before, after) = (&retype.original.live[..retype.index], &retype.original.live[retype.index + 1..]);
         let mut joined = Composing {
             raw,
             marks,
             last_key_ms,
-            rejected: retype.original.rejected,
+            rejected: retype.original.rejected.clone(),
             ..Composing::default()
         };
         self.refresh_live(&mut joined);
+        keep_clauses_around(&mut joined.live, before, after);
         joined
     }
 
@@ -7159,6 +7197,40 @@ pub(crate) mod tests {
         // Assert
         assert_eq!((missing, outdated, only_paused), (None, None, None));
         assert_eq!(marked.text, "きょうはあめは");
+    }
+
+    #[test]
+    fn the_clauses_around_the_one_typed_again_keep_their_surfaces() {
+        // Arrange: 続けて打つと、「は」は「歯」にならない
+        let mut typed = simulator();
+        let mut retyped = simulator();
+        typed.run("ha{henkan}me");
+        retyped.run("ha{henkan}wo");
+        let before = retyped.engine.view().live;
+        assert_ne!(before[0], typed.engine.view().live[0]);
+
+        // Act
+        retyped.click(1);
+        retyped.run("me{enter}");
+
+        // Assert
+        assert_eq!(retyped.engine.view().live, [before[0].as_str(), "目"]);
+    }
+
+    #[test]
+    fn a_click_from_before_the_input_was_entered_and_called_back_does_nothing() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouha{henkan}ame");
+        let clicked = simulator.engine.view();
+        simulator.run("{enter}{henkan}{henkan}{enter}");
+        assert_eq!(simulator.engine.view().live, clicked.live);
+
+        // Act
+        let output = simulator.engine.retype_clause(1, (clicked.composition, &clicked.live), 100_000);
+
+        // Assert
+        assert_eq!(output, None);
     }
 
     #[test]

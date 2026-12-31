@@ -1190,7 +1190,8 @@ fn marked_clauses(
     let mut start = 0;
     for (index, &length) in output.clauses.iter().enumerate() {
         let range = NSRange::new(utf16_len(0, start), utf16_len(start, length));
-        let focused = output.focus.is_some_and(|(focus, _)| focus == start);
+        // 打ち直し始めた文節はまだ空で、始まりが次の文節と同じになる。
+        let focused = output.focus.is_some_and(|(focus, length)| focus == start && length > 0);
         let style = if focused {
             NSUnderlineStyle::Thick
         } else {

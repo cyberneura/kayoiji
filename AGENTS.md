@@ -79,7 +79,7 @@ bash scripts/build-macos.sh  # インストールせずに、ビルド・署名�
     (`split_keystrokes`)、打ち直した文節の前後に hard の区切りを付けて戻す
     - 大文字や英単語と同じ区切りの中にあって、切り分けると前後の読みが変わる文節は、クリックしても何もしない
     - 入力の番号 (`View::composition`) は、入力先が替わった後に届いたクリックと、入力が終わった後の表示 (`imk.rs` の
-      `refresh_overlay`) を捨てるためにある。確定する道を足す時は `Engine::reset` を通す
+      `refresh_overlay`) を捨てるためにある。`Engine::handle` の外で入力を終わらせる道を足す時は `Engine::reset` を通す
   - 候補ウインドウは、`live` の文節を出している間と打ち直している間だけクリックを受ける (`overlay.rs` の `takes_clicks`)。
     クリックで Kayoiji が前面になると、入力先からフォーカスが外れて確定されるので、`overlay_panel.rs` で NSPanel に変える。
     変えられない時はクリックを受けない。ほかの表示でクリックを受けるようにする時も、この条件を外さない

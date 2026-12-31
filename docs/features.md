@@ -46,7 +46,8 @@ kuru<kana>made<kana>matu   →  来るまで待つ
 ```
 
 After a break, the candidate window shows the conversion so far, phrase by phrase. If it is what you want, press Enter
-(or just click somewhere else): the text goes in as shown, without pressing Space first. A pause of one second in your typing is also used as a hint for a break (you can turn this off).
+(or just click somewhere else): the text goes in as shown, without pressing Space first. A pause of one second in your
+typing is also used as a hint for a break (you can turn this off).
 
 ## Retype only one phrase
 

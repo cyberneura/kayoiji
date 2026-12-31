@@ -96,6 +96,7 @@ pub fn translate(stroke: KeyStroke, mode: Mode) -> Mapped {
     }
     Mapped::Engine(match stroke.vk {
         VK_RETURN => Key::Enter,
+        VK_TAB if stroke.shift => Key::ShiftTab,
         VK_TAB => Key::Tab,
         VK_SPACE if stroke.shift && matches!(mode, Mode::Converting | Mode::Menu) => Key::Up,
         VK_SPACE => Key::Space,
@@ -186,6 +187,16 @@ mod tests {
         };
         assert_eq!(translate(shift_left, Mode::Converting), Mapped::Engine(Key::ShiftLeft));
         assert_eq!(translate(KeyStroke::new(VK_RIGHT), Mode::Converting), Mapped::Engine(Key::Right));
+    }
+
+    #[test]
+    fn shift_tab_is_told_apart_from_tab() {
+        let shift_tab = KeyStroke {
+            shift: true,
+            ..KeyStroke::new(VK_TAB)
+        };
+        assert_eq!(translate(shift_tab, Mode::Composing), Mapped::Engine(Key::ShiftTab));
+        assert_eq!(translate(KeyStroke::new(VK_TAB), Mode::Composing), Mapped::Engine(Key::Tab));
     }
 
     #[test]

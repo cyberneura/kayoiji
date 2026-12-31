@@ -202,6 +202,12 @@ impl RomajiTable {
         }
     }
 
+    /// 未確定の打鍵 `pending` に続けて打つと、できうるかな。
+    pub fn continuations(&self, pending: &str) -> Vec<&str> {
+        let grown = self.rules.iter().filter(|(input, _)| input.starts_with(pending));
+        grown.map(|(_, rule)| rule.output.as_str()).collect()
+    }
+
     fn longest_rule(&self, rest: &[char]) -> Option<(usize, &Rule)> {
         (1..=rest.len().min(self.max_len)).rev().find_map(|length| {
             let key: String = rest[..length].iter().collect();

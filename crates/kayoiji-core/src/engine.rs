@@ -2,9 +2,10 @@
 //!
 //! 打鍵を 1 つずつ受け取り、入力先へ確定する文字列と、未確定文字列 (preedit) を返す。
 //!
-//! 状態は 3 つ。
+//! 状態は 4 つ。
 //! - `Idle`: 何も入力していない。文字のキーで `Composing` に入る。
 //! - `Composing`: 打鍵をかなに変換して、未確定文字列として表示する。「かな」キーで、文節の区切りを付けられる。
+//! - `Completing`: 入力中のかなに前方一致する、登録した語と覚えた語を選んでいる。`Composing` から Tab で入る。
 //! - `Converting`: 変換候補を選んでいる。「かな」キーで、候補を選んでいる文節だけを打ち直せる (`Reentry`)。
 //!
 //! 直接入力 (`InputMode::Direct`) の間は、入力モードを切り替えるキー以外の打鍵をそのまま入力先へ通す。
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::converter::{self, Candidate, Conversion, Converter, Hints, ENGLISH_WORD_CHARS};
 use crate::emoji_search::{EmojiSearch, EmojiView};
-use crate::kana::to_katakana;
+use crate::kana::{is_kana, to_katakana};
 use crate::learning::{is_made_of, Learning, Retain};
 use crate::romaji::{kana_reading, RomajiTable};
 use crate::user_dictionary::{Problem, UserWord, Watched};
@@ -45,6 +46,10 @@ const CORRECTIONS_PER_INPUT: usize = 4;
 /// 確定した入力として覚える、読みの長さの下限 (文字数)。これより短い入力は打ち直す方が速く、覚えると、
 /// 句読点や助詞だけの確定が、戻したい長い入力を上書きする。
 const RECALLED_MIN_CHARS: usize = 3;
+/// 補完を出し始める、入力中のかなの長さ (文字数)。
+const COMPLETION_MIN_CHARS: usize = 2;
+/// 一度に出す補完の数。
+const COMPLETIONS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -57,6 +62,8 @@ pub struct EngineConfig {
     pub pause_mark_ms: u64,
     /// 確定した変換を学習に記録する。止めている間も、覚えている候補は変換に使い、明示的に忘れる操作は効く。
     pub learning: bool,
+    /// かなの入力中に、登録した語と覚えた語から、読みが前方一致するものを候補に出す。
+    pub completions: bool,
 }
 
 impl Default for EngineConfig {
@@ -66,6 +73,7 @@ impl Default for EngineConfig {
             leave_japanese_for_english: false,
             pause_mark_ms: 1000,
             learning: true,
+            completions: true,
         }
     }
 }
@@ -78,7 +86,10 @@ pub enum Key {
     Enter,
     Backspace,
     Escape,
+    /// かなの入力中は、出ている補完を選ぶ。
     Tab,
+    /// Shift + Tab。補完を選んでいる間は、前の補完。かなの入力中は何もしない。ほかの状態では `Tab` と同じ。
+    ShiftTab,
     Up,
     Down,
     Left,
@@ -190,9 +201,9 @@ pub struct View {
     pub mode: Mode,
     /// 入力中のかな。変換中は、候補を選んでいる文節の読み。
     pub reading: String,
-    /// 表示中のページの候補。
+    /// 表示中のページの候補。かなの入力中は、読みが前方一致する補完。
     pub candidates: Vec<String>,
-    /// `candidates` の中で選択されている位置。
+    /// `candidates` の中で選択されている位置。補完は、Tab で選び始めるまで `None`。
     pub selected: Option<usize>,
     /// 変換中の `candidates` のそれぞれを、学習で覚えているかどうか。`Key::Forget` で消せる。絞り込み中とほかの状態では空。
     pub learned: Vec<bool>,
@@ -978,10 +989,42 @@ impl Composing {
     }
 }
 
+/// かなの入力中に出す、読みが前方一致する語。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Completion {
+    reading: String,
+    surface: String,
+}
+
+/// 補完を選んでいる状態。
+#[derive(Debug)]
+struct Completing {
+    /// 選び始める前の入力。
+    composing: Composing,
+    /// 空にならない。
+    items: Vec<Completion>,
+    selected: usize,
+}
+
+impl Completing {
+    fn surface(&self) -> &str {
+        &self.items[self.selected].surface
+    }
+
+    /// 選んでいる補完で確定した時に、確定した入力として覚えるもの。打っていない残りの読みも含める。
+    fn recalled(self) -> Recalled {
+        Recalled {
+            raw: self.items[self.selected].reading.clone(),
+            marks: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum State {
     Idle,
     Composing(Composing),
+    Completing(Completing),
     Converting(Converting),
 }
 
@@ -1190,6 +1233,7 @@ impl Engine {
                 marks: converting.marks,
             }),
             State::Composing(composing) => self.remember_committed(composing.recalled()),
+            State::Completing(completing) => self.remember_committed(completing.recalled()),
             State::Idle => {}
         }
         self.reset();
@@ -1201,6 +1245,7 @@ impl Engine {
         match &self.state {
             State::Converting(converting) => converting.committed_text(),
             State::Composing(composing) => composing.settled_text(),
+            State::Completing(completing) => completing.surface().to_string(),
             // かよいじメニューと絵文字モードの間は、未確定文字列が無い。
             State::Idle => String::new(),
         }
@@ -1209,12 +1254,12 @@ impl Engine {
     /// 入力中の未確定文字列を、変換の状態ごと取り出す。エンジンは、何も入力していない状態に戻る。
     /// 別の入力先で続ける時 (テキストパッドを開いた時) に使う。
     ///
-    /// 取り出すのは、かなの入力中と変換中だけ。絵文字モードの検索語は取り出さない。
+    /// 取り出すのは、かなの入力中 (補完を選んでいる間を含む) と変換中だけ。絵文字モードの検索語は取り出さない。
     pub fn take_composition(&mut self) -> Option<Composition> {
         if self.emoji_search.is_some() {
             return None;
         }
-        if !matches!(self.state, State::Composing(_) | State::Converting(_)) {
+        if matches!(self.state, State::Idle) {
             return None;
         }
         let text = self.composition_text();
@@ -1255,6 +1300,7 @@ impl Engine {
         match &self.state {
             State::Idle => String::new(),
             State::Composing(composing) => composing.display(),
+            State::Completing(completing) => completing.surface().to_string(),
             State::Converting(converting) => converting.display(),
         }
     }
@@ -1300,12 +1346,21 @@ impl Engine {
             State::Composing(composing) => View {
                 mode: Mode::Composing,
                 reading: composing.kana(),
+                candidates: self.completions(composing).into_iter().map(|completion| completion.surface).collect(),
                 segments: match &composing.reentry {
                     Some(_) => composing.shown_clauses(),
                     None => Vec::new(),
                 },
                 focus: composing.reentry.as_ref().map(|reentry| reentry.original.focus),
                 live: composing.live.clone(),
+                ..idle
+            },
+            // 変換中 (`Mode::Converting`) にはしない。絞り込みや文節の操作など、変換のキーは効かない。
+            State::Completing(completing) => View {
+                mode: Mode::Composing,
+                reading: completing.composing.kana(),
+                candidates: completing.items.iter().map(|completion| completion.surface.clone()).collect(),
+                selected: Some(completing.selected),
                 ..idle
             },
             State::Converting(converting) => {
@@ -1351,8 +1406,14 @@ impl Engine {
     pub fn handle(&mut self, key: Key, time_ms: u64) -> Output {
         // どのキーでも、変換に手を付けたとみなす。
         self.touch();
-        let typing = self.emoji_search.is_none() && self.menu.is_none() && matches!(self.state, State::Composing(_));
-        let key = if matches!(key, Key::Home | Key::End) && !typing { Key::Other } else { key };
+        let typing = self.emoji_search.is_none()
+            && self.menu.is_none()
+            && matches!(self.state, State::Composing(_) | State::Completing(_));
+        let key = match key {
+            Key::Home | Key::End if !typing => Key::Other,
+            Key::ShiftTab if !typing => Key::Tab,
+            key => key,
+        };
         if self.emoji_search.is_some() && key != Key::Muhenkan {
             return self.handle_emoji(key);
         }
@@ -1397,6 +1458,7 @@ impl Engine {
         let step = match state {
             State::Idle => self.idle_key(key, time_ms),
             State::Composing(composing) => self.handle_composing(composing, key, time_ms),
+            State::Completing(completing) => self.handle_completing(completing, key, time_ms),
             State::Converting(converting) => self.handle_converting(converting, key, time_ms),
         };
         self.output(step)
@@ -1537,7 +1599,7 @@ impl Engine {
                 search.switch_group(key == Key::ShiftRight);
                 Step::consume()
             }
-            Key::Tab => {
+            Key::Tab | Key::ShiftTab => {
                 search.toggle_variants();
                 Step::consume()
             }
@@ -1575,6 +1637,10 @@ impl Engine {
             _ if self.emoji_search.is_some() || self.menu.is_some() => (None, None, Vec::new()),
             State::Idle => (None, None, Vec::new()),
             State::Converting(converting) => (Some(converting.focus_range()), None, lengths(converting.shown_surfaces())),
+            State::Completing(completing) => {
+                let length = completing.surface().chars().count();
+                (Some((0, length)), None, vec![length])
+            }
             State::Composing(composing) => match &composing.reentry {
                 Some(reentry) => {
                     let start: usize = reentry.before().iter().map(|segment| segment.surface().chars().count()).sum();
@@ -1752,8 +1818,23 @@ impl Engine {
                 Step::consume()
             }
             Key::ForceEnglish => Step::commit(composing.raw),
+            Key::Tab => {
+                let items = self.completions(&composing);
+                // 選ぶのをやめた時に、選び始める前と同じ入力へ戻す。
+                composing.restored = restored && !items.is_empty();
+                self.state = if items.is_empty() {
+                    State::Composing(composing)
+                } else {
+                    State::Completing(Completing {
+                        composing,
+                        items,
+                        selected: 0,
+                    })
+                };
+                Step::consume()
+            }
             // 日本語の入力は、確定の操作があるまで続ける。カーソル移動のキーでは確定しない。
-            Key::Tab | Key::Up | Key::Down | Key::ShiftLeft | Key::ShiftRight => {
+            Key::ShiftTab | Key::Up | Key::Down | Key::ShiftLeft | Key::ShiftRight => {
                 self.state = State::Composing(composing);
                 Step::consume()
             }
@@ -1766,6 +1847,103 @@ impl Engine {
                 Step::commit_and_pass(text)
             }
         }
+    }
+
+    /// かなの入力中に出す補完。登録した語、区切り直して覚えた語、文節ごとに覚えた候補の順に並べ、
+    /// 同じ組の中では、読みの短いものを先にする。無ければ空。
+    fn completions(&self, composing: &Composing) -> Vec<Completion> {
+        // 区切りがある間は「ここまでの変換」を、打ち直しの間は前後の文節を、候補ウインドウに出している。
+        if !self.config.completions || composing.reentry.is_some() || !composing.marks.is_empty() {
+            return Vec::new();
+        }
+        let typed = RomajiTable::global().parse(&composing.raw);
+        let prefix = typed.text();
+        let shown = typed.display();
+        if !prefix.chars().all(is_kana) || prefix.chars().count() < COMPLETION_MIN_CHARS {
+            return Vec::new();
+        }
+        // かなになる前の子音 (`kayoij` の `j`) も読みと比べる。比べないと、ローマ字の途中で候補が消えたり出たりする。
+        let endings = RomajiTable::global().continuations(&typed.pending);
+        let matches = |reading: &str| {
+            let rest = reading.strip_prefix(prefix.as_str());
+            rest.is_some_and(|rest| typed.pending.is_empty() || endings.iter().any(|ending| rest.starts_with(ending)))
+        };
+
+        let registered = self.registered.iter().map(|word| (word.reading.as_str(), word.surface.as_str()));
+        let phrases = self.learning.usable_phrase_surfaces(self.converter.registered_checker());
+        let mut found: Vec<Completion> = Vec::new();
+        let mut add = |words: &mut dyn Iterator<Item = (&str, &str)>| {
+            if found.len() == COMPLETIONS {
+                return;
+            }
+            let mut words: Vec<(&str, &str)> = words.filter(|(reading, _)| matches(reading)).collect();
+            words.sort_by_key(|(reading, _)| reading.chars().count());
+            for (reading, surface) in words {
+                if found.len() == COMPLETIONS {
+                    return;
+                }
+                // 打ったかなのままの表記は、Enter で確定できる。
+                if surface != shown && !found.iter().any(|known| known.surface == surface) {
+                    found.push(Completion {
+                        reading: reading.to_string(),
+                        surface: surface.to_string(),
+                    });
+                }
+            }
+        };
+        add(&mut { registered });
+        add(&mut { phrases });
+        add(&mut self.learning.conversions_from(&prefix).filter(|(reading, surface)| self.is_usable(reading, surface)));
+        found
+    }
+
+    /// 補完を選んでいる間の打鍵。
+    fn handle_completing(&mut self, mut completing: Completing, key: Key, time_ms: u64) -> Step {
+        let count = completing.items.len();
+        match key {
+            Key::Tab | Key::Space | Key::Down => completing.selected = (completing.selected + 1) % count,
+            Key::ShiftTab | Key::Up => completing.selected = (completing.selected + count - 1) % count,
+            Key::Enter => return Step::commit(self.commit_completion(completing)),
+            Key::Char(digit @ '1'..='9') => {
+                let index = digit as usize - '1' as usize;
+                if index < count {
+                    completing.selected = index;
+                    return Step::commit(self.commit_completion(completing));
+                }
+            }
+            // 選んだまま次の文字を打ったら、変換中と同じく、確定して入力を続ける。
+            Key::Char(_) => {
+                let committed = self.commit_completion(completing);
+                let mut step = self.idle_key(key, time_ms);
+                step.commit.insert_str(0, &committed);
+                return step;
+            }
+            Key::Escape | Key::Backspace => {
+                // 選んでいた時間を、打鍵が止まった時間に数えない。
+                completing.composing.last_key_ms = Some(time_ms);
+                self.state = State::Composing(completing.composing);
+                return Step::consume();
+            }
+            // 入力中のかなへの操作。選ぶのをやめて、かなに対して行う。
+            Key::Henkan | Key::Katakana | Key::Hiragana | Key::Symbols | Key::ForceEnglish => {
+                return self.handle_composing(completing.composing, key, time_ms);
+            }
+            Key::Left | Key::Right | Key::Home | Key::End | Key::ShiftLeft | Key::ShiftRight => {}
+            Key::Muhenkan => unreachable!("handled before the state"),
+            Key::Other | Key::Forget => {
+                return Step::commit_and_pass(self.commit_completion(completing));
+            }
+        }
+        self.state = State::Completing(completing);
+        Step::consume()
+    }
+
+    /// 選んでいる補完で確定する。戻り値は、確定する文字列。登録した語と、もう覚えている語なので、学習には記録しない。
+    fn commit_completion(&mut self, completing: Completing) -> String {
+        let text = completing.surface().to_string();
+        self.state = State::Idle;
+        self.remember_committed(completing.recalled());
+        text
     }
 
     /// 打鍵が止まっていたかどうか。止まっていたら、次の文字の前に区切りの手がかりを付ける。
@@ -2288,11 +2466,13 @@ impl Engine {
 
     /// 文節の読みに覚えている表記のうち、今も作れるもの。登録を消した語を使った表記を除く。
     fn usable_conversions(&self, reading: &str) -> Vec<String> {
-        let usable = |surface: &&String| {
-            let mut words = self.learning.registered_words(reading, surface).iter();
-            words.all(|(reading, surface)| self.converter.is_registered(reading, surface))
-        };
-        self.learning.conversions(reading).iter().filter(usable).cloned().collect()
+        self.learning.conversions(reading).iter().filter(|surface| self.is_usable(reading, surface)).cloned().collect()
+    }
+
+    /// 覚えている表記を、今も作れるかどうか。登録を消した語を使った表記なら false。
+    fn is_usable(&self, reading: &str, surface: &str) -> bool {
+        let mut words = self.learning.registered_words(reading, surface).iter();
+        words.all(|(reading, surface)| self.converter.is_registered(reading, surface))
     }
 
     /// 利用者が以前に確定した表記を、候補の先頭に置く。
@@ -2620,7 +2800,7 @@ impl Engine {
                 step.commit.insert_str(0, &committed.commit);
                 step
             }
-            Key::Tab | Key::Other | Key::Home | Key::End => {
+            Key::Tab | Key::ShiftTab | Key::Other | Key::Home | Key::End => {
                 converting.decline_emoji_search();
                 let committed = self.commit(converting);
                 self.reset();
@@ -3322,6 +3502,265 @@ pub(crate) mod tests {
         // Assert
         assert_eq!(simulator.engine.view(), view);
         assert_eq!(simulator.engine.learning_revision(), revision);
+    }
+
+    /// 補完に出る語を、登録した語・区切り直して覚えた語・文節ごとに覚えた候補の 3 つの組とも用意したところ。
+    fn simulator_with_completions() -> Simulator {
+        let mut simulator = simulator();
+        simulator.run("kyou 2{enter}");
+        simulator.run("hame {sleft}{enter}");
+        simulator.clear();
+        let words = "かよいじ\tKayoiji\t固有名詞\nかよい\t通い\t名詞\nはめい\t破銘\t名詞\nめあど\tme@example.com\t短縮よみ\n";
+        simulator.engine.register(crate::user_dictionary::parse(words).words);
+        simulator
+    }
+
+    fn shown_completions(simulator: &mut Simulator, script: &str) -> Vec<String> {
+        simulator.clear();
+        simulator.run(script);
+        let view = simulator.engine.view();
+        assert_eq!((view.mode, view.selected), (Mode::Composing, None), "{script}");
+        view.candidates
+    }
+
+    #[test]
+    fn words_whose_reading_starts_with_the_typed_kana_are_offered() {
+        let mut simulator = simulator_with_completions();
+        let mut shown = |script| shown_completions(&mut simulator, script);
+
+        // 同じ組の中では、読みの短い順
+        assert_eq!(shown("kayo"), ["通い", "Kayoiji"]);
+        assert_eq!(shown("kayoiji"), ["Kayoiji"]);
+        // 登録した語、区切り直して覚えた語の順。読みが同じ長さでなくても、組の順が先
+        assert_eq!(shown("hame"), ["破銘", "歯目"]);
+        assert_eq!(shown("kyou"), ["京"]);
+        assert_eq!(shown("mea"), ["me@example.com"]);
+        // かなが 1 文字の間と、一致が無い時は出さない
+        assert!(shown("ka").is_empty());
+        assert!(shown("kayoijiha").is_empty());
+        assert!(shown("kayoI").is_empty());
+    }
+
+    #[test]
+    fn a_consonant_being_typed_is_compared_with_the_rest_of_the_reading() {
+        let mut simulator = simulator_with_completions();
+        simulator.engine.register(crate::user_dictionary::parse("かんな\t鉋\t名詞\nはっぱ\t葉っぱ\t名詞\nかんい\t簡易\t名詞\n").words);
+        let mut shown = |script| shown_completions(&mut simulator, script);
+
+        assert_eq!(shown("kannn"), ["鉋"]);
+        assert_eq!(shown("kannk"), Vec::<String>::new());
+        assert_eq!(shown("happ"), ["葉っぱ"]);
+        assert_eq!(shown("kann"), ["鉋", "簡易"]);
+        assert!(shown("kan").is_empty(), "the typed kana is still one character");
+    }
+
+    #[test]
+    fn learned_words_are_offered_before_the_whole_reading_is_typed() {
+        // Arrange
+        let mut simulator = simulator();
+        let word = |reading: &str, surface: &str| (reading.to_string(), surface.to_string());
+        simulator.engine.learning.record_phrase(&[word("かよい", "通い"), word("じ", "路")]).expect("recorded");
+        for (reading, surface) in [("かようび", "火曜日"), ("かよう", "通う"), ("かよ", "かよ")] {
+            simulator.engine.learning.record_pick(reading, surface).expect("recorded");
+        }
+        simulator.engine.register(crate::user_dictionary::parse("かよか\tかよ\t名詞\n").words);
+
+        // Act / Assert: 上限は 3 つの組の合計。打ったかなと同じ表記は、打ちかけの子音がある時だけ出す
+        assert_eq!(shown_completions(&mut simulator, "kayo"), ["通い路", "通う", "火曜日"]);
+        assert_eq!(shown_completions(&mut simulator, "kayok"), ["かよ"]);
+        let revision = simulator.engine.learning_revision();
+        simulator.run("{esc}kayo{tab}{tab}{enter}");
+        assert_eq!(simulator.committed, "通う");
+        assert_eq!(simulator.engine.learning_revision(), revision);
+    }
+
+    #[test]
+    fn time_spent_choosing_is_not_a_pause_in_typing() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+
+        // Act
+        simulator.run("kayo{tab}{wait}{esc}i");
+
+        // Assert
+        assert_eq!(simulator.engine.view().candidates, ["通い", "Kayoiji"]);
+        assert!(simulator.engine.view().live.is_empty());
+    }
+
+    #[test]
+    fn at_most_three_completions_are_offered() {
+        // Arrange
+        let mut simulator = simulator();
+        let words = "かなえ\tA\t名詞\nかなう\tB\t名詞\nかなざわ\tC\t名詞\nかなり\tD\t名詞\nかなた\tB\t名詞\n";
+        simulator.engine.register(crate::user_dictionary::parse(words).words);
+
+        // Act / Assert: 同じ表記は 1 度だけ
+        assert_eq!(shown_completions(&mut simulator, "kana"), ["A", "B", "D"]);
+    }
+
+    #[test]
+    fn tab_and_shift_tab_move_between_completions_and_enter_commits() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+
+        // Act / Assert
+        simulator.run("kayo{tab}");
+        assert_eq!(simulator.text, "通い");
+        assert_eq!(simulator.engine.view().selected, Some(0));
+        assert_eq!(simulator.engine.view().reading, "かよ");
+        simulator.run("{tab}");
+        assert_eq!(simulator.text, "Kayoiji");
+        simulator.run("{tab}");
+        assert_eq!(simulator.text, "通い");
+        simulator.run("{stab}");
+        assert_eq!(simulator.text, "Kayoiji");
+        simulator.run("{enter}");
+        assert_eq!(simulator.committed, "Kayoiji");
+        assert_eq!(simulator.engine.view().mode, Mode::Direct);
+    }
+
+    #[test]
+    fn escape_and_backspace_go_back_to_the_typed_kana() {
+        for key in ["{esc}", "{bs}"] {
+            // Arrange
+            let mut simulator = simulator_with_completions();
+            simulator.run("kayoij{left}{tab}{tab}");
+
+            // Act
+            simulator.run(key);
+
+            // Assert: キャレットの位置も、選び始める前のまま
+            assert_eq!(simulator.text, "かよいj");
+            assert!(matches!(&simulator.engine.state, State::Composing(composing) if composing.caret() == Some(3)));
+            assert_eq!(simulator.engine.view().selected, None);
+            assert_eq!(simulator.engine.view().candidates, ["Kayoiji"]);
+            simulator.run("{end}i{enter}");
+            assert_eq!(simulator.committed, "かよいじ");
+        }
+    }
+
+    #[test]
+    fn a_digit_commits_the_completion_and_a_letter_commits_and_keeps_typing() {
+        let run = |script: &str| {
+            let mut simulator = simulator_with_completions();
+            simulator.run(script);
+            (simulator.committed.clone(), simulator.text.clone())
+        };
+        let pair = |committed: &str, text: &str| (committed.to_string(), text.to_string());
+
+        assert_eq!(run("kayo{tab}2"), pair("Kayoiji", "Kayoiji"));
+        assert_eq!(run("kayo{tab}3"), pair("", "通い"));
+        assert_eq!(run("kayo{tab}wo"), pair("通い", "通いを"));
+        assert_eq!(run("kayo{tab}{other}"), pair("通い", "通い"));
+        // 選び始めるまでは、数字も文字の入力
+        assert_eq!(run("kayo2{enter}"), pair("かよ2", "かよ2"));
+        assert_eq!(run("kayo{stab}{enter}"), pair("かよ", "かよ"));
+    }
+
+    #[test]
+    fn keys_for_the_kana_leave_the_selection() {
+        let run = |script: &str| {
+            let mut simulator = simulator_with_completions();
+            simulator.run(script);
+            simulator.text
+        };
+
+        assert_eq!(run("kayo{tab}{kata}{enter}"), "カヨ");
+        assert_eq!(run("kayo{tab}{en}"), "kayo");
+        assert_eq!(run("kayo{tab}{henkan}iji{enter}"), "かよいじ");
+        // 矢印は、選んでいる補完を変えるだけか、何もしない
+        assert_eq!(run("kayo{tab}{left}{home}{down}"), "Kayoiji");
+        assert_eq!(run("kayo{tab} {up}"), "通い");
+    }
+
+    #[test]
+    fn nothing_changes_until_tab_is_pressed() {
+        // Arrange: 補完を出す時と出さない時で、同じ打鍵をする
+        let scripts = [
+            "kyou", "kyou ", "kyou {enter}", "kyou{enter}", "kyou{esc}", "kyou{bs}", "kyou{henkan}ha", "kyou{down}{up}",
+            "kyou1", "kayo {enter}", "hame{left}{sleft}{sright}", "kyou{other}", "kyou{kata}",
+        ];
+        let run = |script: &str, completions: bool| {
+            let mut simulator = simulator_with_completions();
+            simulator.engine.set_config(EngineConfig { completions, ..EngineConfig::default() });
+            simulator.run(script);
+            (simulator.committed.clone(), simulator.text.clone(), simulator.engine.view().mode)
+        };
+
+        // Act / Assert
+        for script in scripts {
+            assert_eq!(run(script, true), run(script, false), "{script}");
+        }
+    }
+
+    #[test]
+    fn tab_does_nothing_when_there_is_no_completion() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+        simulator.run("ha{tab}{stab}re");
+
+        // Act / Assert
+        assert_eq!(simulator.text, "はれ");
+        assert!(simulator.engine.view().candidates.is_empty());
+        simulator.engine.set_config(EngineConfig { completions: false, ..EngineConfig::default() });
+        assert!(shown_completions(&mut simulator, "kayo{tab}").is_empty());
+        assert_eq!(simulator.text, "かよ");
+    }
+
+    #[test]
+    fn completions_are_hidden_while_the_window_shows_something_else() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+
+        // Act / Assert: 区切りを付けた入力、打鍵が止まった入力、文節の打ち直し
+        assert!(shown_completions(&mut simulator, "kayo{henkan}").is_empty());
+        assert!(shown_completions(&mut simulator, "kayo{wait}i").is_empty());
+        assert!(shown_completions(&mut simulator, "kyou {henkan}kayo").is_empty());
+        simulator.run("{tab}");
+        assert_eq!(simulator.engine.view().selected, None);
+    }
+
+    #[test]
+    fn forgotten_and_unregistered_words_are_not_offered() {
+        // Arrange: 登録した語を使って確定した候補も覚えている
+        let mut simulator = simulator_with_completions();
+        simulator.run("kayoiji {enter}");
+        assert!(!simulator.engine.learning.conversions("かよいじ").is_empty());
+
+        // Act / Assert
+        simulator.engine.register(Vec::new());
+        assert!(shown_completions(&mut simulator, "kayo").is_empty());
+        assert_eq!(shown_completions(&mut simulator, "hame"), ["歯目"]);
+        simulator.engine.forget_learning().expect("forgotten");
+        assert!(shown_completions(&mut simulator, "hame").is_empty());
+        assert!(shown_completions(&mut simulator, "kyou").is_empty());
+    }
+
+    #[test]
+    fn a_committed_completion_can_be_recalled_with_its_whole_reading() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+        simulator.run("kayo{tab}{tab}{enter}");
+
+        // Act: かよいじメニューから、最後に確定した入力をかなに戻す
+        simulator.run("{henkan}{henkan}{enter}");
+
+        // Assert
+        assert_eq!(simulator.text, "Kayoijiかよいじ");
+    }
+
+    #[test]
+    fn a_selected_completion_is_committed_when_the_input_moves_away() {
+        // Arrange
+        let mut simulator = simulator_with_completions();
+        simulator.run("kayo{tab}");
+
+        // Act / Assert
+        assert_eq!(simulator.engine.composition_text(), "通い");
+        let composition = simulator.engine.take_composition().expect("composing");
+        assert_eq!(composition.text(), "通い");
+        assert!(simulator.engine.restore_composition(composition).is_ok());
+        assert_eq!(simulator.engine.commit_composition(), "通い");
     }
 
     /// 「京」と、「はめ」を区切り直した「歯目」を覚えて、学習を止めたところ。

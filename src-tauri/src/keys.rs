@@ -59,6 +59,7 @@ pub fn translate(press: KeyPress, mode: Mode) -> Key {
     }
     match press.key_code {
         KEY_RETURN | KEY_KEYPAD_ENTER => Key::Enter,
+        KEY_TAB if press.shift => Key::ShiftTab,
         KEY_TAB => Key::Tab,
         KEY_SPACE if press.shift && mode == Mode::Converting => Key::Up,
         KEY_SPACE => Key::Space,
@@ -220,6 +221,16 @@ mod tests {
         assert_eq!(translate(code(KEY_RETURN), Mode::Composing), Key::Enter);
         assert_eq!(translate(code(KEY_DELETE), Mode::Composing), Key::Backspace);
         assert_eq!(translate(code(KEY_ESCAPE), Mode::Composing), Key::Escape);
+    }
+
+    #[test]
+    fn shift_tab_is_told_apart_from_tab() {
+        let shift_tab = KeyPress {
+            shift: true,
+            ..code(KEY_TAB)
+        };
+        assert_eq!(translate(shift_tab, Mode::Composing), Key::ShiftTab);
+        assert_eq!(translate(code(KEY_TAB), Mode::Composing), Key::Tab);
     }
 
     #[test]

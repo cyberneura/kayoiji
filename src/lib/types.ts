@@ -15,7 +15,9 @@ export interface View {
   input_mode: InputMode;
   mode: Mode;
   reading: string;
+  /** かなの入力中 (`composing`) は、読みが前方一致する補完。 */
   candidates: string[];
+  /** 補完は、Tab で選び始めるまで `null`。 */
   selected: number | null;
   /** 変換中の `candidates` のそれぞれを、学習で覚えているかどうか。絞り込み中とほかの状態では空。 */
   learned: boolean[];
@@ -67,6 +69,8 @@ export interface Settings {
   neural_conversion: boolean;
   /** 確定した変換を学習に記録する。無効の間も、覚えている候補は変換に使う。 */
   learning: boolean;
+  /** かなの入力中に、登録した語と覚えた語から、読みが前方一致するものを候補に出す。 */
+  completions: boolean;
   /** ほかのアプリがセキュア入力をオンにしたままで、日本語入力に切り替えられない間、画面に知らせる。 */
   secure_input_notice: boolean;
 }

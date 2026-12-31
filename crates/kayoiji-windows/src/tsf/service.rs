@@ -567,26 +567,33 @@ impl TextService_Impl {
 
     /// 未確定文字列を表示のとおりに確定する。入力先が切り替わる時と、無効にされる時に呼ぶ。
     /// 入力先の文書には、表示している文字列がそのまま入っているので、書き直さずに未確定文字列を終わらせる。
+    /// 「かな」の区切りを付けた入力だけは、文書に入っているかなを、ここまでの変換の結果に書き直す。
     fn commit_all(&self) {
-        let context = {
+        let (context, rewritten) = {
             let mut active = self.active.borrow_mut();
             let Some(active) = active.as_mut() else {
                 return;
             };
             active.decided = None;
-            if let Some(engine) = active.engine.as_mut() {
-                engine.commit_composition();
-            }
+            let rewritten = active.engine.as_mut().and_then(commit_rewritten);
             if let Some(window) = &active.window {
                 window.hide();
             }
-            active.context.clone()
+            (active.context.clone(), rewritten)
         };
         // 未確定文字列がまだ無くても、積んである書き込みがそれを作ることがあるので、その後ろで終わらせる。
         // 借りたまま apply を呼ばない。編集セッションが同期して動くと、finish が同じ RefCell を借りる。
         let composing = self.composition.borrow().is_some() || !self.queue.borrow().is_empty();
         if let (Some(context), true) = (context, composing) {
-            self.apply(&context, Edit::Finish, false);
+            let edit = match rewritten {
+                Some(commit) => Edit::Output(Output {
+                    consumed: true,
+                    commit,
+                    ..Output::default()
+                }),
+                None => Edit::Finish,
+            };
+            self.apply(&context, edit, false);
         }
     }
 
@@ -607,6 +614,13 @@ impl TextService_Impl {
             Ok((thread_cookie, compartment_cookie))
         }
     }
+}
+
+/// 未確定文字列を確定する。文書に出ている文字列と違うもので確定する時だけ、その文字列を返す。
+fn commit_rewritten(engine: &mut Engine) -> Option<String> {
+    let rewrites = engine.view().commits_live;
+    let text = engine.commit_composition();
+    rewrites.then_some(text)
 }
 
 /// 確定の後に、キーを入力先に送り直す。目印を付けて、エンジンには渡さない。
@@ -772,7 +786,8 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
 impl ITfCompositionSink_Impl for TextService_Impl {
     /// 入力先が未確定文字列を終わらせた (クリックなど)。表示していた文字列は、入力先に確定されたまま残る。
-    fn OnCompositionTerminated(&self, _cookie: u32, composition: Ref<ITfComposition>) -> windows_core::Result<()> {
+    /// 「かな」の区切りを付けた入力だけは、残ったかなを、ここまでの変換の結果に書き直す。
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> windows_core::Result<()> {
         self.composition.borrow_mut().take();
         // 終わった未確定文字列への書き込みが積んであれば捨てる。残すと、新しい未確定文字列を作って書き直す。
         // SAFETY: 終わった未確定文字列の範囲が、どの文書のものかを読む。
@@ -784,14 +799,19 @@ impl ITfCompositionSink_Impl for TextService_Impl {
                 .borrow_mut()
                 .retain(|(target, edit)| target != &owner || matches!(edit, Edit::Resend(_)));
         }
+        let mut rewritten = None;
         if let Some(active) = self.active.borrow_mut().as_mut() {
             active.decided = None;
-            if let Some(engine) = active.engine.as_mut() {
-                engine.commit_composition();
-            }
+            rewritten = active.engine.as_mut().and_then(commit_rewritten);
             if let Some(window) = &active.window {
                 window.hide();
             }
+        }
+        // 書くと、TSF がこちらのメソッドを呼び返すことがある。状態を借りたまま書かない。
+        if let (Some(text), Some(composition)) = (rewritten, composition.as_ref()) {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: `cookie` は、この呼び出しの間だけ文書に書ける。キャレットは、利用者がクリックした所に置いたままにする。
+            unsafe { composition.GetRange()?.SetText(cookie, 0, &text)? };
         }
         Ok(())
     }

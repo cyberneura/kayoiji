@@ -10,6 +10,8 @@ const LIVE_SEPARATOR: &str = " | ";
 /// 学習で覚えている候補に付ける印。
 const LEARNED_MARK: &str = " •";
 const COMPOSING_GUIDE: &str = "Space 変換  変換キー 区切り  Enter 確定  Esc 取消";
+/// 「かな」(変換キー) で区切りを付けて、ここまでの変換を出している時の案内。
+const LIVE_GUIDE: &str = "Enter このまま確定  Space 候補を選ぶ";
 /// 補完が出ている時の案内。
 const COMPLETIONS_GUIDE: &str = "Tab 選ぶ  Space 変換";
 /// 補完を選んでいる時の案内。
@@ -81,7 +83,7 @@ fn composing_panel(view: &View) -> Panel {
         COMPOSING_GUIDE.to_string()
     } else {
         rows.push(vec![cell(view.live.join(LIVE_SEPARATOR), false)]);
-        String::new()
+        if view.commits_live { LIVE_GUIDE.to_string() } else { String::new() }
     };
     Panel {
         rows,
@@ -203,6 +205,7 @@ mod tests {
             focus: None,
             narrowing: None,
             live: Vec::new(),
+            commits_live: false,
         }
     }
 

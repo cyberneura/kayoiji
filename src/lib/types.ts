@@ -34,6 +34,8 @@ export interface View {
   narrowing: string | null;
   /** かなの入力中に区切りを付けた時の、ここまでの読みを変換した結果 (文節ごとの表記)。区切りが無ければ空。 */
   live: string[];
+  /** 「かな」で付けた区切りがあるので、確定すると、かなではなく `live` のとおりに入る。 */
+  commits_live: boolean;
 }
 
 /** 絵文字モードの内容。Rust 側の `kayoiji_core::emoji_search::EmojiView` と同じ形。 */

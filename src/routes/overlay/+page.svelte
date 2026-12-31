@@ -21,7 +21,8 @@
     segments: [],
     focus: null,
     narrowing: null,
-    live: []
+    live: [],
+    commits_live: false
   });
   let panel = $state<HTMLElement>();
 
@@ -212,6 +213,14 @@
           <span class="whitespace-pre">{clause}</span>
         {/each}
       </div>
+      {#if view.commits_live}
+        <div
+          class="flex items-center gap-2 border-t border-gray-200 px-2 py-1 text-xs text-gray-500 dark:border-gray-700 dark:text-gray-400"
+        >
+          <KeyHint key="Enter" label="このまま確定" />
+          <KeyHint key="Space" label="候補を選ぶ" />
+        </div>
+      {/if}
     {:else if view.candidates.length > 0}
       <!-- 番号で選べるのは、Tab で選び始めてから。それまでの数字は、文字の入力になる。 -->
       <ol data-annotate="completions" class="flex flex-col py-1">

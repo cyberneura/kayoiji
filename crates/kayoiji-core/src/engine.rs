@@ -220,6 +220,9 @@ pub struct View {
     pub narrowing: Option<String>,
     /// かなの入力中に区切りを付けた時の、ここまでの読みを変換した結果 (文節ごとの表記)。区切りが無ければ空。
     pub live: Vec<String>,
+    /// 「かな」で付けた区切りがあるので、確定すると、かなではなく `live` のとおりに入る。
+    /// 打鍵が止まって付いた手がかりだけの時は、`live` が出ていても false (かなのまま確定する)。
+    pub commits_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -707,7 +710,14 @@ impl Composing {
         }
     }
 
-    /// 確定する時の文字列。かなになっていない末尾の `n` は「ん」にする。
+    /// 確定する時に入る、ここまでの変換の結果。「かな」で区切りを付けていなければ `None`。
+    /// 打鍵が止まって付いた手がかりは、利用者が付けたものではないので、かなのまま確定する。
+    fn live_text(&self) -> Option<String> {
+        let marked = self.marks.iter().any(|mark| mark.hard);
+        (marked && !self.live.is_empty()).then(|| self.live.concat())
+    }
+
+    /// 確定する時の文字列。区切りを付けていれば、ここまでの変換の結果。かなになっていない末尾の `n` は「ん」にする。
     fn committed_text(&self) -> String {
         let kana = marked_reading(&self.raw, &self.marks);
         match &self.reentry {
@@ -719,16 +729,18 @@ impl Composing {
                 };
                 format!("{}{kana}{}", surfaces(reentry.before()), surfaces(reentry.after()))
             }
-            None => kana,
+            None => self.live_text().unwrap_or(kana),
         }
     }
 
     /// 打鍵のほかの理由 (入力先の切り替え、ショートカット、入力モードの切り替え) で確定する時の文字列。
-    /// 表示のとおりに確定する。何も打っていない打ち直しだけは、打ち直す前の変換で確定する。
+    /// 表示のとおりに確定する。何も打っていない打ち直しは、打ち直す前の変換で確定する。
+    /// 区切りを付けていれば、候補ウインドウに出している、ここまでの変換の結果で確定する。
     fn settled_text(&self) -> String {
         match &self.reentry {
             Some(reentry) if self.raw.is_empty() => reentry.original.committed_text(),
-            _ => self.display(),
+            Some(_) => self.display(),
+            None => self.live_text().unwrap_or_else(|| self.display()),
         }
     }
 
@@ -1321,6 +1333,7 @@ impl Engine {
             focus: None,
             narrowing: None,
             live: Vec::new(),
+            commits_live: false,
         };
         if let Some(search) = &self.emoji_search {
             return View {
@@ -1353,6 +1366,7 @@ impl Engine {
                 },
                 focus: composing.reentry.as_ref().map(|reentry| reentry.original.focus),
                 live: composing.live.clone(),
+                commits_live: composing.live_text().is_some(),
                 ..idle
             },
             // 変換中 (`Mode::Converting`) にはしない。絞り込みや文節の操作など、変換のキーは効かない。
@@ -6666,6 +6680,73 @@ pub(crate) mod tests {
         assert_eq!(output_after.preedit, "はめ");
         assert_eq!(output_after.clauses, [1, 1]);
         assert_eq!(output_after.focus, None);
+    }
+
+    #[test]
+    fn enter_commits_the_conversion_shown_after_a_boundary() {
+        // 区切りが無ければ、かなのまま。
+        assert_eq!(typed("hame{enter}"), "はめ");
+        assert_eq!(typed("ha{henkan}me{enter}"), "は目");
+        // 区切りが末尾にあっても、キャレットが途中にあっても、出している変換の結果が入る。
+        assert_eq!(typed("ame{henkan}{enter}"), "雨");
+        assert_eq!(typed("ha{henkan}me{left}{enter}"), "は目");
+        // 変換から戻した時も、変換の結果を出しているので同じ。
+        assert_eq!(typed("ha{henkan}me {esc}{enter}"), "は目");
+        // 区切りを消したら、かなに戻る。
+        assert_eq!(typed("ha{henkan}{bs}me{enter}"), "はめ");
+    }
+
+    #[test]
+    fn leaving_the_input_commits_the_conversion_shown_after_a_boundary() {
+        // Arrange
+        let mut clicked = simulator();
+        let mut shortcut = simulator();
+        let mut switched = simulator();
+        for simulator in [&mut clicked, &mut shortcut, &mut switched] {
+            simulator.run("ha{henkan}me");
+            assert!(simulator.engine.view().commits_live);
+        }
+
+        // Act: 入力先でほかの場所をクリックした、ショートカットを押した、「英数」を押した
+        let committed = clicked.engine.commit_composition();
+        shortcut.run("{other}");
+        switched.run("{muhenkan}");
+
+        // Assert
+        assert_eq!(committed, "は目");
+        assert_eq!(shortcut.committed, "は目");
+        assert_eq!(switched.committed, "は目");
+    }
+
+    #[test]
+    fn a_pause_alone_still_commits_the_kana() {
+        // Arrange: 手が止まっただけで、「かな」は押していない
+        let mut simulator = simulator();
+        simulator.run("ha{wait}me");
+        let view = simulator.engine.view();
+
+        // Act
+        simulator.run("{enter}");
+
+        // Assert
+        assert_eq!(view.live, ["羽目"]);
+        assert!(!view.commits_live);
+        assert_eq!(simulator.text, "はめ");
+    }
+
+    #[test]
+    fn an_input_committed_as_shown_is_brought_back_as_kana() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.run("kyouha{henkan}me{enter}");
+        assert_eq!(simulator.text, "今日は目");
+
+        // Act
+        simulator.run("{henkan}{henkan}{enter}");
+
+        // Assert
+        assert_eq!(simulator.engine.view().reading, "きょうはめ");
+        assert_eq!(simulator.engine.view().live, ["今日は", "目"]);
     }
 
     #[test]

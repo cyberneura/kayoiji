@@ -102,8 +102,8 @@ struct Resent {
 /// 文書への 1 回の書き込み。
 enum Edit {
     Output(Output),
-    /// 表示している未確定文字列を、書き直さずに終わらせる (入力先が切り替わる時)。
-    Finish,
+    /// 表示している未確定文字列を終わらせる (入力先が切り替わる時)。文字列があれば、それに書き直してから終わらせる。
+    Finish(Option<String>),
     /// 文書は変えずに、候補ウインドウだけを今の表示内容にする (絵文字モードを抜けてキーを通した時など)。
     Refresh,
     /// 確定してから入力先に通すキーを送り直す。前の書き込みが済んでから送らないと、確定より先にキーが届く。
@@ -312,7 +312,7 @@ impl TextService_Impl {
             };
             match edit {
                 Edit::Output(output) => self.edit(cookie, context, &output)?,
-                Edit::Finish => self.finish(cookie, context)?,
+                Edit::Finish(rewritten) => self.finish(cookie, context, rewritten.as_deref())?,
                 // SAFETY: 編集セッションの中で、未確定文字列かキャレットの位置を読む。
                 Edit::Refresh => unsafe { self.refresh(cookie, context) },
                 Edit::Resend(key) => resend(key),
@@ -327,13 +327,19 @@ impl TextService_Impl {
         Ok(())
     }
 
-    fn finish(&self, cookie: u32, context: &ITfContext) -> windows_core::Result<()> {
+    /// 未確定文字列を終わらせる。`rewritten` があれば、文書に出ている文字列をそれに書き直してから終わらせる。
+    fn finish(&self, cookie: u32, context: &ITfContext, rewritten: Option<&str>) -> windows_core::Result<()> {
         let Some(composition) = self.composition.borrow_mut().take() else {
             return Ok(());
         };
         // SAFETY: 編集セッションの中で、未確定文字列の後ろにキャレットを置いてから終わらせる。
         unsafe {
             if let Ok(range) = composition.GetRange() {
+                if let Some(text) = rewritten {
+                    let text: Vec<u16> = text.encode_utf16().collect();
+                    // 書けなくても、未確定文字列は終わらせる。文書には、かなが残る。
+                    let _ = range.SetText(cookie, 0, &text);
+                }
                 range.Collapse(cookie, TF_ANCHOR_END)?;
                 set_caret(cookie, context, &range)?;
             }
@@ -567,26 +573,25 @@ impl TextService_Impl {
 
     /// 未確定文字列を表示のとおりに確定する。入力先が切り替わる時と、無効にされる時に呼ぶ。
     /// 入力先の文書には、表示している文字列がそのまま入っているので、書き直さずに未確定文字列を終わらせる。
+    /// 「かな」の区切りを付けた入力だけは、文書に入っているかなを、ここまでの変換の結果に書き直す。
     fn commit_all(&self) {
-        let context = {
+        let (context, rewritten) = {
             let mut active = self.active.borrow_mut();
             let Some(active) = active.as_mut() else {
                 return;
             };
             active.decided = None;
-            if let Some(engine) = active.engine.as_mut() {
-                engine.commit_composition();
-            }
+            let rewritten = active.engine.as_mut().and_then(commit_rewritten);
             if let Some(window) = &active.window {
                 window.hide();
             }
-            active.context.clone()
+            (active.context.clone(), rewritten)
         };
         // 未確定文字列がまだ無くても、積んである書き込みがそれを作ることがあるので、その後ろで終わらせる。
         // 借りたまま apply を呼ばない。編集セッションが同期して動くと、finish が同じ RefCell を借りる。
         let composing = self.composition.borrow().is_some() || !self.queue.borrow().is_empty();
         if let (Some(context), true) = (context, composing) {
-            self.apply(&context, Edit::Finish, false);
+            self.apply(&context, Edit::Finish(rewritten), false);
         }
     }
 
@@ -607,6 +612,26 @@ impl TextService_Impl {
             Ok((thread_cookie, compartment_cookie))
         }
     }
+}
+
+/// 入力先が先に終わらせた未確定文字列への書き込みを、列に残すかどうかを決める。その未確定文字列を確定する書き込みなら、
+/// 確定する文字列 (書き直さなくてよければ `Some(None)`) も返す。それより後ろの書き込みは、次の入力のもの。
+fn settle_edit(edit: &mut Edit) -> (Option<Option<String>>, bool) {
+    match edit {
+        Edit::Resend(_) => (None, true),
+        Edit::Refresh => (None, false),
+        Edit::Finish(rewritten) => (Some(rewritten.take()), false),
+        Edit::Output(output) if output.commit.is_empty() => (None, false),
+        // 確定してから次の入力を始める書き込みは、次の入力の分だけを残す。
+        Edit::Output(output) => (Some(Some(std::mem::take(&mut output.commit))), !output.preedit.is_empty()),
+    }
+}
+
+/// 未確定文字列を確定する。文書に出ている文字列と違うもので確定する時だけ、その文字列を返す。
+fn commit_rewritten(engine: &mut Engine) -> Option<String> {
+    let shown = engine.preedit();
+    let text = engine.commit_composition();
+    (text != shown).then_some(text)
 }
 
 /// 確定の後に、キーを入力先に送り直す。目印を付けて、エンジンには渡さない。
@@ -772,26 +797,53 @@ impl ITfKeyEventSink_Impl for TextService_Impl {
 
 impl ITfCompositionSink_Impl for TextService_Impl {
     /// 入力先が未確定文字列を終わらせた (クリックなど)。表示していた文字列は、入力先に確定されたまま残る。
-    fn OnCompositionTerminated(&self, _cookie: u32, composition: Ref<ITfComposition>) -> windows_core::Result<()> {
-        self.composition.borrow_mut().take();
-        // 終わった未確定文字列への書き込みが積んであれば捨てる。残すと、新しい未確定文字列を作って書き直す。
+    /// 「かな」の区切りを付けた入力だけは、残ったかなを、ここまでの変換の結果に書き直す。
+    fn OnCompositionTerminated(&self, cookie: u32, composition: Ref<ITfComposition>) -> windows_core::Result<()> {
+        // 前の未確定文字列の知らせが、次の入力が始まった後に届くことがある。その時は、次の入力に触らない。
+        // 編集セッションの途中で呼び返された時は、`self.composition` は空になっている。
+        let held = self.composition.borrow().clone();
+        let stale = held.is_some() && held.as_ref() != composition.as_ref();
+        if !stale {
+            self.composition.borrow_mut().take();
+        }
         // SAFETY: 終わった未確定文字列の範囲が、どの文書のものかを読む。
         let owner = composition
             .as_ref()
             .and_then(|composition| unsafe { composition.GetRange().and_then(|range| range.GetContext()) }.ok());
-        if let Some(owner) = owner {
-            self.queue
-                .borrow_mut()
-                .retain(|(target, edit)| target != &owner || matches!(edit, Edit::Resend(_)));
+        // 終わった未確定文字列への書き込みが積んであれば捨てる。残すと、新しい未確定文字列を作って書き直す。
+        // ただし、もう確定している文字列は、エンジンに残っていないので、ここで文書に書く。
+        let mut settled = None;
+        if let Some(owner) = &owner {
+            // 文書の比較は COM を呼ぶので、列を借りたまま比べない。
+            let mut pending = std::mem::take(&mut *self.queue.borrow_mut());
+            pending.retain_mut(|(target, edit)| {
+                if settled.is_some() || target != owner {
+                    return true;
+                }
+                let (rewritten, keep) = settle_edit(edit);
+                settled = rewritten;
+                keep
+            });
+            let mut queue = self.queue.borrow_mut();
+            let added = std::mem::replace(&mut *queue, pending);
+            queue.extend(added);
         }
-        if let Some(active) = self.active.borrow_mut().as_mut() {
-            active.decided = None;
-            if let Some(engine) = active.engine.as_mut() {
-                engine.commit_composition();
+        let mut rewritten = settled.clone().flatten();
+        let current = self.active.borrow().as_ref().and_then(|active| active.context.clone());
+        if settled.is_none() && !stale && (owner.is_none() || owner == current) {
+            if let Some(active) = self.active.borrow_mut().as_mut() {
+                active.decided = None;
+                rewritten = active.engine.as_mut().and_then(commit_rewritten);
+                if let Some(window) = &active.window {
+                    window.hide();
+                }
             }
-            if let Some(window) = &active.window {
-                window.hide();
-            }
+        }
+        // 書くと、TSF がこちらのメソッドを呼び返すことがある。状態を借りたまま書かない。
+        if let (Some(text), Some(composition)) = (rewritten, composition.as_ref()) {
+            let text: Vec<u16> = text.encode_utf16().collect();
+            // SAFETY: `cookie` は、この呼び出しの間だけ文書に書ける。キャレットは、利用者がクリックした所に置いたままにする。
+            unsafe { composition.GetRange()?.SetText(cookie, 0, &text)? };
         }
         Ok(())
     }
@@ -880,5 +932,36 @@ struct EditSession {
 impl ITfEditSession_Impl for EditSession_Impl {
     fn DoEditSession(&self, cookie: u32) -> windows_core::Result<()> {
         (self.action)(cookie)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn output(commit: &str, preedit: &str) -> Edit {
+        Edit::Output(Output {
+            consumed: true,
+            commit: commit.to_string(),
+            preedit: preedit.to_string(),
+            ..Output::default()
+        })
+    }
+
+    #[test]
+    fn text_already_settled_is_kept_when_the_composition_ends_first() {
+        // Arrange
+        let mut typing = output("", "はめ");
+        let mut entered = output("は目", "");
+        let mut continued = output("は目", "あ");
+        let mut left = Edit::Finish(Some("は目".to_string()));
+
+        // Act
+        let results = [&mut typing, &mut entered, &mut continued, &mut left].map(settle_edit);
+
+        // Assert: 確定した後に続けて打った分は、次の未確定文字列として残す。
+        let settled = Some(Some("は目".to_string()));
+        assert_eq!(results, [(None, false), (settled.clone(), false), (settled.clone(), true), (settled, false)]);
+        assert!(matches!(continued, Edit::Output(output) if output.commit.is_empty() && output.preedit == "あ"));
     }
 }

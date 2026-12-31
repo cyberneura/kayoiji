@@ -45,8 +45,9 @@ kurumadematu               →  車で待つ
 kuru<kana>made<kana>matu   →  来るまで待つ
 ```
 
-After a break, the candidate window shows the conversion so far, phrase by phrase, so you can check it before you
-press Space. A pause of one second in your typing is also used as a hint for a break (you can turn this off).
+After a break, the candidate window shows the conversion so far, phrase by phrase. If it is what you want, press Enter
+(or just click somewhere else): the text goes in as shown, without pressing Space first. A pause of one second in your
+typing is also used as a hint for a break (you can turn this off); after a pause alone, Enter still enters the kana.
 
 ## Retype only one phrase
 

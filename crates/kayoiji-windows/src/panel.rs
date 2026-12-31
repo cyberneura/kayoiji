@@ -207,6 +207,7 @@ mod tests {
             live: Vec::new(),
             commits_live: false,
             retyping: false,
+            composition: 0,
         }
     }
 

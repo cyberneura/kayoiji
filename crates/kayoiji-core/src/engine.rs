@@ -225,6 +225,8 @@ pub struct View {
     pub commits_live: bool,
     /// `live` の文節を選んで打ち直している (`Engine::retype_clause`)。`segments` と `focus` に、その文節を出す。
     pub retyping: bool,
+    /// 入力の番号。入力を始めた時と、最初の状態に戻した時 (`Engine::reset`) に変わる。遅れて届いた操作や表示を見分ける。
+    pub composition: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -621,28 +623,29 @@ fn split_keystrokes(raw: &str, marks: &[Mark], typed: &[Unit], begin: usize, end
 /// 読みの `at` 文字目で組の列を分ける位置。戻り値は、そのまま残せる打鍵の終わりと始まり (バイト数) と、その間の打鍵の
 /// 代わりに前と後ろに置く読み。
 fn cut_units(units: &[Unit], at: usize) -> (usize, usize, String, String) {
-    let (mut chars, mut bytes) = (0, 0);
-    let mut last: Option<&Unit> = None;
-    for unit in units {
-        if chars >= at {
-            break;
-        }
+    let (mut chars, mut bytes, mut count) = (0, 0, 0);
+    let (mut head, mut tail) = (String::new(), String::new());
+    let mut next = 0;
+    while let Some(unit) = units.get(count).filter(|_| chars < at) {
+        next = bytes + unit.raw.len();
         let length = unit.out.chars().count();
-        let next = bytes + unit.raw.len();
         if chars + length > at {
             let split = |(offset, _)| unit.out.split_at(offset);
-            let (head, tail) = unit.out.char_indices().nth(at - chars).map_or((unit.out.as_str(), ""), split);
-            return (bytes, next, head.to_string(), tail.to_string());
+            let (left, right) = unit.out.char_indices().nth(at - chars).map_or((unit.out.as_str(), ""), split);
+            (head, tail) = (left.to_string(), right.to_string());
+            break;
         }
         chars += length;
         bytes = next;
-        last = Some(unit);
+        count += 1;
     }
-    match last {
-        // 後ろの打鍵とつながって読まれていた組 (`tta` の「っ」) は、切り離しても読みが変わらないように、かなに替える。
-        Some(last) if kana_reading(&last.raw) != last.out => (bytes - last.raw.len(), bytes, last.out.clone(), String::new()),
-        _ => (bytes, bytes, String::new(), String::new()),
+    // 後ろの打鍵とつながって読まれていた組 (`tta` の「っ」) は、切り離しても読みが変わらないように、かなに替える。
+    // 替えた組につながって読まれていた組 (`ttta` の 1 つ目の「っ」) も、続けて替える。
+    for unit in units[..count].iter().rev().take_while(|unit| kana_reading(&unit.raw) != unit.out) {
+        bytes -= unit.raw.len();
+        head.insert_str(0, &unit.out);
     }
+    (bytes, next, head, tail)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1230,6 +1233,8 @@ pub struct Engine {
     learning: Learning,
     config: EngineConfig,
     state: State,
+    /// 今の入力の番号 (`View::composition`)。
+    composition: u64,
     input_mode: InputMode,
     last_error: Option<io::Error>,
     /// 絵文字モード。入っていなければ `None`。
@@ -1264,6 +1269,7 @@ impl Engine {
             converter,
             learning,
             state: State::Idle,
+            composition: 0,
             input_mode: InputMode::Japanese,
             last_error: None,
             emoji_search: None,
@@ -1340,8 +1346,13 @@ impl Engine {
     /// 未確定文字列を捨てて、最初の状態に戻す。入力モードは変えない。
     pub fn reset(&mut self) {
         self.state = State::Idle;
+        self.composition += 1;
         self.emoji_search = None;
         self.menu = None;
+    }
+
+    pub fn composition(&self) -> u64 {
+        self.composition
     }
 
     pub fn input_mode(&self) -> InputMode {
@@ -1427,7 +1438,7 @@ impl Engine {
     /// 戻せるのは、取り出した後に何も入力しておらず、入力モードも変わっていない時だけ。戻せない時は、
     /// 受け取ったものをそのまま返す。呼び出し側は、文字列 (`Composition::text`) として扱う。
     pub fn restore_composition(&mut self, composition: Composition) -> Result<Output, Composition> {
-        let idle = self.emoji_search.is_none() && self.menu.is_none() && self.preedit().is_empty();
+        let idle = self.emoji_search.is_none() && self.menu.is_none() && matches!(self.state, State::Idle);
         if !idle || self.input_mode != composition.input_mode {
             return Err(composition);
         }
@@ -1468,6 +1479,7 @@ impl Engine {
             live: Vec::new(),
             commits_live: false,
             retyping: false,
+            composition: self.composition,
         };
         if let Some(search) = &self.emoji_search {
             return View {
@@ -1850,13 +1862,15 @@ impl Engine {
             return Step::pass();
         };
         self.reload_user_dictionary();
+        self.composition += 1;
         self.state = State::Composing(Composing::typing(c, time_ms));
         Step::consume()
     }
 
     /// ここまでの変換の結果 (`View::live`) の `index` 番目の文節を、打ち直し始める。候補ウインドウで文節をクリックした時に呼ぶ。
-    /// `live` は、クリックした時に出ていた内容。その後の打鍵で変わっていれば、違う文節を消さないように何もしない。
-    pub fn retype_clause(&mut self, index: usize, live: &[String], time_ms: u64) -> Option<Output> {
+    /// `shown` は、クリックした時に出ていた `View::composition` と `View::live`。その後の打鍵や入力先の切り替えで
+    /// 変わっていれば、違う文節を消さないように何もしない。
+    pub fn retype_clause(&mut self, index: usize, shown: (u64, &[String]), time_ms: u64) -> Option<Output> {
         if self.emoji_search.is_some() || self.menu.is_some() {
             return None;
         }
@@ -1864,13 +1878,24 @@ impl Engine {
             return None;
         };
         composing.live_text()?;
-        if index >= live.len() || composing.live_surfaces() != live {
+        let (composition, live) = shown;
+        if composition != self.composition || index >= live.len() || composing.live_surfaces() != live {
             return None;
         }
         let begin: usize = composing.live[..index].iter().map(|clause| clause.chars).sum();
         let end = begin + composing.live[index].chars;
-        let typed = self.plan(&composing.raw, &composing.marks, false).typed;
-        let (before, after) = split_keystrokes(&composing.raw, &composing.marks, &typed, begin, end);
+        let plan = self.plan(&composing.raw, &composing.marks, false);
+        let (before, after) = split_keystrokes(&composing.raw, &composing.marks, &plan.typed, begin, end);
+        // 同じ区切りの中の大文字や英単語は、後ろの打鍵の読み方も変える。切り離すと前後の文節の読みが変わるなら、打ち直さない。
+        let same = |part: &Keystrokes, from: usize, to: usize| {
+            let alone = self.plan(&part.raw, &part.marks, false);
+            let english = plan.english.iter().filter(|(at, _)| (from..to).contains(at));
+            alone.reading.chars().eq(plan.reading.chars().skip(from).take(to - from))
+                && alone.english.into_iter().eq(english.map(|(at, word)| (at - from, word.clone())))
+        };
+        if !same(&before, 0, begin) || !same(&after, end, plan.reading.chars().count()) {
+            return None;
+        }
         let retype = Retype {
             original: composing.clone(),
             index,
@@ -7125,10 +7150,11 @@ pub(crate) mod tests {
         let hint = paused.engine.view().live;
 
         // Act
-        let missing = marked.engine.retype_clause(2, &shown, 100_000);
+        let composition = marked.engine.composition();
+        let missing = marked.engine.retype_clause(2, (composition, &shown), 100_000);
         marked.run("ha");
-        let outdated = marked.engine.retype_clause(1, &shown, 100_000);
-        let only_paused = paused.engine.retype_clause(0, &hint, 100_000);
+        let outdated = marked.engine.retype_clause(1, (composition, &shown), 100_000);
+        let only_paused = paused.engine.retype_clause(0, (paused.engine.composition(), &hint), 100_000);
 
         // Assert
         assert_eq!((missing, outdated, only_paused), (None, None, None));
@@ -7136,9 +7162,86 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_click_that_arrives_after_the_input_has_moved_on_does_nothing() {
+        // Arrange: 確定した後に、同じ内容がもう一度出ている
+        let mut simulator = simulator();
+        simulator.run("kyouha{henkan}ame");
+        let clicked = simulator.engine.view();
+        simulator.engine.commit_composition();
+        simulator.run("kyouha{henkan}ame");
+        assert_eq!(simulator.engine.view().live, clicked.live);
+
+        // Act
+        let output = simulator.engine.retype_clause(1, (clicked.composition, &clicked.live), 100_000);
+
+        // Assert
+        assert_eq!(output, None);
+    }
+
+    #[test]
+    fn a_clause_is_not_typed_again_when_that_would_change_the_clauses_around_it() {
+        // 大文字の後ろは英字のまま読まれている。途中を切り離すと、後ろがかなに変わる。
+        let mut refused = 0;
+        for index in 0.. {
+            // Arrange
+            let mut simulator = simulator();
+            simulator.run("ha{henkan}Aあいkan");
+            let State::Composing(composing) = &simulator.engine.state else {
+                panic!("not composing");
+            };
+            let lengths: Vec<usize> = composing.live.iter().map(|clause| clause.chars).collect();
+            let Some(length) = lengths.get(index) else {
+                break;
+            };
+            let begin: usize = lengths[..index].iter().sum();
+            let reading: Vec<char> = simulator.engine.view().reading.chars().collect();
+
+            // Act
+            simulator.click(index);
+            let retyping = simulator.engine.view().retyping;
+            if retyping {
+                simulator.run("me{enter}");
+            }
+
+            // Assert
+            let after: String = reading[begin + length..].iter().collect();
+            let kept: String = reading[..begin].iter().collect();
+            let expected = if retyping { format!("{kept}め{after}") } else { reading.iter().collect() };
+            assert_eq!(simulator.engine.view().reading, expected, "{index}");
+            refused += usize::from(!retyping);
+        }
+        assert!(refused > 0);
+    }
+
+    #[test]
+    fn a_composition_is_not_restored_over_a_clause_with_nothing_typed_yet() {
+        // Arrange: 文節が 1 つなので、クリックすると未確定文字列が空になる
+        let mut simulator = simulator();
+        simulator.run("ha");
+        let taken = simulator.engine.take_composition().unwrap();
+        simulator.run("ame{henkan}");
+        simulator.click(0);
+        assert_eq!(simulator.engine.preedit(), "");
+
+        // Act
+        let restored = simulator.engine.restore_composition(taken);
+
+        // Assert
+        assert!(restored.is_err());
+        assert_eq!(simulator.engine.commit_composition(), "雨");
+    }
+
+    #[test]
     fn keystrokes_are_split_without_changing_how_they_are_read() {
         // 「きゃ」の途中、`tta` の「っ」の後ろ、「ん」の後ろで分ける。
-        let cases = [("kyaku", 1, 2, "き", "く"), ("katta", 2, 2, "かっ", "た"), ("kana", 0, 1, "", "な"), ("kan", 2, 2, "かん", "")];
+        let cases = [
+            ("kyaku", 1, 2, "き", "く"),
+            ("katta", 2, 2, "かっ", "た"),
+            ("kattta", 3, 4, "かっっ", ""),
+            ("ttya", 2, 2, "っち", "ゃ"),
+            ("kana", 0, 1, "", "な"),
+            ("kan", 2, 2, "かん", ""),
+        ];
         for (raw, begin, end, expected_before, expected_after) in cases {
             let (before, after) = split_keystrokes(raw, &[], &settled_units(raw), begin, end);
             assert_eq!(marked_reading(&before.raw, &before.marks), expected_before, "{raw}");

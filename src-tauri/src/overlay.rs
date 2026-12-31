@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use kayoiji_core::engine::{Mode, View};
+use serde::Serialize;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
@@ -43,6 +44,22 @@ impl Overlay {
             clickable: AtomicBool::new(false),
         }
     }
+
+    fn shown(&self, view: View) -> Shown {
+        Shown {
+            view,
+            clickable: self.clickable.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// 候補ウインドウの画面へ渡す内容。
+#[derive(Debug, Clone, Serialize)]
+pub struct Shown {
+    #[serde(flatten)]
+    view: View,
+    /// 文節をクリックで打ち直せるかどうか。できない時は、画面にもその案内を出さない。
+    clickable: bool,
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<WebviewWindow> {
@@ -114,7 +131,8 @@ pub fn update(app: &AppHandle, view: View, anchor: Option<Rect>) -> tauri::Resul
         overlay.wanted.store(false, Ordering::Relaxed);
         // 空の内容も渡す。次に表示する時に、前の内容が一瞬出ないようにする。
         window.hide()?;
-        return app.emit_to(LABEL, VIEW_EVENT, &view);
+        window.set_ignore_cursor_events(true)?;
+        return app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view));
     }
     overlay.wanted.store(true, Ordering::Relaxed);
     let clicks = takes_clicks(&view) && overlay.clickable.load(Ordering::Relaxed);
@@ -122,7 +140,7 @@ pub fn update(app: &AppHandle, view: View, anchor: Option<Rect>) -> tauri::Resul
     if anchor.is_some() {
         *overlay.anchor.lock().expect("overlay lock") = anchor;
     }
-    app.emit_to(LABEL, VIEW_EVENT, &view)
+    app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view))
 }
 
 /// 候補ウインドウを隠す。`view` は確定した後の内容で、確定した文字列を最後の内容として残さないために置き換える。
@@ -134,7 +152,8 @@ pub fn hide(app: &AppHandle, view: View) -> tauri::Result<()> {
         return Ok(());
     };
     window.hide()?;
-    app.emit_to(LABEL, VIEW_EVENT, &view)
+    window.set_ignore_cursor_events(true)?;
+    app.emit_to(LABEL, VIEW_EVENT, overlay.shown(view))
 }
 
 /// 未確定文字列の下に置く。画面の下端からはみ出す時は上に置く。
@@ -169,8 +188,9 @@ fn screen_containing(window: &WebviewWindow, anchor: Rect) -> Option<Rect> {
 }
 
 #[tauri::command]
-pub fn current_view(overlay: State<'_, Overlay>) -> View {
-    overlay.latest.lock().expect("overlay lock").clone()
+pub fn current_view(overlay: State<'_, Overlay>) -> Shown {
+    let view = overlay.latest.lock().expect("overlay lock").clone();
+    overlay.shown(view)
 }
 
 /// 候補ウインドウの内容の大きさ (論理ピクセル) を受け取り、ウインドウを合わせて表示する。
@@ -195,14 +215,20 @@ pub fn overlay_resize(
     apply().map_err(|error| error.to_string())
 }
 
-/// 候補ウインドウで、ここまでの変換の `index` 番目の文節がクリックされた。`live` は、その時に出ていた内容。
+/// 候補ウインドウで、ここまでの変換の `index` 番目の文節がクリックされた。`composition` と `live` は、その時に
+/// 出ていた入力の番号と内容。
 #[cfg(target_os = "macos")]
 #[tauri::command]
-pub fn overlay_retype_clause(window: WebviewWindow, index: usize, live: Vec<String>) -> Result<(), String> {
+pub fn overlay_retype_clause(
+    window: WebviewWindow,
+    index: usize,
+    composition: u64,
+    live: Vec<String>,
+) -> Result<(), String> {
     if window.label() != LABEL {
         return Err("only the candidate window can do this".to_string());
     }
-    let retype = move || crate::imk::retype_clause(index, &live);
+    let retype = move || crate::imk::retype_clause(index, (composition, &live));
     window.run_on_main_thread(retype).map_err(|error| error.to_string())
 }
 

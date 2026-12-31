@@ -46,8 +46,8 @@ impl Simulator {
     /// 候補ウインドウに出ている、ここまでの変換の結果の `index` 番目の文節をクリックする。
     pub fn click(&mut self, index: usize) {
         self.advance(self.interval_ms);
-        let live = self.engine.view().live;
-        if let Some(output) = self.engine.retype_clause(index, &live, self.time_ms) {
+        let view = self.engine.view();
+        if let Some(output) = self.engine.retype_clause(index, (view.composition, &view.live), self.time_ms) {
             self.apply(output, None);
         }
     }

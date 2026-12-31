@@ -7,7 +7,10 @@
   import { shortcutLabel } from '$lib/shortcut';
   import type { AppStatus, View } from '$lib/types';
 
-  let view = $state<View>({
+  /** Rust 側の `overlay::Shown` と同じ形。`clickable` は、文節をクリックで打ち直せるかどうか。 */
+  type Shown = View & { clickable: boolean };
+
+  let view = $state<Shown>({
     input_mode: 'japanese',
     mode: 'direct',
     reading: '',
@@ -23,7 +26,9 @@
     narrowing: null,
     live: [],
     commits_live: false,
-    retyping: false
+    retyping: false,
+    composition: 0,
+    clickable: false
   });
   let panel = $state<HTMLElement>();
 
@@ -78,12 +83,12 @@
     if (view.mode === 'composing' || (view.mode === 'converting' && view.narrowing === null)) await fit();
   }
 
-  // クリックが届くまでに打鍵があると、番号は別の文節を指す。出ていた内容も送って、違っていれば何もしない。
+  // クリックが届くまでに打鍵があると、番号は別の文節を指す。出ていた入力の番号と内容も送って、違っていれば何もしない。
   function retype(index: number) {
-    invoke('overlay_retype_clause', { index, live: view.live }).catch(console.error);
+    invoke('overlay_retype_clause', { index, composition: view.composition, live: view.live }).catch(console.error);
   }
 
-  function show(next: View) {
+  function show(next: Shown) {
     if (next.mode === 'composing' && view.mode !== 'composing') loadKeys();
     view = next;
     // 隠した後に届く空の内容では、大きさを報告しない。次の打鍵で表示が求められた後に報告が届くと、
@@ -93,8 +98,8 @@
   }
 
   onMount(() => {
-    const unlisten = listen<View>('view', (event) => show(event.payload));
-    invoke<View>('current_view').then(show);
+    const unlisten = listen<Shown>('view', (event) => show(event.payload));
+    invoke<Shown>('current_view').then(show);
     return () => {
       unlisten.then((stop) => stop());
     };
@@ -220,7 +225,7 @@
       <div data-annotate="live-conversion" class="flex items-center gap-1 px-2 py-1">
         {#each view.live as clause, index}
           {#if index > 0}<span class="text-gray-300 dark:text-gray-600">|</span>{/if}
-          {#if view.commits_live}
+          {#if view.commits_live && view.clickable}
             <button
               type="button"
               data-annotate="live-clause"
@@ -238,7 +243,7 @@
         >
           <KeyHint key="Enter" label="このまま確定" />
           <KeyHint key="Space" label="候補を選ぶ" />
-          <KeyHint key="クリック" label="文節を打ち直す" />
+          {#if view.clickable}<KeyHint key="クリック" label="文節を打ち直す" />{/if}
         </div>
       {/if}
     {:else if view.candidates.length > 0}

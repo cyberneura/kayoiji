@@ -55,6 +55,8 @@ pub struct EngineConfig {
     pub leave_japanese_for_english: bool,
     /// かなの入力中に、打鍵がこの時間 (ミリ秒) 止まったら、そこを文節の区切りの手がかりにする。0 なら使わない。
     pub pause_mark_ms: u64,
+    /// 確定した変換を学習に記録する。止めている間も、覚えている候補は変換に使い、明示的に忘れる操作は効く。
+    pub learning: bool,
 }
 
 impl Default for EngineConfig {
@@ -63,6 +65,7 @@ impl Default for EngineConfig {
             candidates_per_page: 9,
             leave_japanese_for_english: false,
             pause_mark_ms: 1000,
+            learning: true,
         }
     }
 }
@@ -2594,6 +2597,34 @@ impl Engine {
     /// 確定して、絵文字モードに入る。
     fn commit(&mut self, converting: Converting) -> Step {
         let opens_emoji_search = converting.segments.iter().any(ConvertingSegment::opens_emoji_search);
+        if self.config.learning {
+            self.learn(&converting);
+        } else if self.learning.has_unsaved() {
+            // 止めている間は、覚えることも、違う候補を選んだ語を忘れることもしない。書けずに残っている変更
+            // (明示的に忘れた候補など) だけは、記録している時と同じく、確定のたびに書き直す。
+            let saved = self.learning.save();
+            self.learning_saved(saved);
+        }
+        let text: String = converting
+            .segments
+            .iter()
+            .filter(|segment| !segment.opens_emoji_search())
+            .map(ConvertingSegment::surface)
+            .collect();
+        self.state = State::Idle;
+        if opens_emoji_search {
+            self.emoji_search = self.converter.emoji().cloned().map(EmojiSearch::new);
+        } else {
+            self.remember_committed(Recalled {
+                raw: converting.raw,
+                marks: converting.marks,
+            });
+        }
+        Step::commit(text)
+    }
+
+    /// 確定する変換を学習に記録する。
+    fn learn(&mut self, converting: &Converting) {
         // 変換を始めた時の文節。位置と読みが同じで、先頭の候補のままの文節は、利用者が選び直していない。
         let converted: Vec<(usize, usize)> = std::iter::once(0)
             .chain(converting.converted_ends.iter().copied())
@@ -2618,27 +2649,11 @@ impl Engine {
             }
             begin = end;
         }
-        if !opens_emoji_search {
+        if !converting.segments.iter().any(ConvertingSegment::opens_emoji_search) {
             for (segments, merged) in converting.regrouped() {
                 self.learn_phrase(&segments, merged);
             }
         }
-        let text: String = converting
-            .segments
-            .iter()
-            .filter(|segment| !segment.opens_emoji_search())
-            .map(ConvertingSegment::surface)
-            .collect();
-        self.state = State::Idle;
-        if opens_emoji_search {
-            self.emoji_search = self.converter.emoji().cloned().map(EmojiSearch::new);
-        } else {
-            self.remember_committed(Recalled {
-                raw: converting.raw,
-                marks: converting.marks,
-            });
-        }
-        Step::commit(text)
     }
 
     /// 学習の保存の結果を受け取る。保存の時にほかのプロセスの記録を読み込んで、覚えた語が
@@ -3149,6 +3164,107 @@ pub(crate) mod tests {
         // Assert
         assert_eq!(simulator.engine.view(), view);
         assert_eq!(simulator.engine.learning_revision(), revision);
+    }
+
+    /// 「京」と、「はめ」を区切り直した「歯目」を覚えて、学習を止めたところ。
+    fn simulator_with_learning_paused() -> Simulator {
+        let mut simulator = simulator();
+        simulator.run("kyou 2{enter}");
+        simulator.run("hame {sleft}{enter}");
+        simulator.clear();
+        set_learning(&mut simulator, false);
+        simulator
+    }
+
+    fn set_learning(simulator: &mut Simulator, learning: bool) {
+        simulator.engine.set_config(EngineConfig { learning, ..EngineConfig::default() });
+    }
+
+    #[test]
+    fn nothing_is_learned_or_forgotten_while_learning_is_paused() {
+        // Arrange
+        let mut simulator = simulator_with_learning_paused();
+        let revision = simulator.engine.learning_revision();
+        let known = simulator.engine.learning.conversions("きょう").to_vec();
+
+        // Act: 覚えた候補を別の候補に選び直す。覚えた語も、区切り直しも、別の候補で確定する
+        simulator.run("kyou {down}{down}{enter}");
+        simulator.run("hame {down}{enter}");
+        simulator.run("kyouhahare {down}{right}{down}{enter}");
+        simulator.run("kyouha {sleft}{down}{enter}");
+        // 確定する時に止めていれば、変換を始めた時に止めていなくても記録しない
+        set_learning(&mut simulator, true);
+        simulator.run("kyou {down}{down}");
+        set_learning(&mut simulator, false);
+        simulator.run("{enter}");
+
+        // Assert
+        assert_eq!(simulator.engine.learning_revision(), revision);
+        assert_eq!(simulator.engine.learning.conversions("きょう"), known);
+        simulator.clear();
+        simulator.run("hame ");
+        assert_eq!(simulator.text, "歯目");
+    }
+
+    #[test]
+    fn learned_candidates_are_used_and_can_be_forgotten_while_learning_is_paused() {
+        // Arrange
+        let mut simulator = simulator_with_learning_paused();
+
+        // Act / Assert: 覚えた候補は先頭に出て、選んで消せる
+        simulator.run("kyou ");
+        assert_eq!(simulator.text, "京");
+        assert!(simulator.engine.view().learned[0]);
+        simulator.run("{forget}{enter}");
+        assert!(!simulator.engine.learning.remembers("きょう", "京"));
+
+        // まとめて消す操作も効く
+        simulator.engine.forget_learning().expect("in memory");
+        assert_eq!(simulator.engine.learning.phrase("はめ"), None);
+    }
+
+    #[test]
+    fn a_forgotten_candidate_that_was_not_saved_is_saved_while_learning_is_paused() {
+        // Arrange: 「京」を覚えたファイル
+        let directory = std::env::temp_dir().join(format!("kayoiji-engine-paused-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("learning.json");
+        let open = || Learning::load(&path).expect("readable");
+        let mut simulator = Simulator::new(Engine::new(sample_converter(), open(), EngineConfig::default()));
+        simulator.run("kyou 2{enter}");
+        set_learning(&mut simulator, false);
+
+        // Act: 書けない間に忘れて、書けるようになった後で、ふつうに確定する
+        let lock = path.with_extension("json.lock");
+        std::fs::remove_file(&lock).expect("removed");
+        std::fs::create_dir(&lock).expect("blocks the lock file");
+        simulator.run("kyou {forget}{enter}");
+        assert!(simulator.engine.take_error().is_some());
+        assert!(open().remembers("きょう", "京"));
+        std::fs::remove_dir(&lock).expect("unblocked");
+        simulator.run("hare {enter}");
+
+        // Assert
+        assert!(simulator.engine.take_error().is_none());
+        assert!(!open().remembers("きょう", "京"));
+        assert!(open().conversions("はれ").is_empty());
+        std::fs::remove_dir_all(&directory).expect("cleaned up");
+    }
+
+    #[test]
+    fn learning_starts_again_when_it_is_resumed() {
+        // Arrange
+        let mut simulator = simulator_with_learning_paused();
+        simulator.run("kyou {down}{down}{enter}");
+
+        // Act
+        set_learning(&mut simulator, true);
+        simulator.run("kyou {down}{down}{enter}");
+        simulator.clear();
+        simulator.run("kyou ");
+
+        // Assert
+        assert_eq!(simulator.text, "教");
     }
 
     #[test]

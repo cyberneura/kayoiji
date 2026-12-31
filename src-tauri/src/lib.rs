@@ -167,8 +167,26 @@ pub(crate) fn neural_model(app: &AppHandle) -> Option<PathBuf> {
     enabled.then(|| state.neural.installed()).flatten().map(PathBuf::from)
 }
 
+/// 設定画面の内容を保存する。`learning` は入力メニューからも変わるので、画面が持っている値では書き換えない
+/// (`set_learning`)。
 #[tauri::command]
 fn update_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
+    let learning = app.state::<AppState>().settings.lock().expect("settings lock").learning;
+    store_settings(&app, Settings { learning, ..settings })
+}
+
+/// 確定した変換を学習に記録するかどうかを変える。
+///
+/// 保存できなくても、動いている間は効かせる。止めたつもりの利用者の入力を、記録し続けない。
+#[tauri::command]
+fn set_learning(app: AppHandle, enabled: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let settings = {
+        let mut settings = state.settings.lock().expect("settings lock");
+        settings.learning = enabled;
+        settings.clone()
+    };
+    state.engine.lock().expect("engine lock").set_config(settings.engine_config());
     store_settings(&app, settings)
 }
 
@@ -186,6 +204,18 @@ fn store_settings(app: &AppHandle, settings: Settings) -> Result<(), String> {
         eprintln!("kayoiji: could not notify the settings window: {error}");
     }
     Ok(())
+}
+
+/// 確定した変換を学習に記録する設定かどうか。
+#[cfg(target_os = "macos")]
+pub(crate) fn learning_enabled(app: &AppHandle) -> bool {
+    app.state::<AppState>().settings.lock().expect("settings lock").learning
+}
+
+/// 学習に記録するかどうかを切り替える。入力メニューから呼ぶ。
+#[cfg(target_os = "macos")]
+pub(crate) fn toggle_learning(app: &AppHandle) -> Result<(), String> {
+    set_learning(app.clone(), !learning_enabled(app))
 }
 
 pub(crate) fn textpad_shortcut(app: &AppHandle) -> Option<Shortcut> {
@@ -334,6 +364,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_status,
             update_settings,
+            set_learning,
             download_neural_model,
             forget_learning,
             third_party_notices,

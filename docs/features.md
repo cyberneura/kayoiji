@@ -133,6 +133,9 @@ Learned candidates have a small dot in the candidate window. If Kayoiji learned 
 conversion and press Ctrl+Delete: only that candidate is forgotten, and the conversion goes on. The settings window
 (macOS) has a button that forgets everything.
 
+To keep names or one-off spellings out, turn off "変換を学習する" (learn conversions) in the input menu or the settings
+window. While it is off, nothing is learned or forgotten on its own, and what Kayoiji already learned still comes first.
+
 ## Register your own words
 
 Add product names, in-house terms and abbreviations that the dictionary does not have. On macOS, choose 「単語登録…」 in

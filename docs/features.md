@@ -29,8 +29,9 @@ gitstatuswojikkousuru         →  git status を実行する
 ```
 
 The words come from an English word list (three letters or more), with a space before and after them. The candidates
-also have `Google` and `GOOGLE`. A word that can be read as romaji (`api` is あぴ) is typed in capitals and ended with
-the kana key: `API<kana>wo` gives `APIを`.
+also have `Google` and `GOOGLE`. A word that can be read as romaji (`api` is あぴ) is converted as Japanese, with `api`,
+`Api`, and `API` at the end of its candidates: press ↑ to reach them. To get it without choosing, type it in
+capitals and end it with the kana key: `API<kana>wo` gives `APIを`.
 
 The setting "leave Japanese input when you start typing English" (off by default) switches to direct input when you
 type a capital letter, a space, or a symbol such as `@` while nothing is being typed.

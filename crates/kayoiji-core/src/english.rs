@@ -127,6 +127,9 @@ pub(crate) mod tests {
             ("google", 5_000),
             ("googled", 9),
             ("string", 7_000),
+            ("api", 4_000),
+            ("apis", 700),
+            ("open", 60_000),
         ];
         let bytes = EnglishLexicon::build(words.iter().map(|(word, count)| (word.to_string(), *count)));
         EnglishLexicon::from_bytes(bytes).expect("valid lexicon")

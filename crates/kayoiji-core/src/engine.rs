@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::converter::{self, Candidate, Conversion, Converter, Hints};
+use crate::converter::{self, Candidate, Conversion, Converter, Hints, ENGLISH_WORD_CHARS};
 use crate::emoji_search::{EmojiSearch, EmojiView};
 use crate::kana::to_katakana;
 use crate::learning::{is_made_of, Learning, Retain};
@@ -327,6 +327,8 @@ struct Plan {
     hints: Hints,
     /// 読みの中の英単語と、その始まりの位置 (文字数)。
     english: Vec<(usize, String)>,
+    /// 読みの元になった打鍵。つないだかなは `reading` と同じになる。
+    typed: Vec<Unit>,
 }
 
 #[derive(Debug, Clone)]
@@ -347,6 +349,8 @@ struct Converting {
     hints: Hints,
     /// 読みの中の英単語と、その始まりの位置 (文字数)。文節を打ち直した時に、後ろの英単語を引き継ぐ。
     english: Vec<(usize, String)>,
+    /// 読みの元になった打鍵。つないだかなは、読み全体と同じになる。文節の打鍵を英単語として読む時に使う。
+    typed: Vec<Unit>,
     narrowing: Option<Narrowing>,
     /// 変換を始めてから、まだ打鍵が無い。この間だけ、変換をほかの手段で選んだものに置き換えられる
     /// (`Engine::prefer_conversion`)。カタカナにする変換、英単語を含む変換、文節を打ち直した変換では立てない。
@@ -572,6 +576,15 @@ impl Unit {
         Self::literal(&self.out)
     }
 
+    /// 「かな」キーで付けた区切り。打鍵も読みも空。
+    fn boundary() -> Self {
+        Self::literal("")
+    }
+
+    fn is_boundary(&self) -> bool {
+        self.raw.is_empty()
+    }
+
     fn is_kana(&self) -> bool {
         !self.out.is_ascii()
     }
@@ -593,6 +606,44 @@ fn joined_raw(units: &[Unit]) -> String {
 
 fn joined_out(units: &[Unit]) -> String {
     units.iter().map(|unit| unit.out.as_str()).collect()
+}
+
+/// 確定する時の読み (`kana_reading`) の組。末尾の `n` は「ん」にする。
+fn settled_units(raw: &str) -> Vec<Unit> {
+    let read = RomajiTable::global().parse(raw).finalize().into_iter();
+    read.map(|segment| Unit { raw: segment.raw, out: segment.out }).collect()
+}
+
+/// 打鍵列の全体の、確定する時の読みの組。「かな」キーの区切りごとに読み、間に `Unit::boundary` を挟む。
+fn settled_pieces(raw: &str, marks: &[Mark]) -> Vec<Unit> {
+    let mut read = Vec::new();
+    for (start, piece) in pieces(raw, marks) {
+        if start > 0 {
+            read.push(Unit::boundary());
+        }
+        read.extend(settled_units(piece));
+    }
+    read
+}
+
+/// 読みの `begin..end` (文字数) の元になった組。範囲の端が組の途中に来たら、その組は、範囲に入る分の読みに替える。
+fn units_between(units: &[Unit], begin: usize, end: usize) -> Vec<Unit> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    for unit in units {
+        if start > end {
+            break;
+        }
+        let next = start + unit.out.chars().count();
+        if begin <= start && next <= end {
+            found.push(unit.clone());
+        } else if start < end && begin < next {
+            let part: String = unit.out.chars().take(end - start).skip(begin.saturating_sub(start)).collect();
+            found.push(Unit::literal(&part));
+        }
+        start = next;
+    }
+    found
 }
 
 /// 打鍵列を `at` で 2 つに分けて、それぞれの組を返す。組の途中で分けた時は、分かれた打鍵を 1 文字ずつの組にする。
@@ -1778,13 +1829,22 @@ impl Engine {
             reading: String::new(),
             hints: Hints::default(),
             english: Vec::new(),
+            typed: Vec::new(),
         };
         for (start, piece) in pieces(raw, marks) {
             let offset = plan.reading.chars().count();
             if offset > 0 {
                 plan.hints.hard.push(offset);
+                plan.typed.push(Unit::boundary());
             }
             if let Some(anglicized) = self.converter.anglicize(piece) {
+                let mut end = 0;
+                for (&start, (_, word)) in anglicized.starts.iter().zip(&anglicized.words) {
+                    plan.typed.extend(settled_units(&piece[end..start]));
+                    plan.typed.push(Unit::literal(word));
+                    end = start + word.len();
+                }
+                plan.typed.extend(settled_units(&piece[end..]));
                 for (position, word) in anglicized.words {
                     let at = offset + position;
                     // 英単語は、前の文節に付けずに、そこから文節を始める。
@@ -1804,7 +1864,10 @@ impl Engine {
                 reading.clone()
             };
             // 補正で読みが変わったら、打鍵の位置と読みの位置が合わない。手がかりは使わない。
-            if corrected == reading {
+            if corrected != reading {
+                plan.typed.push(Unit::literal(&corrected));
+            } else {
+                plan.typed.extend(settled_units(piece));
                 let length = reading.chars().count();
                 for mark in marks.iter().filter(|mark| !mark.hard && mark.at > start && mark.at < start + piece.len()) {
                     let position = kana_reading(&piece[..mark.at - start]).chars().count();
@@ -1889,6 +1952,7 @@ impl Engine {
                 reading: marked_reading(&composing.raw, &composing.marks),
                 hints: Hints::default(),
                 english: Vec::new(),
+                typed: settled_pieces(&composing.raw, &composing.marks),
             }
         } else {
             self.plan(&composing.raw, &composing.marks, true)
@@ -1902,8 +1966,12 @@ impl Engine {
             let converted = self.converter.segments_with(&plan.reading, &plan.hints);
             converted.into_iter().map(|segment| self.learned(segment)).collect()
         };
-        self.drop_abbreviations(&mut segments);
+        let alone = segments.len() == 1;
+        self.drop_abbreviations(&mut segments, alone);
         self.space_english(&mut segments, &plan.english, false);
+        if form != Form::Symbols {
+            self.offer_english_words(&mut segments, &plan.typed, 0);
+        }
         let converted_ends = if form != Form::Words { Vec::new() } else { segment_ends(&segments) };
         let mut converting = Converting {
             raw: composing.raw,
@@ -1914,6 +1982,7 @@ impl Engine {
             untouched: form == Form::Words && plan.english.is_empty(),
             hints: plan.hints,
             english: plan.english,
+            typed: plan.typed,
             narrowing: None,
             preferred: false,
             rejected: composing.rejected,
@@ -1944,6 +2013,7 @@ impl Engine {
                 reading: marked_reading(&composing.raw, &composing.marks),
                 hints: Hints::default(),
                 english: Vec::new(),
+                typed: settled_pieces(&composing.raw, &composing.marks),
             }
         } else {
             self.plan(&composing.raw, &composing.marks, true)
@@ -2008,10 +2078,21 @@ impl Engine {
         let mut english: Vec<(usize, String)> =
             original.english.iter().filter(|(position, _)| *position < before_chars).cloned().collect();
         english.extend(plan.english.into_iter().map(|(position, word)| (position + before_chars, word)));
+        // 打ち直した文節の打鍵は、前後の文節の打鍵とつながらない。
+        let mut typed_units = units_between(&original.typed, 0, before_chars);
+        typed_units.push(Unit::boundary());
+        typed_units.append(&mut plan.typed);
+        typed_units.push(Unit::boundary());
+        typed_units.extend(units_between(&original.typed, after_start, after_start + after.chars().count()));
+        let alone = before.is_empty() && tail.len() == 1;
+        self.drop_abbreviations(&mut tail, alone);
+        // 記号だけに絞るのは、打ち直した文節だけ。
+        let skipped = usize::from(form == Form::Symbols);
+        let skipped_chars = chars(&tail[..skipped]);
+        self.offer_english_words(&mut tail[skipped..], &typed_units, before_chars + skipped_chars);
         let focus = before.len();
         let mut segments = before;
         segments.append(&mut tail);
-        self.drop_abbreviations(&mut segments);
         // かなに戻った時に続きから打てるように、読みを打鍵列の代わりにする。区切りは、読みの位置から作り直す。
         let raw: String = segments.iter().map(|segment| segment.reading.as_str()).collect();
         let offset = |position: usize| raw.char_indices().nth(position).map(|(offset, _)| offset);
@@ -2031,6 +2112,7 @@ impl Engine {
             focus,
             hints,
             english,
+            typed: typed_units,
             narrowing: None,
             untouched: false,
             preferred: reentry.original.preferred,
@@ -2114,7 +2196,7 @@ impl Engine {
         if !converting.untouched || converting.reading() != reading {
             return None;
         }
-        let segments: Vec<ConvertingSegment> = self
+        let mut segments: Vec<ConvertingSegment> = self
             .converter
             .segments_of(reading, surface, limit, &converting.hints)?
             .into_iter()
@@ -2169,6 +2251,7 @@ impl Engine {
             unreachable!("the state was checked above");
         };
         converting.converted_ends = segment_ends(&segments);
+        self.offer_english_words(&mut segments, &converting.typed, 0);
         converting.segments = segments;
         converting.focus = 0;
         converting.preferred = true;
@@ -2224,12 +2307,15 @@ impl Engine {
         self.with_candidates_first(first, segment)
     }
 
-    /// 短縮よみは、入力の全体が 1 つの文節の時だけ候補にする。
-    fn drop_abbreviations(&self, segments: &mut [ConvertingSegment]) {
-        if segments.len() < 2 {
+    /// 短縮よみは、入力の全体が 1 つの文節の時 (`alone`) だけ候補にする。
+    ///
+    /// `rebuilt` は、候補を作り直した文節だけ。ほかの文節では、利用者が選んだ候補を消すことがある。短縮よみと同じ表記を
+    /// 足しうる `offer_english_words` より前に呼ぶ。
+    fn drop_abbreviations(&self, rebuilt: &mut [ConvertingSegment], alone: bool) {
+        if alone {
             return;
         }
-        for segment in segments {
+        for segment in rebuilt {
             let mut index = 0;
             while index < segment.candidates.len() {
                 if self.converter.is_abbreviation(&segment.reading, &segment.candidates[index].surface) {
@@ -2342,7 +2428,8 @@ impl Engine {
         for segment in self.converter.segments_with(&tail, &hints) {
             converting.segments.push(self.learned(segment));
         }
-        self.drop_abbreviations(&mut converting.segments);
+        let alone = converting.segments.len() == 1;
+        self.drop_abbreviations(&mut converting.segments[focus..], alone);
         // 作り直した文節にも、英単語の空白と、覚えない扱いを付け直す。
         let english: Vec<(usize, String)> = converting
             .english
@@ -2359,6 +2446,64 @@ impl Engine {
             segment.english |= overlaps;
             begin = end;
         }
+        self.offer_english_words(&mut converting.segments[focus..], &converting.typed, before);
+    }
+
+    /// ローマ字として読める英単語 (`api`、`made`) で始まる文節に、英単語のままの候補を足す。`begin` は、`segments` の
+    /// 前の読みの長さ (文字数)。
+    ///
+    /// 普通の日本語と重なる語 (まで、あれ) が多いので、先頭の候補は変えずに末尾に置く。学習にも覚えない。
+    fn offer_english_words(&self, segments: &mut [ConvertingSegment], typed: &[Unit], begin: usize) {
+        let mut begin = begin;
+        for segment in segments {
+            let end = begin + segment.reading.chars().count();
+            let units = units_between(typed, begin, end);
+            begin = end;
+            let Some((word, rest)) = self.leading_english_word(&units).filter(|_| !segment.english) else {
+                continue;
+            };
+            let mut capitalized = word.clone();
+            capitalized[..1].make_ascii_uppercase();
+            for word in [word.clone(), capitalized, word.to_ascii_uppercase()] {
+                let surface = format!("{word}{rest}");
+                if !segment.candidates.iter().any(|known| known.surface == surface) {
+                    segment.candidates.push(Candidate { surface, learnable: false });
+                }
+            }
+        }
+    }
+
+    /// 打鍵の先頭の英単語と、残りのかな。英単語が長くなるように分ける。
+    ///
+    /// 英単語にするのは、かなとして読めた打鍵だけで、「かな」キーの区切りをまたがない。英単語の終わりは、かなの切れ目に限る。
+    /// `apiso` を `apis` と「お」に分けない。`nn` だけは間でも分ける
+    /// (`openni` は「おぺんい」と読まれているが、`open` と「に」のつもりで打っている)。
+    fn leading_english_word(&self, typed: &[Unit]) -> Option<(String, String)> {
+        let typed = &typed[typed.iter().take_while(|unit| unit.is_boundary()).count()..];
+        let mut raw = String::new();
+        let mut found = None;
+        for (index, unit) in typed.iter().enumerate().take_while(|(_, unit)| !unit.is_boundary() && unit.is_kana()) {
+            if raw.len() + unit.raw.len() > *ENGLISH_WORD_CHARS.end() {
+                break;
+            }
+            raw.push_str(&unit.raw);
+            let after = &typed[index + 1..];
+            let marked = after.first().is_some_and(Unit::is_boundary);
+            if unit.raw == "nn" && self.converter.is_english_word(&raw[..raw.len() - 1]) {
+                let next = after.first().map_or("", |next| next.raw.as_str());
+                let rest = kana_reading(&format!("n{next}")) + &joined_out(after.get(1..).unwrap_or(&[]));
+                if follows_word(&rest) {
+                    found = Some((raw[..raw.len() - 1].to_string(), rest));
+                }
+            }
+            if self.converter.is_english_word(&raw) {
+                let rest = joined_out(after);
+                if follows_word(&rest) || (marked && has_no_letters(&rest)) {
+                    found = Some((raw.clone(), rest));
+                }
+            }
+        }
+        found
     }
 
     fn handle_converting(&mut self, mut converting: Converting, key: Key, time_ms: u64) -> Step {
@@ -2561,7 +2706,11 @@ impl Engine {
         let mut renewed = self.learned(self.converter.segment(&reading, None));
         renewed.english = segment.english;
         *segment = renewed;
-        self.drop_abbreviations(&mut converting.segments);
+        let before: usize = converting.segments[..converting.focus].iter().map(|segment| segment.reading.chars().count()).sum();
+        let alone = converting.segments.len() == 1;
+        let focused = &mut converting.segments[converting.focus..=converting.focus];
+        self.drop_abbreviations(focused, alone);
+        self.offer_english_words(focused, &converting.typed, before);
         self.offer_emoji_search(converting);
     }
 
@@ -2884,6 +3033,15 @@ fn select_surface(segment: &mut ConvertingSegment, surface: String) {
             segment.candidates.len() - 1
         }
     };
+}
+
+/// 英単語の後ろに続けられる読みかどうか。「ん」で始まるなら、英単語の途中で分けている。
+fn follows_word(rest: &str) -> bool {
+    !rest.starts_with('ん') && has_no_letters(rest)
+}
+
+fn has_no_letters(text: &str) -> bool {
+    !text.contains(|c: char| c.is_ascii_alphabetic())
 }
 
 /// 打つと、続けて英語を打つと分かる記号 ("@"、"#")。
@@ -6403,6 +6561,217 @@ pub(crate) mod tests {
 
         // Assert
         assert!(simulator.engine.learning.conversions("googleと").is_empty());
+    }
+
+    /// 候補を選んでいる文節の、末尾に足した英単語の候補。無ければ空。
+    fn offered_words(simulator: &Simulator) -> Vec<String> {
+        let State::Converting(converting) = &simulator.engine.state else {
+            panic!("not converting");
+        };
+        let surfaces = converting.segments[converting.focus].candidates.iter().map(|candidate| candidate.surface.clone());
+        surfaces.skip_while(|surface| !surface.starts_with(|c: char| c.is_ascii_alphabetic())).collect()
+    }
+
+    fn offered_for(script: &str) -> Vec<String> {
+        let mut simulator = simulator();
+        simulator.run(script);
+        offered_words(&simulator)
+    }
+
+    #[test]
+    fn a_word_that_reads_as_romaji_is_offered_after_the_other_candidates() {
+        // Arrange
+        let mut simulator = simulator();
+
+        // Act
+        simulator.run("api ");
+
+        // Assert
+        assert_eq!(simulator.text, "アピ");
+        assert_eq!(offered_words(&simulator), ["api", "Api", "API"]);
+        simulator.run("{up}{enter}");
+        assert_eq!(simulator.text, "API");
+    }
+
+    #[test]
+    fn a_particle_after_the_word_stays_in_kana() {
+        assert_eq!(offered_for("apiwo "), ["apiを", "Apiを", "APIを"]);
+        assert_eq!(offered_for("apiwo{kata}"), ["apiを", "Apiを", "APIを"]);
+        // かなの切れ目で分ける。「apisお」にはしない。
+        assert_eq!(offered_for("apiso{kata}"), ["apiそ", "Apiそ", "APIそ"]);
+        // 「おぺんい」と読まれていても、open と「に」に分ける。
+        assert_eq!(offered_for("openni{kata}"), ["openに", "Openに", "OPENに"]);
+    }
+
+    #[test]
+    fn the_first_candidate_does_not_change_for_words_shared_with_japanese() {
+        for word in ["made", "sore", "kane", "are"] {
+            let mut without = Simulator::new(Engine::new(sample_converter(), Learning::in_memory(), EngineConfig::default()));
+            let mut simulator = simulator();
+            for simulator in [&mut without, &mut simulator] {
+                simulator.run(word);
+                simulator.run(" ");
+            }
+            assert_eq!(simulator.text, without.text);
+            assert_eq!(offered_words(&without), [""; 0]);
+            assert_eq!(offered_for(&format!("{word}{{kata}}"))[0], word);
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_not_in_the_vocabulary_is_not_offered() {
+        // `me` は語彙にあるが、短すぎる。
+        for script in ["neko ", "me ", "kyouhahare ", "aPI "] {
+            assert_eq!(offered_for(script), [""; 0], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_the_middle_of_a_sentence_is_offered_in_its_own_segment() {
+        // Arrange: 「今日は」「あぴを」「食べる」
+        let mut simulator = simulator();
+        simulator.run("kyouhaapiwotaberu ");
+        assert_eq!(offered_words(&simulator), [""; 0]);
+
+        // Act / Assert
+        simulator.run("{right}");
+        assert_eq!(simulator.engine.view().reading, "あぴを");
+        assert_eq!(offered_words(&simulator), ["apiを", "Apiを", "APIを"]);
+
+        // 縮めると「を」は後ろの文節に移り、伸ばすと次の文節のかなも入る。英単語のほかはかなのまま。
+        simulator.run("{sleft}");
+        assert_eq!(offered_words(&simulator), ["api", "Api", "API"]);
+        simulator.run("{sright}{sright}");
+        assert_eq!(offered_words(&simulator), ["apiをた", "Apiをた", "APIをた"]);
+        simulator.run("{sleft}{sleft}{sleft}");
+        assert_eq!(simulator.engine.view().reading, "あ");
+        assert_eq!(offered_words(&simulator), [""; 0]);
+        simulator.run("{sright}{up}{enter}");
+        assert_eq!(simulator.text, "今日はAPIを食べる");
+    }
+
+    #[test]
+    fn a_word_after_another_english_word_or_a_mark_is_offered() {
+        let mut simulator = simulator();
+        simulator.run("kore{henkan}apiwo {right}");
+        assert_eq!(offered_words(&simulator), ["apiを", "Apiを", "APIを"]);
+        simulator.engine.reset();
+        simulator.run("google{henkan}apiwo {right}");
+        assert_eq!(offered_words(&simulator), ["apiを", "Apiを", "APIを"]);
+    }
+
+    #[test]
+    fn a_word_is_offered_when_a_segment_is_retyped_and_in_the_segments_around_it() {
+        // Arrange: 「今日は」を打ち直す
+        let mut simulator = simulator();
+        simulator.run("kyouhaapiwotaberu {henkan}madeha ");
+
+        // Act / Assert
+        assert_eq!(offered_words(&simulator), ["madeは", "Madeは", "MADEは"]);
+        simulator.run("{right}");
+        assert_eq!(offered_words(&simulator), ["apiを", "Apiを", "APIを"]);
+        simulator.run("{sleft}");
+        assert_eq!(offered_words(&simulator), ["api", "Api", "API"]);
+    }
+
+    #[test]
+    fn a_key_sequence_cut_by_a_segment_is_replaced_by_its_kana() {
+        // Arrange
+        let typed = settled_units("kyaapikya");
+        let raw = |begin, end| joined_raw(&units_between(&typed, begin, end));
+
+        // Act / Assert: 「きゃあぴきゃ」。途中で切れた `kya` だけが、かなになる
+        assert_eq!(raw(0, 7), "kyaapikya");
+        assert_eq!(raw(2, 4), "api");
+        assert_eq!(raw(1, 5), "ゃapiき");
+        assert_eq!(raw(0, 1), "き");
+    }
+
+    #[test]
+    fn a_word_does_not_go_across_a_mark() {
+        // 区切りの後ろは、区切りごとに読んだかなのまま。「かに」にしない
+        assert_eq!(offered_for("api{henkan}kan{henkan}i{kata}"), ["apiかんい", "Apiかんい", "APIかんい"]);
+        assert_eq!(offered_for("a{henkan}pi{kata}"), [""; 0]);
+        // 区切りの手前で英単語が終わっているので、「ん」が続いてもよい
+        assert_eq!(offered_for("api{henkan}n{kata}"), ["apiん", "Apiん", "APIん"]);
+        assert_eq!(offered_for("openn{henkan}i{kata}"), [""; 0]);
+    }
+
+    #[test]
+    fn keys_that_do_not_read_as_kana_are_not_offered_as_a_word() {
+        let mut simulator = simulator();
+        simulator.run("google{kata}");
+        let State::Converting(converting) = &simulator.engine.state else {
+            panic!("converting");
+        };
+        assert!(!converting.segments[0].candidates.iter().any(|candidate| candidate.surface == "GOOGLE"));
+    }
+
+    #[test]
+    fn a_word_after_the_retyped_segment_stays_offered() {
+        // `kya` の途中で切れた文節を打ち直した時と、記号だけの候補で打ち直した時
+        for script in ["kya{henkan}apiwo {sleft}{henkan}kore ", "kore{henkan}apiwo {henkan}migi{sym}"] {
+            let mut simulator = simulator();
+            simulator.run(script);
+            while simulator.engine.view().reading != "あぴを" {
+                let focus = simulator.engine.view().focus;
+                simulator.run("{right}");
+                assert_ne!(simulator.engine.view().focus, focus, "{script}");
+            }
+            assert_eq!(offered_words(&simulator), ["apiを", "Apiを", "APIを"], "{script}");
+        }
+    }
+
+    #[test]
+    fn a_chosen_word_stays_when_an_abbreviation_has_the_same_surface() {
+        // Arrange
+        let mut simulator = simulator();
+        simulator.engine.register(crate::user_dictionary::parse("あぴ\tAPI\t短縮よみ\n").words);
+
+        // Act: 選んだ後に、後ろの文節を区切り直す
+        simulator.run("api{henkan}neko {up}{right}{sleft}");
+
+        // Assert
+        assert!(simulator.text.starts_with("API"), "{}", simulator.text);
+    }
+
+    #[test]
+    fn a_chosen_word_is_not_learned() {
+        // Arrange
+        let mut simulator = simulator();
+        let revision = simulator.engine.learning_revision();
+
+        // Act
+        simulator.run("apiwo {up}{enter}apiwo {sleft}{up}{enter}");
+
+        // Assert: 「を」だけの文節は覚える
+        assert!(simulator.engine.learning_revision() > revision);
+        assert!(simulator.engine.learning.conversions("あぴを").is_empty());
+        assert!(simulator.engine.learning.conversions("あぴ").is_empty());
+        assert_eq!(simulator.engine.learning.phrase("あぴ"), None);
+        simulator.clear();
+        simulator.run("apiwo ");
+        assert_eq!(simulator.text, "アピを");
+    }
+
+    #[test]
+    fn a_word_is_offered_after_the_conversion_is_replaced_or_forgotten() {
+        // Arrange: 言語モデルの答えで変換を置き換える
+        let mut simulator = simulator();
+        simulator.run("kyouhaapi ");
+        assert!(simulator.engine.prefer_conversion("きょうはあぴ", "京はアピ", 10).is_some());
+
+        // Act / Assert
+        simulator.run("{right}");
+        assert_eq!(offered_words(&simulator), ["api", "Api", "API"]);
+
+        // 覚えた候補を忘れると、候補を作り直す
+        simulator.run("{esc}{esc}{esc}");
+        simulator.engine.reset();
+        simulator.run("made {down}{enter}made ");
+        assert!(simulator.engine.view().learned[0]);
+        simulator.run("{forget}");
+        assert_eq!(offered_words(&simulator), ["made", "Made", "MADE"]);
     }
 
     #[test]

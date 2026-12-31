@@ -37,7 +37,7 @@ const TECHNICAL_TERM_BONUS: i32 = 1200;
 /// 禁止はしない。
 const SOFT_BOUNDARY_COST: i32 = 2500;
 /// 打鍵の中の英単語として読む語の、長さの下限と上限 (文字数)。
-const ENGLISH_WORD_CHARS: std::ops::RangeInclusive<usize> = 3..=20;
+pub(crate) const ENGLISH_WORD_CHARS: std::ops::RangeInclusive<usize> = 3..=20;
 /// 英単語として読む語の、出現確率の常用対数の下限。これより珍しい綴りは、語の断片や誤りが多い。
 const ENGLISH_WORD_MIN_LOG_PROBABILITY: f64 = -7.5;
 /// 英単語を探す打鍵列の長さの上限 (バイト数)。英文をそのまま打ったような長い打鍵列では、分け方を調べる時間が
@@ -175,6 +175,8 @@ pub struct Anglicized {
     pub reading: String,
     /// 英単語と、読みの中での始まりの位置 (文字数)。
     pub words: Vec<(usize, String)>,
+    /// `words` のそれぞれの、打鍵の中での始まりの位置 (バイト数)。
+    pub starts: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1084,6 +1086,19 @@ impl Converter {
         })
     }
 
+    /// 打鍵の中の英単語として読む語なら、その出現確率の常用対数。短すぎる語と、珍しい綴りは読まない。
+    fn english_word(&self, word: &str) -> Option<f64> {
+        if !ENGLISH_WORD_CHARS.contains(&word.len()) {
+            return None;
+        }
+        let probability = self.english.as_ref()?.word_log_probability(word)?;
+        (probability >= ENGLISH_WORD_MIN_LOG_PROBABILITY).then_some(probability)
+    }
+
+    pub fn is_english_word(&self, word: &str) -> bool {
+        self.english_word(word).is_some()
+    }
+
     /// `raw` が英単語で始まるかどうか。
     pub fn starts_with_english(&self, raw: &str) -> bool {
         self.anglicize(raw).is_some_and(|anglicized| anglicized.words.iter().any(|&(position, _)| position == 0))
@@ -1101,7 +1116,7 @@ impl Converter {
     }
 
     fn anglicize_uncached(&self, raw: &str, known: &mut HashMap<usize, Option<Anglicized>>) -> Option<Anglicized> {
-        let english = self.english.as_ref()?;
+        self.english.as_ref()?;
         let segments = RomajiTable::global().parse(raw).finalize();
         let mut offset = 0;
         let mut starts = Vec::new();
@@ -1129,13 +1144,11 @@ impl Converter {
         let mut words: Vec<(f64, usize, usize)> = Vec::new();
         for &start in &starts {
             for end in stray + 1..=raw.len().min(start + ENGLISH_WORD_CHARS.end()) {
-                if !ENGLISH_WORD_CHARS.contains(&(end - start)) || !raw[start..].is_char_boundary(end - start) {
+                if !raw.is_char_boundary(end) {
                     continue;
                 }
-                if let Some(probability) = english.word_log_probability(&raw[start..end]) {
-                    if probability >= ENGLISH_WORD_MIN_LOG_PROBABILITY {
-                        words.push((probability, start, end));
-                    }
+                if let Some(probability) = self.english_word(&raw[start..end]) {
+                    words.push((probability, start, end));
                 }
             }
         }
@@ -1147,13 +1160,14 @@ impl Converter {
             let at = head.chars().count();
             // 残りにも英単語があれば、同じように読む。
             let rest = self.anglicize_rest(&raw[end..], known);
-            let (tail, tail_words) = match rest {
-                Some(rest) => (rest.reading, rest.words),
-                None => (kana_reading(&raw[end..]), Vec::new()),
+            let (tail, tail_words, tail_starts) = match rest {
+                Some(rest) => (rest.reading, rest.words, rest.starts),
+                None => (kana_reading(&raw[end..]), Vec::new(), Vec::new()),
             };
             let shift = at + word.len();
             let mut words = vec![(at, word.to_string())];
             words.extend(tail_words.into_iter().map(|(position, word)| (position + shift, word)));
+            let starts = std::iter::once(start).chain(tail_starts.into_iter().map(|start| start + end)).collect();
             // 残りに読めない英字が残る分け方は使わない。
             let known: usize = words.iter().map(|(_, word)| word.len()).sum();
             let reading = format!("{head}{word}{tail}");
@@ -1165,7 +1179,7 @@ impl Converter {
                 continue;
             };
             if best.as_ref().is_none_or(|(best, _)| cost < *best) {
-                best = Some((cost, Anglicized { reading, words }));
+                best = Some((cost, Anglicized { reading, words, starts }));
             }
         }
         let (anglicized_cost, anglicized) = best?;
@@ -1473,6 +1487,7 @@ pub(crate) mod tests {
             ("うっかり", 1, 1, 3200, "うっかり"),
             ("いっかい", 1, 1, 3500, "一回"),
             ("すごい", 1, 1, 3500, "すごい"),
+            ("あぴ", 1, 1, 6000, "アピ"),
         ] {
             builder.add(reading, lid, rid, cost, surface);
         }

@@ -22,7 +22,8 @@
     focus: null,
     narrowing: null,
     live: [],
-    commits_live: false
+    commits_live: false,
+    retyping: false
   });
   let panel = $state<HTMLElement>();
 
@@ -75,6 +76,11 @@
     }
     // 案内が増えて大きさが変わるので、表示中なら測り直す。
     if (view.mode === 'composing' || (view.mode === 'converting' && view.narrowing === null)) await fit();
+  }
+
+  // クリックが届くまでに打鍵があると、番号は別の文節を指す。出ていた内容も送って、違っていれば何もしない。
+  function retype(index: number) {
+    invoke('overlay_retype_clause', { index, live: view.live }).catch(console.error);
   }
 
   function show(next: View) {
@@ -202,7 +208,11 @@
         {/each}
       </div>
       <div class="flex items-center gap-2 px-2 py-1 text-xs text-gray-500 dark:text-gray-400">
-        <KeyHint key="Space" label="変換し直す" />
+        {#if view.retyping}
+          <KeyHint key="Enter" label="この文節を決める" />
+        {:else}
+          <KeyHint key="Space" label="変換し直す" />
+        {/if}
         <KeyHint key="Esc" label="戻る" />
       </div>
     {:else if view.live.length > 0}
@@ -210,7 +220,16 @@
       <div data-annotate="live-conversion" class="flex items-center gap-1 px-2 py-1">
         {#each view.live as clause, index}
           {#if index > 0}<span class="text-gray-300 dark:text-gray-600">|</span>{/if}
-          <span class="whitespace-pre">{clause}</span>
+          {#if view.commits_live}
+            <button
+              type="button"
+              data-annotate="live-clause"
+              class="cursor-pointer rounded px-0.5 whitespace-pre underline decoration-gray-300 decoration-dotted underline-offset-4 hover:bg-amber-200 hover:text-gray-900 dark:decoration-gray-500 dark:hover:bg-amber-400"
+              onclick={() => retype(index)}>{clause}</button
+            >
+          {:else}
+            <span class="whitespace-pre">{clause}</span>
+          {/if}
         {/each}
       </div>
       {#if view.commits_live}
@@ -219,6 +238,7 @@
         >
           <KeyHint key="Enter" label="このまま確定" />
           <KeyHint key="Space" label="候補を選ぶ" />
+          <KeyHint key="クリック" label="文節を打ち直す" />
         </div>
       {/if}
     {:else if view.candidates.length > 0}

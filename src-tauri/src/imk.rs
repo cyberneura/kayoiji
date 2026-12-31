@@ -415,6 +415,27 @@ fn chooser_event(generation: u64, event: chooser::Event) {
     }
 }
 
+/// 候補ウインドウでクリックされた文節を、打ち直し始める。`live` は、クリックした時に出ていた内容。メインスレッドで呼ぶ。
+pub fn retype_clause(index: usize, live: &[String]) {
+    let started = RUNTIME.with(|runtime| {
+        let mut runtime = runtime.borrow_mut();
+        let runtime = runtime.as_mut()?;
+        let client = runtime.client.clone()?;
+        let now = runtime.started.elapsed().as_millis() as u64;
+        let mut engine = runtime.engine.lock().expect("engine lock");
+        let output = engine.retype_clause(index, live, now)?;
+        // 打鍵と同じく、手を付けたとみなす。次の Esc は、テキストパッドを閉じずに、打ち直しをやめる。
+        if let Some(target) = &mut runtime.textpad {
+            target.untouched = false;
+        }
+        Some((client, output, engine.view()))
+    });
+    if let Some((client, output, view)) = started {
+        apply(&client, output);
+        refresh_overlay(&client, view);
+    }
+}
+
 /// 打鍵を入力先に反映した後に呼ぶ。かなを入力している間は、読みを言語モデルに渡しておく。
 /// 変換を始めた時に答えが届いていなければ、届くのを待つ (`chooser_event`)。`pressed_at` は、打鍵を受け取った時刻。
 fn suggest(client: &AnyObject, pressed_at: u64) {

@@ -43,6 +43,15 @@ impl Simulator {
         self.apply(output, Some(key));
     }
 
+    /// 候補ウインドウに出ている、ここまでの変換の結果の `index` 番目の文節をクリックする。
+    pub fn click(&mut self, index: usize) {
+        self.advance(self.interval_ms);
+        let live = self.engine.view().live;
+        if let Some(output) = self.engine.retype_clause(index, &live, self.time_ms) {
+            self.apply(output, None);
+        }
+    }
+
     fn advance(&mut self, duration_ms: u64) {
         self.time_ms += duration_ms;
     }

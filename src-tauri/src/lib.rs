@@ -9,6 +9,8 @@ mod keys;
 mod neural;
 mod overlay;
 #[cfg(target_os = "macos")]
+mod overlay_panel;
+#[cfg(target_os = "macos")]
 mod secure_input;
 #[cfg(target_os = "macos")]
 mod textpad;
@@ -376,7 +378,9 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             updates::update_status,
             overlay::current_view,
-            overlay::overlay_resize
+            overlay::overlay_resize,
+            #[cfg(target_os = "macos")]
+            overlay::overlay_retype_clause
         ])
         .build(tauri::generate_context!())
         .expect("error while building the Kayoiji application")
